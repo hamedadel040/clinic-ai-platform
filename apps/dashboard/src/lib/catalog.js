@@ -13,7 +13,7 @@ export const STATUS_LABELS = {
   no_show: "لم يحضر",
 };
 
-export const APPOINTMENT_SOURCES = { bot: "البوت", staff: "موظف", form: "فورم" };
+export const APPOINTMENT_SOURCES = { bot: "الوكيل الذكي", staff: "موظف", form: "نموذج" };
 
 export const APPOINTMENT_SOURCES_EN = { bot: "Bot", staff: "Staff", form: "Form" };
 
