@@ -15,6 +15,7 @@ Do not expose this service publicly as-is.
 
 from __future__ import annotations
 
+import time
 import uuid
 from pathlib import Path
 
@@ -180,6 +181,9 @@ class ChatResponse(BaseModel):
     tool_calls: list[dict] = Field(default_factory=list)
     tokens_in: int = 0
     tokens_out: int = 0
+    # Latency instrumentation (see turn.TurnOutcome.timings): per-stage
+    # seconds for this turn, plus endpoint_s (persistence around it).
+    timings: dict = Field(default_factory=dict)
 
 
 @app.get("/agent/clinic/tools")
@@ -196,6 +200,8 @@ async def clinic_chat(
     x_tenant_id: str | None = Header(default=None),
 ) -> ChatResponse:
     """Run one clinic-agent turn for a patient message."""
+    _endpoint_started = time.monotonic()
+    _endpoint_timings: dict = {}
     from app.modules.ai.agents.clinic.models import Clinic
     from app.modules.ai.agents.clinic.turn import TurnInput, run_clinic_turn
     from app.modules.ai.handover import request_human_takeover
@@ -247,6 +253,7 @@ async def clinic_chat(
         agent_id = uuid.uuid5(uuid.NAMESPACE_DNS, f"clinic-agent:{tenant_id}")
         # Persist the inbound row FIRST: the turn loads history excluding
         # this id, and the thread keeps a record even if the turn fails.
+        _t0 = time.monotonic()
         inbound_id = None
         if (body.text or "").strip():
             try:
@@ -263,6 +270,8 @@ async def clinic_chat(
             except Exception:
                 # Persistence must not fail the turn itself.
                 inbound_id = None
+        _endpoint_timings["persist_inbound_s"] = round(time.monotonic() - _t0, 3)
+        _t0 = time.monotonic()
         outcome = await run_clinic_turn(
             session,
             TurnInput(
@@ -282,6 +291,8 @@ async def clinic_chat(
             ),
         )
 
+        _endpoint_timings["turn_s"] = round(time.monotonic() - _t0, 3)
+        _t0 = time.monotonic()
         handed_over = False
         handover_reason = None
         if outcome.blocked_reason == "model_not_configured":
@@ -338,6 +349,14 @@ async def clinic_chat(
             ],
             tokens_in=outcome.tokens_in,
             tokens_out=outcome.tokens_out,
+            timings={
+                **(outcome.timings or {}),
+                "endpoint_s": {
+                    **_endpoint_timings,
+                    "post_turn_s": round(time.monotonic() - _t0, 3),  # reply persist + handover + commit
+                    "total_s": round(time.monotonic() - _endpoint_started, 3),
+                },
+            },
         )
 
 

@@ -94,24 +94,29 @@ def _retry_after_seconds(response) -> float | None:
         return None
 
 
-async def _with_retries(post_once, *, timeout: float) -> dict:
-    """Run one POST callable with the shared retry policy; return its JSON.
+async def _with_retries(post_once, *, timeout: float) -> tuple[dict, dict]:
+    """Run one POST callable with the shared retry policy.
 
-    ``post_once`` is ``async (timeout) -> dict`` and raises
-    ``_RetryableModelError`` for transient failures or ``DomainError``
-    for anything retrying won't fix. A non-retryable failure raises
-    immediately; exhaustion after ``_MAX_ATTEMPTS`` raises ``DomainError``.
-    No key material ever appears in these errors (only the HTTP status).
+    Returns ``(data, stats)`` where stats records how hard the call
+    was: ``attempts`` (1 = no retry), ``retry_wait_s`` (total seconds
+    slept between attempts) and ``statuses`` (the HTTP status of each
+    failed attempt, None for a transport failure). A non-retryable
+    failure raises immediately; exhaustion after ``_MAX_ATTEMPTS``
+    raises ``DomainError``. No key material ever appears in these
+    errors (only the HTTP status).
     """
     data: dict | None = None
     last_error: Exception | None = None
+    stats: dict = {"attempts": 0, "retry_wait_s": 0.0, "statuses": []}
     for attempt in range(1, _MAX_ATTEMPTS + 1):
+        stats["attempts"] = attempt
         try:
             data = await post_once(timeout=timeout)
             last_error = None
             break
         except _RetryableModelError as exc:
             last_error = exc
+            stats["statuses"].append(exc.status_code)
             logger.warning(
                 "clinic.llm_retry attempt=%s/%s status=%s",
                 attempt,
@@ -123,10 +128,11 @@ async def _with_retries(post_once, *, timeout: float) -> dict:
             wait = exc.retry_after
             if wait is None:
                 wait = _RETRY_BACKOFF_SECONDS[attempt - 1]
+            stats["retry_wait_s"] = round(stats["retry_wait_s"] + wait, 3)
             await asyncio.sleep(wait)
     if data is None:
         raise DomainError(f"model call failed: {last_error}") from last_error
-    return data
+    return data, stats
 
 
 @dataclass
@@ -141,6 +147,11 @@ class ModelResponse:
     content: str | None = None
     tool_calls: list[ToolCall] = field(default_factory=list)
     usage: dict = field(default_factory=dict)
+    #: Wall-clock seconds this one model call took (all attempts).
+    seconds: float = 0.0
+    #: Retry detail from ``_with_retries``: attempts / retry_wait_s /
+    #: statuses. Empty for a fake/test client that never posts.
+    call_stats: dict = field(default_factory=dict)
 
 
 class ModelClient:
@@ -434,7 +445,10 @@ class EnvModelClient(ModelClient):
         # exponential backoff, honoring Retry-After. A non-retryable
         # status (400 / 401 / 403 / 404 / 422) fails immediately — the
         # gateway will reject the same request again.
-        data = await _with_retries(
+        import time as _time
+
+        _call_started = _time.monotonic()
+        data, stats = await _with_retries(
             lambda timeout: self._post_once(payload, timeout=timeout), timeout=timeout
         )
         try:
@@ -457,6 +471,8 @@ class EnvModelClient(ModelClient):
             content=choice.get("content"),
             tool_calls=tool_calls,
             usage=data.get("usage") or {},
+            seconds=round(_time.monotonic() - _call_started, 3),
+            call_stats=stats,
         )
 
 
@@ -553,13 +569,19 @@ class AnthropicModelClient(ModelClient):
         if anthropic_tools:
             payload["tools"] = anthropic_tools
             payload["tool_choice"] = {"type": "auto"}
-        data = await _with_retries(
+        import time as _time
+
+        _call_started = _time.monotonic()
+        data, stats = await _with_retries(
             lambda timeout: self._post_once(payload, timeout=timeout), timeout=timeout
         )
         try:
-            return _anthropic_response_to_model(data)
+            response = _anthropic_response_to_model(data)
         except (KeyError, TypeError, AttributeError) as exc:
             raise DomainError("model returned no content") from exc
+        response.seconds = round(_time.monotonic() - _call_started, 3)
+        response.call_stats = stats
+        return response
 
 
 def model_client_for(
