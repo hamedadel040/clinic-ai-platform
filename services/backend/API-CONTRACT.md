@@ -499,7 +499,24 @@ dashboard shape was needed.
 | `GET /webchat/{public_key}/messages`, `POST …` | Public webchat. |
 | `GET /message-templates…` | Template governance. |
 | `GET /facebook/…`, `/social/…`, `/messenger/…`, `/whatsapp/flows…` | Pages / social / profile / flows. |
-| `GET /files/{key}` | Local media serving (dev). |
+| `GET /files/{key}` | Stored media, authenticated + tenant-scoped: Bearer <redacted> token whose tenant matches the key's owner, or a `?exp=&sig=` signed URL from `storage.signed_url()` (401 no credentials, 403 wrong tenant/expired, 404 unknown or legacy unscoped key). With Supabase Storage configured it 302-redirects to a fresh short-lived signed URL; otherwise it streams the local dev file. See "Object storage" below. |
+
+## Object storage — patient files
+
+Uploads go to a **private Supabase Storage bucket** under tenant-scoped
+keys (`<tenant-id>/media/…`, `…/avatars/…`, `social-outbox/<tenant-id>/…`,
+`outbound-media/<tenant-id>/…`); downloads are short-lived signed URLs
+(`storage.signed_url(key)`, default TTL `STORAGE_SIGNED_URL_TTL_SECONDS`
+= 3600s). `GET /files/{key}` checks Bearer <redacted> tenant or a valid
+`?exp=&sig=` signature before serving (401/403/404 as in the table above)
+and 302-redirects to a fresh Supabase signed URL when storage is
+configured. Env vars: `STORAGE_SUPABASE_URL` (project URL),
+`STORAGE_SUPABASE_SERVICE_ROLE_KEY` (service_role key — bypasses RLS,
+server-side only), `STORAGE_SUPABASE_BUCKET` (private bucket, e.g.
+`clinic-files`). Any of the three empty = the local dev fallback
+(`var/media`, `STORAGE_LOCAL_ROOT`) stays active and logs a warning —
+storage is NOT active without them. The image gate is unchanged: clinical
+photos hand over to a human, never diagnosed.
 
 ## WhatsApp webhook — verification (§4)
 

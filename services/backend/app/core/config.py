@@ -32,6 +32,24 @@ class Settings(BaseSettings):
     # Create all tables on startup (SQLite dev convenience; harmless on an
     # empty Postgres schema, but use real migrations there — see README).
     auto_create_tables: bool = True
+    # --- object storage (Supabase Storage, private bucket) --------------
+    # All three set = patient files live in the private Supabase bucket
+    # (SupabaseStorage) with short-lived signed URLs; any of them empty =
+    # the local dev fallback (var/media) stays active. No keys in code —
+    # the service-role key comes only from the environment.
+    # STORAGE_SUPABASE_URL: the project URL, e.g. https://<ref>.supabase.co
+    #   (Supabase dashboard → Project Settings → API → Project URL).
+    # STORAGE_SUPABASE_SERVICE_ROLE_KEY: the service_role key (same page →
+    #   Project API keys → service_role; it bypasses RLS, so keep it secret
+    #   and never ship it to a browser — the bucket stays private).
+    # STORAGE_SUPABASE_BUCKET: the private bucket name (create it in
+    #   Supabase dashboard → Storage → New bucket, Private, e.g.
+    #   "clinic-files").
+    storage_supabase_url: str = ""
+    storage_supabase_service_role_key: str = ""
+    storage_supabase_bucket: str = ""
+    # Default lifetime of a signed URL (seconds); per-call expires_in wins.
+    storage_signed_url_ttl_seconds: int = 3600
     # Empty = ``var/media`` under the backend root.
     storage_local_root: str = ""
     # First-response SLA clock for the inbox read model (minutes).

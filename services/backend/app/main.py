@@ -20,7 +20,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from app.core.config import get_settings
@@ -124,11 +124,62 @@ async def health() -> dict:
 
 
 @app.get("/files/{key:path}")
-async def serve_file(key: str):
-    """Serve a locally stored media object (dev replacement for signed URLs)."""
-    from app.core.storage import get_storage
+async def serve_file(key: str, request: Request):
+    """Serve a stored media object — authenticated and tenant-scoped.
+
+    Two ways in, both checked before a byte is served:
+
+    * ``Authorization: Bearer <staff access token>`` whose tenant claim
+      equals the key's owning tenant (``app.core.storage.tenant_from_key``);
+    * ``?exp=&sig=`` — a signed URL minted by ``storage.signed_url()``
+      (HMAC over key + expiry; works in ``<img>`` tags, which cannot send
+      headers).
+
+    A key with no computable owner (a legacy unscoped key, or a traversal
+    attempt) is 404 — it can never be served to a guesser. With Supabase
+    Storage configured the endpoint redirects (302) to a fresh short-lived
+    signed URL; with the local dev fallback it streams the file itself.
+    """
+    from app.core.security import decode_token
+    from app.core.storage import (
+        SupabaseStorage,
+        get_storage,
+        tenant_from_key,
+        verify_local_url,
+    )
+
+    owner = tenant_from_key(key)
+    if owner is None or ".." in key.split("/") or "\\" in key:
+        raise HTTPException(status_code=404, detail="file not found")
+
+    auth_header = request.headers.get("authorization") or ""
+    if auth_header.lower().startswith("bearer "):
+        try:
+            payload = decode_token(auth_header[7:].strip())
+        except ValueError:
+            payload = None
+        if (
+            payload is not None
+            and payload.get("type") == "access"
+            and payload.get("tenant_id") == owner
+        ):
+            pass  # Bearer token, right tenant — authorized.
+        else:
+            # A Bearer token was presented but is invalid, expired, the
+            # wrong type, or for another tenant: fail closed, do not fall
+            # through to the query token.
+            raise HTTPException(status_code=403, detail="forbidden")
+    else:
+        exp = request.query_params.get("exp")
+        sig = request.query_params.get("sig")
+        if exp is None and sig is None:
+            raise HTTPException(status_code=401, detail="missing bearer <redacted> or signed url")
+        if not verify_local_url(key, exp=exp, sig=sig):
+            raise HTTPException(status_code=403, detail="invalid or expired signed url")
 
     storage = get_storage()
+    if isinstance(storage, SupabaseStorage):
+        return RedirectResponse(storage.signed_url(key), status_code=302)
     try:
         path = storage._path_for(key)
     except StorageUnavailableError as exc:
