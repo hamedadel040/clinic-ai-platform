@@ -285,6 +285,14 @@ _DASHBOARD_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("messages", "send_attempts", "INTEGER DEFAULT 0"),
     ("messages", "next_attempt_at", "TIMESTAMPTZ"),
     ("webhook_events", "last_error", "TEXT"),
+    # 012_webhook_event_columns: the S10 replay-guard columns the webhook
+    # ingress inserts (see routers/webhooks.py _ingest_one). Same class of
+    # gap as last_error above: the insert named them but neither the model
+    # nor migration 001 had them, so every real signed delivery died with
+    # CompileError "Unconsumed column names: external_event_id,
+    # signature_valid" (found live 2026-12-05).
+    ("webhook_events", "external_event_id", "TEXT"),
+    ("webhook_events", "signature_valid", "BOOLEAN DEFAULT TRUE"),
 )
 
 
