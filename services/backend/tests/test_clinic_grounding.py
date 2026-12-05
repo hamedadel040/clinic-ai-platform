@@ -40,6 +40,52 @@ class TestCheckGrounding(unittest.TestCase):
         self.assertIsNone(check_grounding("أهلًا بيك، إزاي أقدر أساعدك؟", ["تنظيف الأسنان"]))
 
 
+class TestCheckGroundingPatientEcho(unittest.TestCase):
+    """Patient-echoed numerals are grounded even when tools ran.
+
+    Live bug (2026-12-05): a patient said "بكرة الساعة 5 العصر", the
+    model called get_free_slots (slots came back as "17:00") and replied
+    "تمام، بكرة الساعة 5" — and the turn was withheld as
+    "ungrounded numeral: 5". Echoing the patient's own hour is not
+    inventing a fact.
+    """
+
+    def test_echo_of_current_message_allowed_with_tool_facts(self):
+        self.assertIsNone(
+            check_grounding(
+                "تمام، بكرة الساعة 5",
+                ["17:00"],
+                "بكرة الساعة 5 العصر",
+            )
+        )
+
+    def test_arabic_indic_echo_matches_western_patient_digit(self):
+        self.assertIsNone(
+            check_grounding("تمام، الساعة ٥", ["17:00"], "بكرة الساعة 5")
+        )
+
+    def test_history_echo_allowed(self):
+        self.assertIsNone(
+            check_grounding(
+                "تمام، الساعة 5",
+                ["17:00"],
+                ["عايز أحجز الساعة 5", "بكرة الساعة 5 العصر"],
+            )
+        )
+
+    def test_invented_number_still_blocked(self):
+        reason = check_grounding("تمام، الساعة 7", ["17:00"], "بكرة الساعة 5")
+        self.assertIsNotNone(reason)
+        self.assertIn("7", reason)
+
+    def test_echo_does_not_ground_other_numbers(self):
+        reason = check_grounding(
+            "تمام، الساعة 5 والسعر 300", ["200"], "بكرة الساعة 5"
+        )
+        self.assertIsNotNone(reason)
+        self.assertIn("300", reason)
+
+
 class TestCheckUnsourcedNumerals(unittest.TestCase):
     def test_echo_of_patient_numbers_allowed(self):
         self.assertIsNone(

@@ -152,6 +152,12 @@ class SimpleRunner:
         tokens_out = 0
         draft: str | None = None
         handover_reason: str | None = None
+        # Identical tool calls in one turn: the model sometimes re-asks
+        # for a result it already has (a second search for the same
+        # service). Re-dispatching is wasted work and, worse, a second
+        # booking-shaped call could double-apply a side effect — serve
+        # the cached outcome instead.
+        tool_cache: dict[str, dict] = {}
 
         for _round in range(self.max_iterations):
             if _remaining_timeout() <= 0:
@@ -170,7 +176,19 @@ class SimpleRunner:
             assistant_tool_calls = []
             tool_messages = []
             for call in response.tool_calls:
-                outcome = await tool_specs.dispatch(ctx, call.name, call.arguments)
+                import json as _json
+
+                cache_key = _json.dumps(
+                    {"name": call.name, "arguments": call.arguments},
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    default=str,
+                )
+                if cache_key in tool_cache:
+                    outcome = tool_cache[cache_key]
+                else:
+                    outcome = await tool_specs.dispatch(ctx, call.name, call.arguments)
+                    tool_cache[cache_key] = outcome
                 record = {"name": call.name, "status": outcome["status"]}
                 if outcome["status"] == "ok":
                     record["result"] = outcome["result"]
@@ -233,8 +251,15 @@ class SimpleRunner:
         if draft:
             # The one grounded regen (the coordinator re-checks afterwards).
             facts = facts_from_tool_calls(tool_calls_made)
+            # Numerals the patient stated (this turn + earlier turns) are
+            # grounded echoes, not invented facts — see grounding.py.
+            patient_messages = [user_message] + [
+                item.get("content") or ""
+                for item in (history or [])
+                if item.get("role") == "user" and item.get("content")
+            ]
             if facts:
-                reason = check_grounding(draft, facts)
+                reason = check_grounding(draft, facts, patient_messages)
             else:
                 reason = check_unsourced_numerals(draft, user_message)
             if reason is not None and _remaining_timeout() > 0:

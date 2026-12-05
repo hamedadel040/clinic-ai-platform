@@ -7,6 +7,7 @@ coordinator's decisions are what's under test.
 import unittest
 import uuid
 
+from app.core.errors import DomainError
 from app.modules.ai.agents.clinic.llm import ModelNotConfigured
 from app.modules.ai.agents.clinic.runner import AgentRunResult
 from app.modules.ai.agents.clinic.turn import TurnInput, run_clinic_turn
@@ -41,6 +42,15 @@ class FailingRunner:
 
     async def run(self, session, tenant_id, **kwargs):
         raise ModelNotConfigured("no model")
+
+
+class ModelErrorRunner:
+    """Runner whose model call fails after retries (e.g. gateway 429)."""
+
+    client = None
+
+    async def run(self, session, tenant_id, **kwargs):
+        raise DomainError("model call failed: HTTP 429")
 
 
 def _input(**overrides):
@@ -166,6 +176,19 @@ class TestClinicTurn(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNone(outcome.reply)
         self.assertEqual(outcome.blocked_reason, "model_not_configured")
+
+    async def test_model_error_returns_fallback_reply_not_silence(self):
+        # Live bug (2026-12-05): gateway 429s after retries produced a
+        # null reply — the patient heard nothing. The turn still reports
+        # model_error, but the patient gets a short honest "try again"
+        # message (no numeral, no booking claim), and no human is woken.
+        outcome = await run_clinic_turn(
+            self.session, _input(), runner=ModelErrorRunner()
+        )
+        self.assertEqual(outcome.blocked_reason, "model_error")
+        self.assertIsNotNone(outcome.reply)
+        self.assertIn("مشكلة مؤقتة", outcome.reply)
+        self.assertIsNone(outcome.handover_reason)
 
     async def test_empty_turn_short_circuits(self):
         # Anonymous empty turn: no text, no name line, no context at all.

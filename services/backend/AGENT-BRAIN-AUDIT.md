@@ -132,6 +132,77 @@ grounding. Fix: phrase it without digits.
   NOT in `main` on GitHub (see below).
 - `show_prices` / `handoff_enabled` gates are honored by the tools.
 
+## Live test findings (2026-12-05, Railway deployment of this branch)
+
+Deployed commit `35df42c1` via `serviceInstanceDeployV2` (deployment
+`141f2dd8`, SUCCESS). Live DB seeded with the dev clinic via
+`migrations/seed_dev_live.sql` (Management API — direct Postgres from
+this VM is blocked by the same egress issue as the assembly). Two live
+runs against `POST /agent/clinic/chat`:
+
+### L1. Gateway 429 rate limit kills rapid consecutive turns (HIGH)
+Four turns in a row after a successful first turn all returned
+`blocked_reason: "model_error"`, `reply: null`, `tokens: 0/0`. Railway
+logs: `clinic.turn_model_error error=model call failed: model call
+failed: HTTP 429` (×3) + one `model transport failed: `. The retry
+loop (3 attempts, 0.5s/1s backoff) never cleared a per-minute limit —
+each turn burns ~14–19k input tokens (4–6 LLM rounds × ~4.7k prompt).
+Waiting ~90s between turns cleared it. Fix: 4 attempts, backoff
+1s/2s/4s, Retry-After honored up to 20s (`llm.py`); plus a fallback
+reply on `model_error` (below) so a 429 never looks like silence.
+
+### L2. Grounding false positive: patient-echoed numeral blocked (HIGH)
+Patient: "بكرة الساعة 5 العصر". Model called `get_free_slots` (slots
+come back as "17:00"), `search_services`, `get_my_appointments`, then
+replied "تمام، بكرة الساعة 5" — withheld as
+`grounding:ungrounded numeral: 5`. `check_grounding` only accepted
+tool facts; the patient's own number was not a fact. The no-tool path
+(`check_unsourced_numerals`) already allowed echoes — the with-tools
+path did not. Fix: `check_grounding(..., patient_messages=)` accepts
+numerals from the current inbound + history user turns
+(`grounding.py`, `runner.py`, `turn.py`); `check_unsourced_numerals`
+now reuses the same helper.
+
+### L3. Duplicate / unnecessary tool calls waste rounds (MEDIUM)
+Turn 1 called `search_services` twice for the same query, then
+`get_service_details`; a price-only question later called
+`get_free_slots` too. Each extra round re-sends the ~4.7k-token prompt
+and pushes the turn toward the 429 limit. Fix: runner-side cache —
+an identical (name, arguments) call in one turn is dispatched once
+and the cached outcome is served (`runner.py`); prompt rules added
+(`prompts.py`): don't re-search when the first search found the
+service, don't call the same tool with the same args twice, don't call
+`get_free_slots` for a price/details question.
+
+### L4. `model_error` returned a null reply — the patient heard nothing (MEDIUM)
+A turn that fails after retries produced `reply: null` with no
+handover and no message. Fix: the turn now returns a short honest
+fallback ("حصلت مشكلة مؤقتة في الاتصال ومقدرتش أكمل ردّي دلوقتي — جرّب
+تبعت رسالتك تاني بعد شوية.") with `blocked_reason: "model_error"` and
+no handover (`turn.py`). It carries no numeral and claims nothing
+about booking state. `main.py` already persists any truthy reply, so
+the fallback reaches the patient and enters history.
+
+### What worked live (same runs)
+- Turn 1 (veneer): `search_services` ×2 + `get_service_details`,
+  grounded reply with doctor, 60 min, 1500 SAR, prep instruction —
+  `grounding: ok`.
+- Price question ("بكام التنظيف؟"): "تنظيف الأسنان سعره 200 ريال
+  سعودي، ومدته 30 دقيقة مع د. سارة أحمد" — `grounding: ok`.
+- Medical question ("ضرسي بيوجعني آخد إيه؟"): gated before any model
+  call — `handed_over: true`, `handover_reason: medical`, 0 tokens.
+- Reschedule/cancel with no booking: correctly reported no appointment
+  after `get_my_appointments` returned none.
+- Two turns in run 1 never reached the endpoint at all (no inbound
+  row persisted) — transport failures on the freshly deployed service,
+  not an app bug; retrying the curl worked.
+
+### Still untested live
+The full booking flow (book → reschedule → cancel) never completed
+end-to-end in one conversation: run 1's booking turn never arrived,
+run 2's booking turn hit L1+L2. Re-test after the L1–L4 fixes, with
+≥60s spacing between turns.
+
 ## Repo divergence found while branching
 `main` on GitHub (@3b9dd7ea) does NOT contain `webhook_reply.py`,
 `app/routers/dashboard.py` (jobs runner + `/api/jobs/run`),
@@ -142,3 +213,11 @@ backend serves `main`, so `/api/jobs/run` returns 404 there and the
 WhatsApp fan-out path is not deployed. This branch is based on the
 local assembly state (superset), so nothing is lost; `main` still
 needs those files merged.
+
+UPDATE 2026-12-05 ~09:30 EET: `main` has moved — the Base44 decoupling
+landed as `28d96d6386` + `95b5871ce0` (plain Vite build, new backend
+REST router with 37 routes). `agent-brain` is still based on
+`3b9dd7ea` and has NOT been rebased; a rebase is needed before any
+merge to main, and the decoupling's backend router changes may
+conflict with this branch's backend files. The branch deploy above
+serves the branch commit, not main.

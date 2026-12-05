@@ -17,6 +17,7 @@ substitute a fake without touching this module.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
@@ -32,10 +33,14 @@ logger = logging.getLogger(__name__)
 #: 4xx other than 429 is a request the gateway will reject again — no retry.
 _RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
 #: Attempts per model call (first try + retries) and backoff between them.
-_MAX_ATTEMPTS = 3
-_RETRY_BACKOFF_SECONDS = (0.5, 1.0, 2.0)
+#: A per-minute gateway rate limit (429) does not clear in half a second:
+#: live testing showed 3 attempts with 0.5s/1s backoff all 429ing in a
+#: row, so retries now wait longer (1s, 2s, 4s) and honor a Retry-After
+#: header up to 20s. Total worst-case wait is ~27s, inside a 45s turn.
+_MAX_ATTEMPTS = 4
+_RETRY_BACKOFF_SECONDS = (1.0, 2.0, 4.0)
 #: A Retry-After header is honored, but never longer than this.
-_MAX_RETRY_AFTER_SECONDS = 10.0
+_MAX_RETRY_AFTER_SECONDS = 20.0
 
 
 class ModelNotConfigured(DomainError):
@@ -194,7 +199,6 @@ class EnvModelClient(ModelClient):
         # exponential backoff, honoring Retry-After. A non-retryable
         # status (400 / 401 / 403 / 404 / 422) fails immediately — the
         # gateway will reject the same request again.
-        import asyncio
 
         data: dict | None = None
         last_error: Exception | None = None
@@ -214,7 +218,7 @@ class EnvModelClient(ModelClient):
                 if attempt >= _MAX_ATTEMPTS:
                     break
                 # The server's Retry-After wins; otherwise exponential
-                # backoff for this attempt (0.5s, then 1s).
+                # backoff for this attempt (1s, 2s, then 4s).
                 wait = exc.retry_after
                 if wait is None:
                     wait = _RETRY_BACKOFF_SECONDS[attempt - 1]

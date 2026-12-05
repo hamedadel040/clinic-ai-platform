@@ -613,10 +613,14 @@ async def run_clinic_turn(
         # A model failure (gateway down after retries, malformed
         # response) must not raise out of the turn: the caller gets a
         # blocked turn it can retry, not a 500. No handover — a transient
-        # failure is not a reason to wake a human.
+        # failure is not a reason to wake a human. The patient still gets
+        # a short honest reply instead of silence (a 429 on the gateway
+        # must not look like the clinic ignoring them); the wording
+        # claims nothing about booking state, and carries no numeral so
+        # grounding never trips on it.
         logger.warning("clinic.turn_model_error error=%s", exc)
         return TurnOutcome(
-            reply=None,
+            reply="حصلت مشكلة مؤقتة في الاتصال ومقدرتش أكمل ردّي دلوقتي — جرّب تبعت رسالتك تاني بعد شوية.",
             state_version=state_version,
             blocked_reason="model_error",
         )
@@ -654,7 +658,13 @@ async def run_clinic_turn(
             # No regeneration HERE: the runner already owns the one
             # grounded regen. A reply that survived it does not need a
             # second deterministic bounce; the deadline only reports lateness.
-            reason = check_grounding(result.content, facts)
+            # Patient-echoed numerals (this turn + history) are grounded.
+            patient_messages = [user_message] + [
+                item.get("content") or ""
+                for item in (history or [])
+                if item.get("role") == "user" and item.get("content")
+            ]
+            reason = check_grounding(result.content, facts, patient_messages)
             if reason is None:
                 grounding = "ok"
             else:

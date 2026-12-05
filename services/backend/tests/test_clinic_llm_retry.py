@@ -1,9 +1,9 @@
 """LLM client resilience tests — retries on transient gateway failures.
 
 One 429/502/503/504 used to kill the whole turn. These tests pin the
-retry behavior in `llm.py`: transient statuses are retried (up to 3
-attempts), Retry-After is honored, and non-retryable statuses fail
-immediately.
+retry behavior in `llm.py`: transient statuses are retried (up to 4
+attempts), Retry-After is honored (capped at 20s), and non-retryable
+statuses fail immediately.
 """
 
 import json
@@ -85,9 +85,14 @@ class TestLlmRetry(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.content, "أهلًا بيك")
         self.assertEqual(stub.posts, 2)
 
-    async def test_persistent_503_fails_after_three_attempts(self):
+    async def test_persistent_503_fails_after_four_attempts(self):
         factory, stub = self._client(
-            [_error_response(503), _error_response(503), _error_response(503)]
+            [
+                _error_response(503),
+                _error_response(503),
+                _error_response(503),
+                _error_response(503),
+            ]
         )
         with patch(
             "app.modules.ai.agents.clinic.llm.httpx.AsyncClient", factory
@@ -99,7 +104,54 @@ class TestLlmRetry(unittest.IsolatedAsyncioTestCase):
             )
             with self.assertRaises(DomainError):
                 await client.complete([{"role": "user", "content": "hi"}])
-        self.assertEqual(stub.posts, 3)
+        self.assertEqual(stub.posts, 4)
+
+    async def test_backoff_waits_are_1s_then_2s(self):
+        # Live 429s did not clear in 0.5s/1s: retries now wait 1s, 2s, 4s.
+        from unittest.mock import AsyncMock
+
+        waits = []
+        factory, stub = self._client(
+            [_error_response(503), _error_response(503), _ok_response()]
+        )
+        with (
+            patch("app.modules.ai.agents.clinic.llm.httpx.AsyncClient", factory),
+            patch(
+                "app.modules.ai.agents.clinic.llm.asyncio.sleep",
+                new=AsyncMock(side_effect=lambda s: waits.append(s)),
+            ),
+        ):
+            client = EnvModelClient(
+                base_url="https://example.invalid/v1",
+                api_key="test",
+                model="test-model",
+            )
+            result = await client.complete([{"role": "user", "content": "hi"}])
+        self.assertEqual(result.content, "أهلًا بيك")
+        self.assertEqual(waits, [1.0, 2.0])
+
+    async def test_retry_after_capped_at_20_seconds(self):
+        from unittest.mock import AsyncMock
+
+        waits = []
+        factory, stub = self._client(
+            [_error_response(429, retry_after=120), _ok_response()]
+        )
+        with (
+            patch("app.modules.ai.agents.clinic.llm.httpx.AsyncClient", factory),
+            patch(
+                "app.modules.ai.agents.clinic.llm.asyncio.sleep",
+                new=AsyncMock(side_effect=lambda s: waits.append(s)),
+            ),
+        ):
+            client = EnvModelClient(
+                base_url="https://example.invalid/v1",
+                api_key="test",
+                model="test-model",
+            )
+            result = await client.complete([{"role": "user", "content": "hi"}])
+        self.assertEqual(result.content, "أهلًا بيك")
+        self.assertEqual(waits, [20.0])
 
     async def test_400_fails_immediately_without_retry(self):
         factory, stub = self._client([_error_response(400)])
