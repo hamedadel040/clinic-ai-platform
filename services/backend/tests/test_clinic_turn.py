@@ -135,15 +135,21 @@ class TestClinicTurn(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(outcome.reply)
         self.assertEqual(outcome.grounding, "failed")
 
-    async def test_clinical_photo_hands_over_medical_without_runner(self):
-        from app.modules.ai.agents.clinic.image_gate import CLINICAL_PHOTO_ACK
+    async def test_clinical_photo_hands_over_medical_with_model_written_reply(self):
         from app.modules.ai.agents.clinic.llm import ModelResponse
 
         class ClinicalClient:
             async def complete(self, messages, tools=None, *, timeout=30.0):
                 return ModelResponse(content="clinical_photo")
 
-        runner = FakeRunner(AgentRunResult(content="should never be used"))
+        # No canned ack: the gate asks the model to write the reply; the
+        # reply is the model's own words, checked for receipt + team
+        # follow-up and no diagnosis.
+        runner = FakeRunner(
+            AgentRunResult(
+                content="وصلتني الصورة، وحوّلتها لفريق العيادة — حد من الفريق هيكمل معاك."
+            )
+        )
         runner.client = ClinicalClient()
         outcome = await run_clinic_turn(
             self.session,
@@ -155,8 +161,11 @@ class TestClinicTurn(unittest.IsolatedAsyncioTestCase):
             ),
             runner=runner,
         )
-        self.assertEqual(runner.calls, 0)
-        self.assertEqual(outcome.reply, CLINICAL_PHOTO_ACK)
+        self.assertEqual(runner.calls, 1)
+        self.assertEqual(
+            outcome.reply,
+            "وصلتني الصورة، وحوّلتها لفريق العيادة — حد من الفريق هيكمل معاك.",
+        )
         self.assertEqual(outcome.handover_reason, "medical")
         self.assertEqual(outcome.handover_note, "image:clinical_photo")
 
@@ -177,18 +186,20 @@ class TestClinicTurn(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(outcome.reply)
         self.assertEqual(outcome.blocked_reason, "model_not_configured")
 
-    async def test_model_error_returns_fallback_reply_not_silence(self):
-        # Live bug (2026-12-05): gateway 429s after retries produced a
-        # null reply — the patient heard nothing. The turn still reports
-        # model_error, but the patient gets a short honest "try again"
-        # message (no numeral, no booking claim), and no human is woken.
+    async def test_model_error_retries_then_hands_over_silently(self):
+        # Standing rule: no canned "temporary problem" reply. A model
+        # failure retries once inside the turn deadline, then hands over
+        # with the failure recorded and NO patient reply — silence plus a
+        # human beats a canned line.
+        runner = ModelErrorRunner()
         outcome = await run_clinic_turn(
-            self.session, _input(), runner=ModelErrorRunner()
+            self.session, _input(), runner=runner
         )
         self.assertEqual(outcome.blocked_reason, "model_error")
-        self.assertIsNotNone(outcome.reply)
-        self.assertIn("مشكلة مؤقتة", outcome.reply)
-        self.assertIsNone(outcome.handover_reason)
+        self.assertIsNone(outcome.reply)
+        self.assertEqual(outcome.handover_reason, "policy")
+        self.assertEqual(outcome.handover_note, "model_error")
+        self.assertIsNotNone(outcome.handover_packet)
 
     async def test_empty_turn_short_circuits(self):
         # Anonymous empty turn: no text, no name line, no context at all.

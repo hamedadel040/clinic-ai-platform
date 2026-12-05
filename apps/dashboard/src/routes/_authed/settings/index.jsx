@@ -7,7 +7,31 @@ export const Route = createFileRoute("/_authed/settings/")({
   component: GeneralSettings,
 });
 
-const TIMEZONES = ["Asia/Riyadh", "Asia/Dubai", "Africa/Cairo", "UTC"];
+const TIMEZONES = [
+  "Asia/Riyadh",
+  "Asia/Dubai",
+  "Asia/Qatar",
+  "Asia/Kuwait",
+  "America/New_York",
+  "Europe/London",
+  "Europe/Berlin",
+  "Europe/Paris",
+  "Africa/Cairo",
+  "UTC",
+];
+// Target markets only — no Egypt. Picking a country sets the agent's
+// dialect automatically (and fills timezone + currency); the dialect
+// itself is never picked separately.
+const COUNTRIES = [
+  { v: "sa", key: "set.country_sa", tz: "Asia/Riyadh", currency: "SAR", dialect: "saudi" },
+  { v: "ae", key: "set.country_ae", tz: "Asia/Dubai", currency: "AED", dialect: "emirati" },
+  { v: "qa", key: "set.country_qa", tz: "Asia/Qatar", currency: "QAR", dialect: "gulf" },
+  { v: "kw", key: "set.country_kw", tz: "Asia/Kuwait", currency: "KWD", dialect: "gulf" },
+  { v: "us", key: "set.country_us", tz: "America/New_York", currency: "USD", dialect: "gulf" },
+  { v: "gb", key: "set.country_gb", tz: "Europe/London", currency: "GBP", dialect: "gulf" },
+  { v: "de", key: "set.country_de", tz: "Europe/Berlin", currency: "EUR", dialect: "gulf" },
+  { v: "fr", key: "set.country_fr", tz: "Europe/Paris", currency: "EUR", dialect: "gulf" },
+];
 const SPECIALTIES = [
   { v: "dental", key: "cat.specialty.dental" },
   { v: "derma", key: "cat.specialty.derma" },
@@ -27,12 +51,25 @@ function GeneralSettings() {
   const { t } = useLang();
   if (!form) return null;
 
+  const country = COUNTRIES.find((c) => c.v === (form.country || "sa")) || COUNTRIES[0];
+
+  // Changing the country fills timezone + currency from the same row
+  // (the user can still change either afterwards) and the dialect
+  // follows on the server when the save lands.
+  const onCountry = (code) => {
+    const next = COUNTRIES.find((c) => c.v === code) || COUNTRIES[0];
+    set("country", next.v);
+    set("timezone", next.tz);
+    set("currency", next.currency);
+  };
+
   const submit = () =>
     save({
       name: form.name || "",
       specialty: form.specialty || "dental",
       size: form.size || "solo",
       status: form.status || "active",
+      country: form.country || "sa",
       timezone: form.timezone || "Asia/Riyadh",
       currency: form.currency || "SAR",
       retention_days: Number(form.retention_days) || 30,
@@ -78,6 +115,25 @@ function GeneralSettings() {
                 </select>
               </Field>
             </div>
+            <Field label={t("set.country_label")} hint={t("set.country_hint")}>
+              <select
+                className={inputClass}
+                value={form.country || "sa"}
+                onChange={(e) => onCountry(e.target.value)}
+              >
+                {COUNTRIES.map((c) => (
+                  <option key={c.v} value={c.v}>
+                    {t(c.key)}
+                  </option>
+                ))}
+              </select>
+              <p className="mt-1 text-[13px] leading-6 text-muted-foreground">
+                {t("set.country_dialect_line", {
+                  country: t(country.key),
+                  dialect: t(`set.dialect_${country.dialect}`),
+                })}
+              </p>
+            </Field>
             <Field label={t("set.clinic_status")} hint={t("set.clinic_status_hint")}>
               <select
                 className={inputClass}
@@ -147,6 +203,7 @@ function GeneralSettings() {
                 specialty: form.specialty || "dental",
                 size: form.size || "solo",
                 status: next,
+                country: form.country || "sa",
                 timezone: form.timezone || "Asia/Riyadh",
                 currency: form.currency || "SAR",
                 retention_days: Number(form.retention_days) || 30,

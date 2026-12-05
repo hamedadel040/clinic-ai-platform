@@ -371,6 +371,7 @@ async def clinic_public(session: AsyncSession, clinic: Clinic) -> dict:
     return {
         "id": str(clinic.id), "name": clinic.name, "specialty": clinic.specialty,
         "timezone": clinic.timezone, "currency": clinic.currency,
+        "country": clinic.country,
         "dialect": clinic.dialect, "response_language": clinic.response_language,
         "greeting": clinic.greeting, "agent_persona": clinic.persona_prompt,
         "show_prices": clinic.show_prices, "handoff_enabled": clinic.handoff_enabled,
@@ -689,6 +690,7 @@ class ClinicCreateRequest(BaseModel):
     specialty: str = "dental"
     timezone: str = "Asia/Riyadh"
     currency: str = "SAR"
+    country: str = "sa"
 
 
 @router.get("/clinics")
@@ -719,6 +721,10 @@ async def create_clinic(
     _require_admin(auth)
     if body.specialty not in ("dental", "derma"):
         raise HTTPException(status_code=422, detail="specialty must be dental or derma")
+    from app.modules.ai.agents.clinic.countries import COUNTRY_CODES, apply_country
+
+    if body.country not in COUNTRY_CODES:
+        raise HTTPException(status_code=422, detail="unknown country code")
     tenant = Tenant(name=body.name, lifecycle_state="active")
     session.add(tenant)
     await session.flush()
@@ -726,6 +732,7 @@ async def create_clinic(
         tenant_id=tenant.id, name=body.name, specialty=body.specialty,
         timezone=body.timezone, currency=body.currency,
     )
+    apply_country(clinic, body.country)
     session.add(clinic)
     await session.flush()
     seeds = {
@@ -753,7 +760,7 @@ async def get_clinic(clinic_id: str, auth: DashboardAuth = Auth, session: AsyncS
 
 
 _CLINIC_SCALARS = (
-    "name", "specialty", "timezone", "currency", "dialect",
+    "name", "specialty", "timezone", "currency",
     "response_language", "greeting", "persona_prompt", "show_prices",
     "handoff_enabled", "deposit_policy", "working_hours", "branches",
     "insurance", "payment_methods", "policies", "status",
@@ -761,6 +768,9 @@ _CLINIC_SCALARS = (
     "review_link", "retention_days", "group_name", "size", "plan", "slug",
     "modules", "module_settings", "limits", "sheet_id", "storage_adapter",
 )
+# "dialect" is deliberately NOT a scalar: it follows the country (see
+# countries.apply_country) and can only change via the "country" patch
+# below. "country" is handled separately for the same reason.
 
 
 class ClinicPatchRequest(BaseModel):
@@ -789,6 +799,16 @@ async def update_clinic(
     if patch.get("status") not in (None, "active", "paused", "draft"):
         raise HTTPException(status_code=422, detail="status must be active, paused or draft")
     changed: list[str] = []
+    if "country" in patch:
+        # Country is validated first and derives dialect + reply
+        # language (countries.apply_country). A direct "dialect" in the
+        # patch is ignored — the dialect follows the country only.
+        from app.modules.ai.agents.clinic.countries import COUNTRY_CODES, apply_country
+
+        if patch["country"] not in COUNTRY_CODES:
+            raise HTTPException(status_code=422, detail="unknown country code")
+        apply_country(clinic, patch["country"])
+        changed.append("country")
     for key in _CLINIC_SCALARS:
         if key in patch:
             setattr(clinic, key, patch[key])
@@ -1742,7 +1762,10 @@ async def get_agent_config(clinic_id: str | None = None, auth: DashboardAuth = A
     Also reports the clinic's effective model (``model`` + ``model_source``)
     and the curated ``model_options`` the dashboard picker may offer —
     every option id was verified on the Vercel AI Gateway model list.
+    The dialect is NOT settable here: it follows the clinic's country
+    (``country`` + ``country_options`` below) — see countries.py.
     """
+    from app.modules.ai.agents.clinic.countries import COUNTRY_OPTIONS
     from app.modules.ai.agents.clinic.llm import MODEL_OPTIONS
     from app.modules.ai.agents.clinic.llm_keys import effective_llm_model
 
@@ -1762,6 +1785,8 @@ async def get_agent_config(clinic_id: str | None = None, auth: DashboardAuth = A
         "clinic_id": str(clinic.id),
         "agent_persona": clinic.persona_prompt, "persona_prompt": clinic.persona_prompt,
         "greeting": clinic.greeting, "dialect": clinic.dialect,
+        "country": clinic.country,
+        "country_options": [dict(option) for option in COUNTRY_OPTIONS],
         "response_language": clinic.response_language,
         "show_prices": clinic.show_prices, "handoff_enabled": clinic.handoff_enabled,
         "model": model, "model_source": model_source,
@@ -1785,7 +1810,9 @@ async def update_agent_config(
     ``model`` switches the clinic's model (must be one of the verified
     ``MODEL_OPTIONS`` ids; null/empty clears back to the platform
     default) — unknown ids are 422, so a typo can never silently break
-    the clinic's turns."""
+    the clinic's turns. ``dialect`` is NOT accepted here anymore: the
+    dialect follows the clinic's country (PATCH /clinics/{id} with
+    ``country``) — a ``dialect`` key in the body is ignored."""
     from app.modules.ai.agents.clinic.llm import ALLOWED_MODEL_IDS
 
     _require_manage(auth)
@@ -1802,7 +1829,7 @@ async def update_agent_config(
             clinic.llm_model = raw.strip()
         else:
             raise HTTPException(status_code=422, detail="unknown model id")
-    for key in ("greeting", "dialect", "response_language", "show_prices", "handoff_enabled"):
+    for key in ("greeting", "response_language", "show_prices", "handoff_enabled"):
         if key in body:
             setattr(clinic, key, body[key])
     if isinstance(body.get("limits"), dict):
@@ -1960,8 +1987,11 @@ async def simulate_message(
     await session.flush()
     if conversation.status == "waiting_human":
         await session.commit()
+        # Paused thread: no canned reply — the dashboard shows the paused
+        # state from `paused: true`; the patient hears nothing from the
+        # agent until a human hands the thread back.
         return {"paused": True, "conversationId": str(conversation.id),
-                "reply": "البوت موقوف على المحادثة دي — الموظف هو اللي بيرد."}
+                "reply": None}
     agent_id = uuid.uuid5(uuid.NAMESPACE_DNS, f"clinic-agent:{clinic.tenant_id}")
     outcome = await run_clinic_turn(
         session,

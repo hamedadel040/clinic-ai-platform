@@ -222,9 +222,11 @@ export const setBotPaused = ({ data }) =>
 export const getAgentConfig = ({ data }) =>
   apiFetch(`/api/agent/config?clinic_id=${encodeURIComponent(data.clinicId)}`);
 
-// PATCH /api/agent/config?clinic_id= {agent_persona?, greeting?, dialect?,
+// PATCH /api/agent/config?clinic_id= {agent_persona?, greeting?,
 // response_language?, show_prices?, handoff_enabled?, limits?, faq?} ->
 // the updated config. Manager+; `faq` replaces the FAQ knowledge items.
+// The dialect is NOT set here — it follows the clinic's country
+// (PATCH /clinics/{id} with `country`).
 export const updateAgentConfig = ({ data }) =>
   apiFetch(`/api/agent/config?clinic_id=${encodeURIComponent(data.clinicId)}`, {
     method: "PATCH",

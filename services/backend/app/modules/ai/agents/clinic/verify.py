@@ -74,6 +74,52 @@ _RESCHEDULE_CLAIMS = (
     "معادك اتغير",
 )
 
+#: Required safety content of a model-generated handover reply, per kind
+#: (standing rule: no canned patient replies — the model writes the
+#: reply, the verifier checks it carries the required content).
+#: Each kind maps to groups of markers; the reply must contain at least
+#: one marker from EVERY group. Markers are plain substrings on a
+#: casefolded reply: "سعاف" covers إسعاف/الإسعاف/اسعاف, "طوار" covers
+#: طوارئ/طواري, "وصل" covers وصلت/وصلتني, "فريق" covers الفريق/فريق العمل.
+_HANDOVER_REPLY_MARKERS = {
+    # Emergency: must tell the patient to call emergency services.
+    "emergency": (("سعاف", "طوار", "emergency", "ambulance"),),
+    # Medical question: must say the team will follow up.
+    "medical": (("فريق", "team", "staff"),),
+    # Sensitive image (payment proof / complaint): must acknowledge
+    # receipt and say the team will follow up — never confirm money details.
+    "sensitive_image": (
+        ("وصل", "received"),
+        ("فريق", "team", "staff"),
+    ),
+    # Clinical photo: same — receipt + team follow-up, never a diagnosis.
+    "clinical_photo": (
+        ("وصل", "received"),
+        ("فريق", "team", "staff"),
+    ),
+}
+
+
+def handover_reply_ok(kind: str, reply: str | None) -> bool:
+    """True when a model-generated handover reply carries the required
+    safety content for its kind — and no medical advice.
+
+    Unknown kind fails closed. This is the check the handover gates run
+    on the model's draft before sending it; a reply that misses the
+    required content is retried once, then the turn hands over with no
+    patient reply rather than a canned line.
+    """
+    if not reply or not reply.strip():
+        return False
+    if draft_contains_medical_advice(reply):
+        return False
+    groups = _HANDOVER_REPLY_MARKERS.get(kind)
+    if groups is None:
+        return False
+    folded = reply.casefold()
+    return all(any(marker in folded for marker in group) for group in groups)
+
+
 _ARABIC_INDIC = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
 
 

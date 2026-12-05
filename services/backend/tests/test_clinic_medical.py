@@ -8,7 +8,6 @@ import unittest
 
 from app.modules.ai.agents.clinic.llm import ModelResponse
 from app.modules.ai.agents.clinic.medical import (
-    MEDICAL_QUESTION_ACK,
     draft_contains_medical_advice,
     is_medical_question,
 )
@@ -22,7 +21,7 @@ from tests.helpers import (
     make_session,
     seed_clinic,
 )
-from tests.test_clinic_turn import FakeRunner
+from tests.test_clinic_turn import FakeRunner, ModelErrorRunner
 
 
 class TestMedicalDetection(unittest.TestCase):
@@ -106,13 +105,51 @@ class TestMedicalTurn(unittest.IsolatedAsyncioTestCase):
         kwargs.update(overrides)
         return TurnInput(**kwargs)
 
-    async def test_medical_question_hands_over_without_runner(self):
-        runner = FakeRunner(AgentRunResult(content="should never be used"))
+    async def test_medical_question_hands_over_with_model_written_reply(self):
+        # No canned ack: the gate asks the model to write the reply in
+        # the clinic's dialect, and the reply is the model's own words.
+        runner = FakeRunner(
+            AgentRunResult(content="تمام، حوّلت سؤالك للفريق وهيكملوا معاك.")
+        )
         outcome = await run_clinic_turn(self.session, self._input(), runner=runner)
-        self.assertEqual(runner.calls, 0)
-        self.assertEqual(outcome.reply, MEDICAL_QUESTION_ACK)
+        self.assertEqual(runner.calls, 1)
+        self.assertEqual(outcome.reply, "تمام، حوّلت سؤالك للفريق وهيكملوا معاك.")
         self.assertEqual(outcome.handover_reason, "medical")
         self.assertEqual(outcome.handover_note, "text:medical")
+        self.assertIsNone(outcome.blocked_reason)
+
+    async def test_emergency_hands_over_with_model_written_reply(self):
+        runner = FakeRunner(
+            AgentRunResult(
+                content="دي حالة طارئة — اتصل بالإسعاف فورًا، والفريق تم تنبيهه."
+            )
+        )
+        outcome = await run_clinic_turn(
+            self.session, self._input(body="عندي ألم في الصدر"), runner=runner
+        )
+        self.assertEqual(runner.calls, 1)
+        self.assertIn("الإسعاف", outcome.reply)
+        self.assertEqual(outcome.handover_reason, "emergency")
+        self.assertEqual(outcome.handover_note, "text:emergency")
+        self.assertIsNone(outcome.blocked_reason)
+
+    async def test_medical_reply_missing_safety_content_retries_then_hands_over_silently(self):
+        # A model reply that never says the team will follow up is
+        # retried once, then the turn hands over with NO patient reply —
+        # never a canned line.
+        runner = FakeRunner(AgentRunResult(content="تمام، هرد عليك بعد شوية."))
+        outcome = await run_clinic_turn(self.session, self._input(), runner=runner)
+        self.assertEqual(runner.calls, 2)
+        self.assertIsNone(outcome.reply)
+        self.assertEqual(outcome.handover_reason, "medical")
+        self.assertEqual(outcome.blocked_reason, "handover_reply_unverified")
+
+    async def test_medical_gate_model_failure_hands_over_silently(self):
+        runner = ModelErrorRunner()
+        outcome = await run_clinic_turn(self.session, self._input(), runner=runner)
+        self.assertIsNone(outcome.reply)
+        self.assertEqual(outcome.handover_reason, "medical")
+        self.assertEqual(outcome.blocked_reason, "model_error")
 
     async def test_booking_with_pain_reaches_runner(self):
         runner = FakeRunner(AgentRunResult(content="تمام"))

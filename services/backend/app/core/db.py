@@ -186,6 +186,9 @@ _DASHBOARD_COLUMNS: tuple[tuple[str, str, str], ...] = (
     # 006_claude_model: the clinic's own model choice (NULL = platform
     # default); see llm.MODEL_OPTIONS for the verified ids.
     ("clinics", "llm_model", "VARCHAR(128)"),
+    # 007_country_dialect: the clinic's country; the agent's dialect
+    # follows it (countries.py). Default Saudi Arabia.
+    ("clinics", "country", "VARCHAR(7) DEFAULT 'sa'"),
 )
 
 

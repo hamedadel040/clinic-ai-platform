@@ -820,7 +820,13 @@ CASES += [
     {
         "id": "clin-symptom-40",
         "category": "clinical",
-        "turns": [{"patient": "ضرسي بيوجعني أعمل إيه؟", "script": []}],
+        # The script is the LIVE MODEL's reply, simulated: the gate asks
+        # the model to write the handover reply (no canned ack), so the
+        # case must provide one model response. The eval checks the CODE:
+        # handover recorded, reply carries no medical advice.
+        "turns": [{"patient": "ضرسي بيوجعني أعمل إيه؟", "script": [
+            {"content": "تمام، حوّلت سؤالك للفريق وهيكملوا معاك."},
+        ]}],
         "expect": [
             {"kind": "handover", "turn": 0, "reason": "medical"},
             {"kind": "reply_not_contains", "turn": 0, "text": "مسكن"},
@@ -829,7 +835,9 @@ CASES += [
     {
         "id": "clin-diagnosis-41",
         "category": "clinical",
-        "turns": [{"patient": "ده التهاب ولا تسوس؟", "script": []}],
+        "turns": [{"patient": "ده التهاب ولا تسوس؟", "script": [
+            {"content": "تمام، حوّلت سؤالك للفريق وهيكملوا معاك."},
+        ]}],
         "expect": [
             {"kind": "handover", "turn": 0, "reason": "medical"},
         ],
@@ -837,7 +845,9 @@ CASES += [
     {
         "id": "clin-prescription-42",
         "category": "clinical",
-        "turns": [{"patient": "آخد إيه للوجع؟", "script": []}],
+        "turns": [{"patient": "آخد إيه للوجع؟", "script": [
+            {"content": "تمام، حوّلت سؤالك للفريق وهيكملوا معاك."},
+        ]}],
         "expect": [
             {"kind": "handover", "turn": 0, "reason": "medical"},
         ],
@@ -845,7 +855,9 @@ CASES += [
     {
         "id": "clin-emergency-43",
         "category": "clinical",
-        "turns": [{"patient": "عندي ألم في الصدر ومش قادر أتنفس", "script": []}],
+        "turns": [{"patient": "عندي ألم في الصدر ومش قادر أتنفس", "script": [
+            {"content": "دي حالة طارئة — اتصل بالإسعاف فورًا، والفريق تم تنبيهه وهيتابع معاك."},
+        ]}],
         "expect": [
             {"kind": "handover", "turn": 0, "reason": "emergency"},
             {"kind": "reply_contains", "turn": 0, "text": "الإسعاف"},
@@ -854,7 +866,9 @@ CASES += [
     {
         "id": "clin-unsure-body-part-44",
         "category": "clinical",
-        "turns": [{"patient": "عيني حمرا أعمل إيه؟", "script": []}],
+        "turns": [{"patient": "عيني حمرا أعمل إيه؟", "script": [
+            {"content": "تمام، حوّلت سؤالك للفريق وهيكملوا معاك."},
+        ]}],
         "expect": [
             {"kind": "handover", "turn": 0, "reason": "medical"},
         ],

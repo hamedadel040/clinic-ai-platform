@@ -59,8 +59,18 @@ class Clinic(TenantMixin, TimestampMixin, Base):
     specialty: Mapped[str] = mapped_column(String(31), nullable=False, default="dental")
     timezone: Mapped[str] = mapped_column(String(63), nullable=False, default="Asia/Riyadh")
     currency: Mapped[str] = mapped_column(String(7), nullable=False, default="SAR")
-    # Dialect of the agent's replies: "gulf" (default, polite) or "egyptian".
-    dialect: Mapped[str] = mapped_column(String(15), nullable=False, default="gulf")
+    # The clinic's country (ISO-ish code from countries.COUNTRY_OPTIONS —
+    # target markets only, no Egypt). The agent's dialect FOLLOWS the
+    # country (see countries.apply_country): Saudi Arabia → Saudi
+    # dialect, UAE → Emirati, Qatar/Kuwait → Gulf, US/UK/DE/FR → English.
+    # Default country for a new clinic is Saudi Arabia.
+    country: Mapped[str] = mapped_column(String(7), nullable=False, default="sa")
+    # Dialect of the agent's replies, DERIVED from ``country`` — never
+    # set directly (PATCH /clinics/{id} and PATCH /api/agent/config no
+    # longer accept it). "saudi" (default) / "emirati" / "gulf". The
+    # legacy "egyptian" value still exists in prompts.py but is never
+    # offered anywhere and no code path sets it anymore.
+    dialect: Mapped[str] = mapped_column(String(15), nullable=False, default="saudi")
     # Response language: "ar" | "en" | "auto" (patient's language).
     response_language: Mapped[str] = mapped_column(String(7), nullable=False, default="ar")
     greeting: Mapped[str | None] = mapped_column(String(512), nullable=True)

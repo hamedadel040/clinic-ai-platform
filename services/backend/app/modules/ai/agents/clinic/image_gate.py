@@ -4,7 +4,8 @@ AGENT-CLINIC-PLAN.md §4: the product-matching pipeline is DROPPED
 (clinics have no product catalog to match against). What stays is the
 one closed-vocabulary classifier call, with clinic kinds:
 
-* ``payment_proof`` / ``complaint`` → fixed ack + handover, no model call.
+* ``payment_proof`` / ``complaint`` → model-generated reply + handover,
+  no model call on the image's content.
 * ``clinical_photo`` (rash, tooth, wound, X-ray) → handover with reason
   ``medical`` — never diagnosed, never described back as a diagnosis.
 * ``other`` → the model answers from the image itself, no retrieval egress.
@@ -42,12 +43,12 @@ _IMAGE_CLASSIFY_PROMPT = (
 #: BEFORE any model call on the image's content.
 SENSITIVE_IMAGE_KINDS = frozenset({ImageKind.PAYMENT_PROOF, ImageKind.COMPLAINT})
 
-#: Fixed ack for a sensitive image (receipt stated, no money details
-#: confirmed, no diagnosis offered).
-SENSITIVE_IMAGE_ACK = "وصلتني الصورة، وحوّلتها لفريق العمل يتابعوا معاك فيها في أقرب وقت."
-
-#: Fixed ack for a clinical photo (no diagnosis, no reassurance).
-CLINICAL_PHOTO_ACK = "وصلتني الصورة، وحوّلتها لفريق العيادة — حد من الفريق هيكمل معاك."
+# NOTE: there used to be fixed ack strings here (SENSITIVE_IMAGE_ACK /
+# CLINICAL_PHOTO_ACK). They are gone on purpose: standing rule — every
+# reply the patient sees is computed live by the model, so the image
+# gate asks the model to write the handover reply
+# (``handover_reply.generate_handover_reply``) and the verifier checks
+# it carries the required content. No canned line ever reaches a patient.
 
 
 async def classify_image_kind(client, image_url: str) -> ImageKind:

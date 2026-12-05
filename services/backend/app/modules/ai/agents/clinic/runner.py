@@ -108,7 +108,7 @@ class SimpleRunner:
             # callers, so the agent always ran with no dialect line.
             style_directive=style_directive
             or StyleDirective(
-                dialect=clinic.dialect or "gulf",
+                dialect=clinic.dialect or "saudi",
                 response_language=clinic.response_language or "ar",
             ),
             greeting=clinic.greeting,

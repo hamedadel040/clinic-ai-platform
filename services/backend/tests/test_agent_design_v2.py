@@ -11,11 +11,11 @@ import uuid
 
 from app.modules.ai.agents.clinic import booking_flow
 from app.modules.ai.agents.clinic.medical import (
-    EMERGENCY_ACK,
     classify_medical,
     draft_contains_medical_advice,
     is_emergency,
 )
+from app.modules.ai.agents.clinic.verify import handover_reply_ok
 from app.modules.ai.agents.clinic.prompts import CLINIC_BASE_SYSTEM_PROMPT
 from app.modules.ai.agents.clinic.tools import appointments
 from app.modules.ai.agents.clinic.tools._shared import ToolContext
@@ -69,9 +69,32 @@ class TestMedicalTiers(unittest.TestCase):
             classify_medical("عندي نزيف شديد وعايز أحجز بكرة"), "emergency"
         )
 
-    def test_emergency_ack_tells_patient_to_call_ambulance(self):
-        self.assertIn("الإسعاف", EMERGENCY_ACK)
-        self.assertNotIn("متقلقش", EMERGENCY_ACK)
+    def test_emergency_handover_reply_must_tell_patient_to_call_ambulance(self):
+        # No canned ack anymore — the model writes the reply, the verifier
+        # checks it carries the safety content (call emergency services,
+        # no reassurance, no diagnosis).
+        self.assertTrue(
+            handover_reply_ok(
+                "emergency",
+                "دي حالة طارئة — اتصل بالإسعاف فورًا، والفريق تم تنبيهه.",
+            )
+        )
+        self.assertTrue(
+            handover_reply_ok(
+                "emergency",
+                "This is an emergency — call emergency services right now.",
+            )
+        )
+        self.assertFalse(
+            handover_reply_ok("emergency", "تمام، حوّلت رسالتك للفريق.")
+        )
+        self.assertFalse(
+            handover_reply_ok(
+                "emergency", "اتصل بالإسعاف فورًا، متقلقش دي حاجة بسيطة."
+            )
+        )
+        self.assertFalse(handover_reply_ok("emergency", ""))
+        self.assertFalse(handover_reply_ok("unknown_kind", "اتصل بالإسعاف."))
 
     def test_unsure_body_part_question_is_clinical(self):
         self.assertEqual(classify_medical("عيني حمرا أعمل إيه؟"), "possibly_clinical")

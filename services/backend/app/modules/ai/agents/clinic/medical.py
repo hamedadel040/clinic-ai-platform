@@ -329,26 +329,3 @@ def draft_contains_medical_advice(reply: str | None) -> bool:
         return False
     return _contains_any(folded, _DRAFT_MEDICAL_ADVICE)
 
-
-#: Fixed ack for a gated medical question — no diagnosis, no advice, no
-#: medical reassurance ("don't worry, it's nothing" is forbidden by the
-#: prompt for exactly this reason).
-MEDICAL_QUESTION_ACK = (
-    "سؤالك ده محتاج حد من الفريق يرد عليه — حوّلته للفريق وهيكملوا معاك."
-)
-
-#: Fixed ack for a red-flag emergency — no triage, no reassurance, no
-#: appointment offer. Tells the patient to call emergency services now
-#: and hands over immediately with reason ``emergency``.
-EMERGENCY_ACK = (
-    "دي حالة طارئة — اتصل بالإسعاف فورًا، وحوّلت رسالتك للفريق عشان "
-    "يتابعوا معاك دلوقتي."
-)
-
-#: Fixed reply when a handover is recorded outside the clinic's working
-#: hours: the escalation is kept (staff see it first thing), and the
-#: patient is told when to expect a callback — without inventing a time.
-OUTSIDE_HOURS_HANDOVER_ACK = (
-    "الفريق مش متاح دلوقتي، بس سجّلت رسالتك وحوّلتها ليهم — هيكلموك "
-    "في أول وقت شغل."
-)

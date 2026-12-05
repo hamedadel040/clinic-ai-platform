@@ -306,8 +306,10 @@ async def clinic_chat(
                 pass
         if outcome.handover_reason is not None:
             # Policy-level exits (sensitive/clinical image, grounding
-            # failure): the patient hears the fixed ack (or nothing, on
-            # grounding failure) and a human takes the thread.
+            # failure, model failure): the patient hears the
+            # model-generated handover reply — or nothing, when the model
+            # could not produce a verified one — and a human takes the
+            # thread. No canned line ever reaches the patient.
             reason = outcome.handover_reason
             if reason == "policy":
                 reason = "complex_problem"

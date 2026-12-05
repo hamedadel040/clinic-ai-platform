@@ -152,22 +152,49 @@ CLINIC_BASE_SYSTEM_PROMPT = (
 class StyleDirective:
     """Server-chosen voice settings (rides after the persona).
 
-    ``dialect``: "gulf" (polite Gulf, default) or "egyptian".
+    ``dialect``: "saudi" (default) / "emirati" / "gulf" — derived from
+    the clinic's country (see countries.py). The legacy "egyptian"
+    value is still rendered here but is never offered anywhere.
     ``response_language``: "ar" | "en" | "auto".
     ``formality``: free-form note, e.g. "formal" / "friendly".
     """
 
-    dialect: str = "gulf"
+    dialect: str = "saudi"
     response_language: str = "ar"
     formality: str = "friendly"
 
 
+#: Per-dialect speaking guidance — real vocabulary, greetings and
+#: politeness forms, not just a label, so each dialect actually
+#: changes how the agent speaks.
+DIALECT_GUIDANCE = {
+    "saudi": (
+        "اللهجة: سعودية. تكلم باللهجة السعودية: «هلا»، «وش»، «كيف حالك»، "
+        "«أبشر»، «طيب»، «تمام»، «الحين»، «بكرة»، «عشان». رحّب بأسلوب "
+        "مهذب مثل «حياك الله». تجنب تمامًا الكلمات المصرية مثل «عايز» "
+        "و«إزاي» و«كده» و«دلوقتي» و«بص»."
+    ),
+    "emirati": (
+        "اللهجة: إماراتية. تكلم باللهجة الإماراتية: «هلا»، «شو»، «كيف "
+        "الحال»، «زين»، «وايد»، «الحين»، «باجر» للغد، «إن شاء الله». "
+        "رحّب بأسلوب مهذب مثل «حياك الله». تجنب تمامًا الكلمات المصرية "
+        "مثل «عايز» و«إزاي» و«كده» و«دلوقتي» و«بص»."
+    ),
+    "gulf": (
+        "اللهجة: خليجية مهذبة. تكلم باللهجة الخليجية: «هلا»، «كيف حالك»، "
+        "«طيب»، «تمام»، «الحين»، «بكرة». تجنب تمامًا الكلمات المصرية "
+        "مثل «عايز» و«إزاي» و«كده» و«دلوقتي» و«بص»."
+    ),
+    # Legacy value — never offered in the UI, kept so old rows still render.
+    "egyptian": "اللهجة: مصرية ودودة.",
+}
+
+
 def style_directive_text(directive: StyleDirective) -> str:
     """Render a style directive as prompt lines (after the persona)."""
-    dialect_line = {
-        "gulf": "اللهجة: خليجية مهذبة.",
-        "egyptian": "اللهجة: مصرية ودودة.",
-    }.get(directive.dialect, f"اللهجة: {directive.dialect}.")
+    dialect_line = DIALECT_GUIDANCE.get(
+        directive.dialect, f"اللهجة: {directive.dialect}."
+    )
     language_line = {
         "ar": "لغة الرد: العربية.",
         "en": "لغة الرد: الإنجليزية.",

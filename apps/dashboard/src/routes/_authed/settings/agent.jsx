@@ -14,9 +14,11 @@ export const Route = createFileRoute("/_authed/settings/agent")({
 
 // Dedicated agent page — everything the agent does lives here, in plain
 // words. Data comes from GET/PATCH /api/agent/config (never invented
-// fields): greeting, dialect (gulf/egyptian), response_language
-// (ar/en/auto), show_prices, handoff_enabled, persona, limits, FAQ,
-// spend_today_usd. On/off is the clinic status (same switch as the
+// fields): greeting, response_language (ar/en/auto), show_prices,
+// handoff_enabled, persona, limits, FAQ, spend_today_usd. The dialect
+// is NOT picked here: it follows the clinic's country (GET returns
+// ``country`` + ``country_options``; the country itself is picked on the
+// General settings page). On/off is the clinic status (same switch as the
 // General page's danger zone) — there is no separate agent-level flag.
 // The LLM key itself is NOT here: it lives on the server, see the
 // "AI key" settings page.
@@ -89,7 +91,6 @@ function AgentSettings() {
     mutation.mutate({
       agent_persona: form.agent_persona || "",
       greeting: form.greeting || "",
-      dialect: form.dialect || "gulf",
       response_language: form.response_language || "ar",
       show_prices: !!form.show_prices,
       handoff_enabled: !!form.handoff_enabled,
@@ -157,14 +158,15 @@ function AgentSettings() {
               </select>
             </Field>
             <Field label={t("set.agent_dialect_label")} hint={t("set.agent_dialect_hint")}>
-              <select
-                className={inputClass}
-                value={form.dialect || "gulf"}
-                onChange={(e) => set("dialect", e.target.value)}
-              >
-                <option value="gulf">{t("set.agent_dialect_gulf")}</option>
-                <option value="egyptian">{t("set.agent_dialect_egyptian")}</option>
-              </select>
+              <div className="rounded-xl border border-border bg-muted/40 px-3 py-2.5 text-[15px] leading-7">
+                {t("set.country_dialect_line", {
+                  country: t(`set.country_${form.country || "sa"}`),
+                  dialect: t(`set.dialect_${form.dialect || "saudi"}`),
+                })}
+              </div>
+              <p className="mt-1 text-[13px] leading-6 text-muted-foreground">
+                {t("set.agent_dialect_from_country")}
+              </p>
             </Field>
           </div>
         </SectionCard>

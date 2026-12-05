@@ -125,7 +125,8 @@ clinics, anyone else sees only their own.
 ## Clinics
 
 `<Clinic>` shape (public — never a token):
-`{id, name, specialty: dental|derma, timezone, currency, dialect,
+`{id, name, specialty: dental|derma, timezone, currency,
+country: sa|ae|qa|kw|us|gb|de|fr, dialect: saudi|emirati|gulf,
 response_language, greeting, agent_persona (= persona_prompt),
 show_prices, handoff_enabled, deposit_policy, working_hours: [{weekday
 0–6 Mon=0, open, close}], branches, insurance, payment_methods,
@@ -304,7 +305,8 @@ content_type, media_url, wa_message_id, created_at}`.
 
 ### `GET /api/agent/config?clinic_id=` — Bearer
 `{clinic_id, agent_persona, persona_prompt, greeting, dialect,
-response_language, show_prices, handoff_enabled, model,
+country, country_options: [{code, dialect, timezone, currency,
+response_language}…], response_language, show_prices, handoff_enabled, model,
 model_source: "clinic" | "platform",
 model_options: [{id, label, provider}…], limits:
 {max_bot_msgs_per_conversation_per_day, llm_daily_budget_usd},
@@ -314,12 +316,88 @@ model (§Models — Claude): its own choice when set, else the platform
 picker may offer (every id verified on the gateway).
 
 ### `PATCH /api/agent/config?clinic_id=` — Bearer, manager+
-`{agent_persona?|persona_prompt?, greeting?, dialect?,
+`{agent_persona?|persona_prompt?, greeting?,
 response_language?, show_prices?, handoff_enabled?, model?, limits?,
 faq?: [{q, a}]}` (`faq` replaces the FAQ knowledge items).
 `model` must be one of the verified `model_options` ids; null/empty
 clears back to the platform default; an unknown id is **422**.
 Response: the updated config (same shape as `GET`).
+
+### Country → dialect (the dialect follows the country)
+(General settings, `PATCH /api/clinics/{id}` with `{"patch":
+{"country": "<code>"}}`) and the agent's dialect follows automatically
+(`app/modules/ai/agents/clinic/countries.py`):
+
+| country | dialect | reply language | timezone | currency |
+|---|---|---|---|---|
+| `sa` Saudi Arabia | `saudi` | `ar` | Asia/Riyadh | SAR |
+| `ae` UAE | `emirati` | `ar` | Asia/Dubai | AED |
+| `qa` Qatar | `gulf` | `ar` | Asia/Qatar | QAR |
+| `kw` Kuwait | `gulf` | `ar` | Asia/Kuwait | KWD |
+| `us` United States | `gulf` | `en` | America/New_York | USD |
+| `gb` United Kingdom | `gulf` | `en` | Europe/London | GBP |
+| `de` Germany | `gulf` | `en` | Europe/Berlin | EUR |
+| `fr` France | `gulf` | `en` | Europe/Paris | EUR |
+
+Unknown country → **422**. A direct `dialect` key in `PATCH
+/api/clinics/{id}` or `PATCH /api/agent/config` is ignored — the
+dialect can only change via the country. Default country for a new
+clinic is `sa` / Saudi dialect. The prompt carries real per-dialect
+guidance (Saudi / Emirati vocabulary, greetings, politeness forms) in
+`prompts.py: DIALECT_GUIDANCE`. There is NO Egypt option anywhere
+(no `eg` country, no Egyptian dialect offered); the legacy
+`"egyptian"` dialect value still renders in prompts for old rows but
+no code path sets it.
+
+### No canned patient replies (standing rule)
+
+Every reply the patient sees is computed live by the model — no canned
+lines, no pre-written fallback replies. The deleted hardcoded acks
+(`MEDICAL_QUESTION_ACK`, `EMERGENCY_ACK`,
+`OUTSIDE_HOURS_HANDOVER_ACK`, `SENSITIVE_IMAGE_ACK`,
+`CLINICAL_PHOTO_ACK`, the "temporary connection problem" model-error
+reply) are gone; `tests/test_no_canned_replies.py` scans the backend
+source for them.
+
+How each case works now (`app/modules/ai/agents/clinic/handover_reply.py`):
+
+- **Medical / emergency / sensitive-image / clinical-photo handover:**
+  the gate still decides the handover in code, but the reply is written
+  live by the model, in the clinic's dialect, under strict per-kind
+  rules in the prompt. `verify.handover_reply_ok(kind, reply)` checks
+  the draft carries the required safety content (emergency → must tell
+  the patient to call emergency services; medical → must say the team
+  will follow up; image → must acknowledge receipt + team follow-up)
+  and no medical advice; the full `verify_reply` gate runs too. A draft
+  that misses the content is retried once, then the turn hands over
+  with `reply: null` and `blocked_reason: handover_reply_unverified` —
+  never a canned line. Outside working hours the model is told the team
+  is off-hours and must promise a callback at the start of working
+  hours, without inventing a time.
+- **Model failure** (`DomainError` after the client's own retries): one
+  retry inside the turn deadline, then handover (`handover_reason:
+  "policy"`, `handover_note: "model_error"`, packet recorded) with
+  `reply: null` and `blocked_reason: "model_error"`. No human is woken
+  for a single transient failure that clears on retry; a persistent
+  failure is a handover.
+- **Empty model reply:** `reply: null`, `blocked_reason: "empty_reply"`.
+- **No LLM configured:** `POST /agent/clinic/chat` and `POST
+  /api/agent/simulate` answer 503 — never a fake reply.
+- **Paused thread** (`waiting_human`): `POST /api/agent/simulate`
+  answers `{paused: true, reply: null}`; the dashboard shows the paused
+  state from the flag.
+
+Explicit boundary (still fixed, by design): the booking confirmation
+and slot-taken replies (`booking_flow.confirmation_text` /
+`slot_taken_text`) are still rendered in code from the committed DB row
+— the verified read-back. The model never phrases a booking
+confirmation, so it cannot hallucinate a time; the verifier checks any
+confirmation claim against a real booking. Likewise the scheduled
+job messages (`jobs.py`: booking confirmation, reminder, no-show
+follow-up) are still fixed renderings of appointment facts, not
+conversational replies. If the clinic wants those model-phrased too,
+that is a separate change (the verifier already checks confirmation
+claims against bookings).
 
 ## Models — Claude (per-clinic model choice)
 
@@ -584,6 +662,15 @@ backfills the column idempotently at startup, same as 005):
 
 - `clinics`: `llm_model VARCHAR(128)` — the clinic's own model choice
   (NULL = platform default); see §Models — Claude.
+
+`migrations/007_country_dialect.sql` (apply to Supabase; the app also
+backfills the column idempotently at startup, same as 005/006):
+
+- `clinics`: `country VARCHAR(7) DEFAULT 'sa'` — the clinic's country;
+  the agent's dialect follows it (see §Agent — Country → dialect).
+  Existing rows default to `sa`; rows that still had the generic
+  `gulf` dialect move to the new `saudi` default; legacy `egyptian`
+  rows are left untouched.
 
 Config: `JOBS_RUN_SECRET` added to `app/core/config.py` and
 `.env.example` (empty = `/api/jobs/run` answers 503). `ANTHROPIC_API_KEY`,
