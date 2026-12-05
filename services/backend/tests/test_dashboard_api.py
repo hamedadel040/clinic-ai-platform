@@ -460,6 +460,97 @@ class TestDashboardApi(unittest.TestCase):
         jobs2 = self.client.get("/api/jobs", headers=self._owner_a).json()["jobs"]
         self.assertTrue(any(j["type"] == "waitlist_offer" for j in jobs2))
 
+    # ------------------------------------------------------------ cancel + jobs (P1-3)
+    def test_cancel_cancels_all_pending_job_kinds(self):
+        # The old dashboard cancel hard-deleted only the two reminders
+        # and left confirmation / post-visit / review / treatment /
+        # no-show jobs pending. Every pending job for the appointment
+        # must be cancelled — except the fresh waitlist_offer, which the
+        # cancel itself creates for the freed slot.
+        starts = (datetime.now(UTC) + timedelta(days=2)).replace(
+            hour=10, minute=0, second=0, microsecond=0)
+        appt = self.client.post("/api/appointments", headers=self._owner_a, json={
+            "patient_phone": "+966500000050", "patient_name": "اختبار الإلغاء",
+            "service_name": "تنظيف", "starts_at": starts.isoformat(),
+            "status": "confirmed", "source": "staff",
+        }).json()
+
+        async def _seed_extra():
+            async with SessionLocal() as session:
+                for kind in ("post_visit", "review_request",
+                             "treatment_followup", "no_show_followup"):
+                    session.add(ClinicAgentJob(
+                        tenant_id=self.tenant_a, clinic_id=self.clinic_a_id,
+                        kind=kind, appointment_id=uuid.UUID(appt["id"]),
+                        patient_phone="+966500000050",
+                        run_at=datetime.now(UTC) + timedelta(days=1),
+                        status="pending", payload={}))
+                await session.commit()
+        _run(_seed_extra())
+        self.client.post("/api/waitlist", headers=self._owner_a, json={
+            "patient_phone": "+966500000051", "patient_name": "ليلى"})
+        cancelled = self.client.post(f"/api/appointments/{appt['id']}/cancel",
+                                     headers=self._owner_a)
+        self.assertEqual(cancelled.status_code, 200, cancelled.text)
+        self.assertEqual(cancelled.json()["status"], "cancelled")
+        jobs = [j for j in self.client.get("/api/jobs?limit=100",
+                                           headers=self._owner_a).json()["jobs"]
+                if j.get("appointment_id") == appt["id"]]
+        offers = [j for j in jobs if j["type"] == "waitlist_offer"]
+        self.assertEqual(len(offers), 1)
+        self.assertEqual(offers[0]["status"], "pending")
+        others = [j for j in jobs if j["type"] != "waitlist_offer"]
+        self.assertTrue(others)
+        self.assertTrue(all(j["status"] == "cancelled" for j in others),
+                        [(j["type"], j["status"]) for j in others])
+
+    def test_runner_skips_jobs_for_cancelled_appointments(self):
+        # Belt and braces for any job a cancel path missed: the runner
+        # must never send a message for a cancelled appointment. The
+        # appointment is cancelled behind the API's back here, so its
+        # due reminder is still pending when the runner sees it.
+        starts = (datetime.now(UTC) + timedelta(days=2)).replace(
+            hour=10, minute=0, second=0, microsecond=0)
+        appt = self.client.post("/api/appointments", headers=self._owner_a, json={
+            "patient_phone": "+966500000060", "patient_name": "اختبار التشغيل",
+            "service_name": "تنظيف", "starts_at": starts.isoformat(),
+            "status": "confirmed", "source": "staff",
+        }).json()
+
+        async def _seed_due_and_cancel():
+            async with SessionLocal() as session:
+                session.add(ClinicAgentJob(
+                    tenant_id=self.tenant_a, clinic_id=self.clinic_a_id,
+                    kind="reminder_24h", appointment_id=uuid.UUID(appt["id"]),
+                    patient_phone="+966500000060",
+                    run_at=datetime.now(UTC) - timedelta(minutes=1),
+                    status="pending", payload={}))
+                row = (await session.execute(
+                    select(Appointment).where(
+                        Appointment.id == uuid.UUID(appt["id"])))).scalar_one()
+                row.status = "cancelled"
+                await session.commit()
+        _run(_seed_due_and_cancel())
+        run = self.client.post("/api/jobs/run-now", headers=self._owner_a)
+        self.assertEqual(run.status_code, 200, run.text)
+        self.assertGreaterEqual(run.json()["skipped"], 1)
+        jobs = [j for j in self.client.get("/api/jobs?limit=100",
+                                           headers=self._owner_a).json()["jobs"]
+                if j.get("appointment_id") == appt["id"]
+                and j["type"] == "reminder_24h"]
+        skipped = [j for j in jobs if j["status"] == "cancelled"
+                   and j.get("last_error") == "appointment_cancelled"]
+        self.assertTrue(skipped, jobs)
+
+        # Nothing was ever queued for that patient: no WhatsApp customer
+        # row was created for the cancelled appointment's phone.
+        async def _no_customer():
+            async with SessionLocal() as session:
+                return (await session.execute(select(Customer).where(
+                    Customer.tenant_id == self.tenant_a,
+                    Customer.phone == "+966500000060"))).scalar_one_or_none()
+        self.assertIsNone(_run(_no_customer()))
+
     # ------------------------------------------------------------ staff
     def test_staff_assign_and_roles(self):
         listed = self.client.get("/api/staff", headers=self._owner_a)
