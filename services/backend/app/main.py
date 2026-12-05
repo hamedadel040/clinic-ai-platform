@@ -68,6 +68,7 @@ from app.modules.conversations.router import (
     webhook_router,
 )
 from app.routers.dashboard import router as dashboard_router
+from app.routers.sync import router as sync_router
 
 app = FastAPI(title="Clinic Platform Backend", version="0.1.0")
 
@@ -127,6 +128,7 @@ app.include_router(webhook_router)
 app.include_router(public_router)
 app.include_router(templates_router)
 app.include_router(dashboard_router)
+app.include_router(sync_router)
 
 
 @app.get("/health")

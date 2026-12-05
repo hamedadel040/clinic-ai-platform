@@ -1,0 +1,31 @@
+[package]
+name = "clinic-agent-desktop"
+version = "0.1.0"
+description = "Clinic Agent desktop shell (Tauri 2) — the dashboard SPA with an offline SQLite store and a sync engine"
+authors = ["Hamed Adel"]
+edition = "2021"
+
+[lib]
+name = "clinic_agent_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "clinic-agent-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+reqwest = { version = "0.12", features = ["blocking", "rustls-tls", "json"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+
+[dev-dependencies]
+tempfile = "3"

@@ -91,6 +91,7 @@ from app.modules.ai.agents.clinic.models import (
     Patient,
     WaitlistEntry,
 )
+from app.modules.ai.agents.clinic.models import record_sync_deletion
 from app.modules.conversations.models import Conversation, Message
 from app.modules.conversations.policy import OutboundBlockedError
 from app.modules.conversations.service import ConversationService
@@ -147,6 +148,28 @@ def _parse_uuid(raw: str | None) -> uuid.UUID | None:
         return uuid.UUID(str(raw))
     except (TypeError, ValueError):
         return None
+
+
+def _parse_since(raw: str | None) -> datetime | None:
+    """Parse a delta-sync ``since`` watermark (ISO-8601) to a UTC instant.
+
+    A naive value is read as UTC (the same rule as ``_s`` for storage).
+    ``None`` means "no watermark — full pull". An unparseable value is a
+    422, not a silent full pull: a client that meant to resume would
+    otherwise re-download everything and, worse, believe it was caught
+    up. ``since`` is INCLUSIVE (``updated_at >= since``): rows sharing
+    the watermark timestamp are re-delivered, and the client upserts by
+    id, so resuming a truncated page can never skip a row.
+    """
+    if not raw:
+        return None
+    try:
+        value = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="since must be an ISO-8601 timestamp") from None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 def _today_str(timezone: str | None) -> str:
@@ -348,17 +371,18 @@ async def _faq_items(session: AsyncSession, clinic: Clinic) -> list[dict]:
     return [{"q": r.title, "a": r.content} for r in rows]
 
 
-async def _services_of(session: AsyncSession, clinic: Clinic) -> list[dict]:
-    rows = (
-        await session.execute(
-            select(ClinicService)
-            .where(
-                ClinicService.tenant_id == clinic.tenant_id,
-                ClinicService.clinic_id == clinic.id,
-            )
-            .order_by(ClinicService.created_at)
+async def _services_of(session: AsyncSession, clinic: Clinic, since: datetime | None = None) -> list[dict]:
+    stmt = (
+        select(ClinicService)
+        .where(
+            ClinicService.tenant_id == clinic.tenant_id,
+            ClinicService.clinic_id == clinic.id,
         )
-    ).scalars().all()
+        .order_by(ClinicService.created_at)
+    )
+    if since is not None:
+        stmt = stmt.where(ClinicService.updated_at >= since)
+    rows = (await session.execute(stmt)).scalars().all()
     return [
         {
             "id": str(r.id), "name": r.name, "description": r.description,
@@ -370,17 +394,18 @@ async def _services_of(session: AsyncSession, clinic: Clinic) -> list[dict]:
     ]
 
 
-async def _doctors_of(session: AsyncSession, clinic: Clinic) -> list[dict]:
-    rows = (
-        await session.execute(
-            select(Doctor)
-            .where(
-                Doctor.tenant_id == clinic.tenant_id,
-                Doctor.clinic_id == clinic.id,
-            )
-            .order_by(Doctor.created_at)
+async def _doctors_of(session: AsyncSession, clinic: Clinic, since: datetime | None = None) -> list[dict]:
+    stmt = (
+        select(Doctor)
+        .where(
+            Doctor.tenant_id == clinic.tenant_id,
+            Doctor.clinic_id == clinic.id,
         )
-    ).scalars().all()
+        .order_by(Doctor.created_at)
+    )
+    if since is not None:
+        stmt = stmt.where(Doctor.updated_at >= since)
+    rows = (await session.execute(stmt)).scalars().all()
     return [
         {
             "id": str(r.id), "name": r.name, "title": r.title,
@@ -444,7 +469,7 @@ def _job_out(j: ClinicAgentJob) -> dict:
         "appointment_id": _s(j.appointment_id), "patient_phone": j.patient_phone,
         "run_at": _s(j.run_at), "status": j.status, "payload": j.payload or {},
         "attempts": j.attempts or 0, "last_error": j.last_error,
-        "created_at": _s(j.created_at),
+        "created_at": _s(j.created_at), "updated_at": _s(j.updated_at),
     }
 
 
@@ -959,6 +984,16 @@ async def update_clinic(
             setattr(clinic, key, patch[key])
             changed.append(key)
     if "services" in patch:
+        # The replace hard-deletes every service row: tombstone each
+        # one first, or the desktop delta sync would never learn the
+        # old ids vanished (the new rows arrive with new ids).
+        for (old_id,) in (await session.execute(
+            select(ClinicService.id).where(
+                ClinicService.tenant_id == clinic.tenant_id,
+                ClinicService.clinic_id == clinic.id,
+            )
+        )).all():
+            await record_sync_deletion(session, clinic.tenant_id, "services", old_id)
         await session.execute(
             sa_delete(ClinicService).where(
                 ClinicService.tenant_id == clinic.tenant_id,
@@ -978,6 +1013,14 @@ async def update_clinic(
             ))
         changed.append("services")
     if "doctors" in patch:
+        # Same tombstoning as services above: the replace hard-deletes.
+        for (old_id,) in (await session.execute(
+            select(Doctor.id).where(
+                Doctor.tenant_id == clinic.tenant_id,
+                Doctor.clinic_id == clinic.id,
+            )
+        )).all():
+            await record_sync_deletion(session, clinic.tenant_id, "doctors", old_id)
         await session.execute(
             sa_delete(Doctor).where(
                 Doctor.tenant_id == clinic.tenant_id,
@@ -1071,26 +1114,62 @@ class ServiceRequest(BaseModel):
     aftercare: str | None = None
     doctor_ids: list[str] = Field(default_factory=list)
     is_active: bool = True
+    # Desktop outbox replay key: a retried create carrying the same key
+    # returns the already-created row (200) instead of a second service.
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 @router.get("/clinics/{clinic_id}/services")
-async def list_services(clinic_id: str, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+async def list_services(clinic_id: str, since: str | None = None, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
     clinic = await _resolve_clinic(session, auth, clinic_id)
-    return {"services": await _services_of(session, clinic)}
+    return {"services": await _services_of(session, clinic, _parse_since(since))}
 
 
 @router.post("/clinics/{clinic_id}/services", status_code=201)
-async def create_service(clinic_id: str, body: ServiceRequest, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+async def create_service(clinic_id: str, body: ServiceRequest, response: Response, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    from sqlalchemy.exc import IntegrityError
+
     _require_manage(auth)
     clinic = await _resolve_clinic(session, auth, clinic_id)
+    # Idempotent retry: the same key already created this service.
+    if body.idempotency_key:
+        existing = (await session.execute(
+            select(ClinicService).where(
+                ClinicService.tenant_id == clinic.tenant_id,
+                ClinicService.idempotency_key == body.idempotency_key,
+            )
+        )).scalar_one_or_none()
+        if existing is not None:
+            response.status_code = 200
+            return {"id": str(existing.id), "name": existing.name, "price": _s(existing.price),
+                    "duration_minutes": existing.duration_minutes, "is_active": existing.is_active}
     row = ClinicService(
         tenant_id=clinic.tenant_id, clinic_id=clinic.id, name=body.name,
         description=body.description, price=body.price,
         duration_minutes=body.duration_minutes,
         prep_instructions=body.prep_instructions, aftercare=body.aftercare,
         doctor_ids=body.doctor_ids, is_active=body.is_active,
+        idempotency_key=body.idempotency_key,
     )
-    session.add(row)
+    # The partial unique index on (tenant, idempotency_key) is the
+    # backstop for a race past the lookup: the savepoint rolls back
+    # ONLY this insert, and the caller gets the existing row.
+    try:
+        async with session.begin_nested():
+            session.add(row)
+            await session.flush()
+    except IntegrityError:
+        existing = (await session.execute(
+            select(ClinicService).where(
+                ClinicService.tenant_id == clinic.tenant_id,
+                ClinicService.idempotency_key == body.idempotency_key,
+            )
+        )).scalar_one_or_none() if body.idempotency_key else None
+        if existing is not None:
+            response.status_code = 200
+            return {"id": str(existing.id), "name": existing.name, "price": _s(existing.price),
+                    "duration_minutes": existing.duration_minutes, "is_active": existing.is_active}
+        raise
     await session.commit()
     return {"id": str(row.id), "name": row.name, "price": _s(row.price),
             "duration_minutes": row.duration_minutes, "is_active": row.is_active}
@@ -1119,6 +1198,9 @@ async def delete_service(service_id: str, auth: DashboardAuth = Auth, session: A
     row = (await session.execute(select(ClinicService).where(ClinicService.id == sid))).scalar_one_or_none() if sid else None
     if row is None or (not auth.is_admin and row.tenant_id != auth.tenant_id):
         raise HTTPException(status_code=404, detail="service not found")
+    # Hard delete: leave a tombstone so the desktop delta sync learns
+    # the row vanished (a `since` filter alone could never surface it).
+    await record_sync_deletion(session, row.tenant_id, "services", row.id)
     await session.delete(row)
     await session.commit()
     return {"ok": True}
@@ -1131,26 +1213,59 @@ class DoctorRequest(BaseModel):
     working_hours: list = Field(default_factory=list)
     days_off: list = Field(default_factory=list)
     is_active: bool = True
+    # Desktop outbox replay key: a retried create carrying the same key
+    # returns the already-created row (200) instead of a second doctor.
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 @router.get("/clinics/{clinic_id}/doctors")
-async def list_doctors(clinic_id: str, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+async def list_doctors(clinic_id: str, since: str | None = None, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
     clinic = await _resolve_clinic(session, auth, clinic_id)
-    return {"doctors": await _doctors_of(session, clinic)}
+    return {"doctors": await _doctors_of(session, clinic, _parse_since(since))}
 
 
 @router.post("/clinics/{clinic_id}/doctors", status_code=201)
-async def create_doctor(clinic_id: str, body: DoctorRequest, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+async def create_doctor(clinic_id: str, body: DoctorRequest, response: Response, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    from sqlalchemy.exc import IntegrityError
+
     _require_manage(auth)
     clinic = await _resolve_clinic(session, auth, clinic_id)
+    # Idempotent retry: the same key already created this doctor.
+    if body.idempotency_key:
+        existing = (await session.execute(
+            select(Doctor).where(
+                Doctor.tenant_id == clinic.tenant_id,
+                Doctor.idempotency_key == body.idempotency_key,
+            )
+        )).scalar_one_or_none()
+        if existing is not None:
+            response.status_code = 200
+            return {"id": str(existing.id), "name": existing.name, "title": existing.title, "is_active": existing.is_active}
     row = Doctor(
         tenant_id=clinic.tenant_id, clinic_id=clinic.id, name=body.name,
         title=body.title, specialty=body.specialty,
         working_hours=_validate_working_hours(body.working_hours),
         days_off=_validate_days_off(body.days_off),
         is_active=body.is_active,
+        idempotency_key=body.idempotency_key,
     )
-    session.add(row)
+    # Same savepoint pattern as create_service: the partial unique
+    # index is the backstop for a race past the lookup.
+    try:
+        async with session.begin_nested():
+            session.add(row)
+            await session.flush()
+    except IntegrityError:
+        existing = (await session.execute(
+            select(Doctor).where(
+                Doctor.tenant_id == clinic.tenant_id,
+                Doctor.idempotency_key == body.idempotency_key,
+            )
+        )).scalar_one_or_none() if body.idempotency_key else None
+        if existing is not None:
+            response.status_code = 200
+            return {"id": str(existing.id), "name": existing.name, "title": existing.title, "is_active": existing.is_active}
+        raise
     await session.commit()
     return {"id": str(row.id), "name": row.name, "title": row.title, "is_active": row.is_active}
 
@@ -1181,6 +1296,8 @@ async def delete_doctor(doctor_id: str, auth: DashboardAuth = Auth, session: Asy
     row = (await session.execute(select(Doctor).where(Doctor.id == did))).scalar_one_or_none() if did else None
     if row is None or (not auth.is_admin and row.tenant_id != auth.tenant_id):
         raise HTTPException(status_code=404, detail="doctor not found")
+    # Hard delete: leave a tombstone for the desktop delta sync.
+    await record_sync_deletion(session, row.tenant_id, "doctors", row.id)
     await session.delete(row)
     await session.commit()
     return {"ok": True}
@@ -1214,19 +1331,25 @@ async def list_appointments(
     date: str | None = None, status: str | None = None,
     from_date: str | None = None, to_date: str | None = None,
     limit: int = 100, clinic_id: str | None = None,
+    since: str | None = None,
     auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
 ):
     """Dashboard ``listAppointments``: one day's items + open requests.
 
     ``date`` returns that day's appointments plus ``requests`` (status
     ``requested``, any date); without ``date`` it returns the filtered
-    list (``status`` / ``from_date`` / ``to_date``).
+    list (``status`` / ``from_date`` / ``to_date``). ``since`` (ISO-8601)
+    is the desktop delta watermark: only rows with ``updated_at`` at or
+    after it are returned.
     """
     clinic = await _resolve_clinic(session, auth, clinic_id)
+    since_dt = _parse_since(since)
     stmt = select(Appointment).where(
         Appointment.tenant_id == clinic.tenant_id,
         Appointment.clinic_id == clinic.id,
     )
+    if since_dt is not None:
+        stmt = stmt.where(Appointment.updated_at >= since_dt)
     if status:
         if status not in APPOINTMENT_STATUSES:
             raise HTTPException(status_code=422, detail="invalid status")
@@ -1403,6 +1526,14 @@ async def update_appointment(
     excluded from the overlap check. Moving a cancelled / completed /
     no-show appointment is 409. Times are stored as UTC datetimes, never
     as the raw strings the old code wrote.
+
+    Idempotency (desktop outbox replay): a body carrying
+    ``idempotency_key`` equal to the key of the last PATCH applied to
+    this row returns the current row without re-applying anything.
+    Even without a key a replay is safe: the cancel side effects only
+    fire on an actual transition INTO ``cancelled`` (``no_show`` was
+    already guarded inside ``mark_no_show``), so setting the same
+    status twice never double-offers the freed slot.
     """
     from sqlalchemy.exc import IntegrityError
 
@@ -1415,6 +1546,10 @@ async def update_appointment(
     appt = (await session.execute(select(Appointment).where(Appointment.id == aid))).scalar_one_or_none() if aid else None
     if appt is None or (not auth.is_admin and appt.tenant_id != auth.tenant_id):
         raise HTTPException(status_code=404, detail="appointment not found")
+    # Idempotent retry of the last PATCH on this row.
+    patch_key = body.get("idempotency_key")
+    if patch_key is not None and appt.patch_idempotency_key == patch_key:
+        return _appointment_out(appt)
     clinic = (await session.execute(select(Clinic).where(Clinic.id == appt.clinic_id))).scalar_one()
     new_status = body.get("status")
     if new_status is not None:
@@ -1424,9 +1559,26 @@ async def update_appointment(
             from app.modules.ai.agents.clinic.jobs import mark_no_show
             await mark_no_show(session, appt.tenant_id, appt.clinic_id, appt.id)
         else:
+            # Cancel side effects fire ONLY on a real transition: a
+            # replayed cancel (same status, with or without a key)
+            # must not offer the freed slot a second time.
+            was_cancelled = appt.status == "cancelled"
             appt.status = new_status
-            if new_status == "cancelled":
+            if new_status == "cancelled" and not was_cancelled:
                 await _offer_waitlist_on_cancel(session, clinic, appt)
+                # The pending reminders are hard-deleted: tombstone them
+                # first, or the desktop delta sync would never learn
+                # they vanished (reschedule flips them to "cancelled"
+                # instead — that path already surfaces via updated_at).
+                for (job_id,) in (await session.execute(
+                    select(ClinicAgentJob.id).where(
+                        ClinicAgentJob.tenant_id == appt.tenant_id,
+                        ClinicAgentJob.appointment_id == appt.id,
+                        ClinicAgentJob.status == "pending",
+                        ClinicAgentJob.kind.in_(("reminder_24h", "reminder_2h")),
+                    )
+                )).all():
+                    await record_sync_deletion(session, appt.tenant_id, "jobs", job_id)
                 await session.execute(
                     sa_delete(ClinicAgentJob).where(
                         ClinicAgentJob.tenant_id == appt.tenant_id,
@@ -1554,6 +1706,10 @@ async def update_appointment(
             kinds=("reminder_24h", "reminder_2h", "booking_confirmation"),
         )
         await _enqueue_appointment_jobs(session, clinic, appt)
+    # Remember the replay key of this PATCH so a retried call with the
+    # same key is a no-op (checked at the top of this handler).
+    if patch_key is not None:
+        appt.patch_idempotency_key = patch_key
     await session.commit()
     return _appointment_out(appt)
 
@@ -1719,17 +1875,25 @@ class PatientCreateRequest(BaseModel):
     phone: str = Field(min_length=3, max_length=31)
     name: str | None = None
     notes: str | None = None
+    # Desktop outbox replay key: a retried create carrying the same key
+    # returns the already-created row (200) instead of a 409 / second
+    # patient. The phone-unique 409 stays the guard for no-key callers.
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 @router.get("/patients")
 async def list_patients(
     q: str | None = None, limit: int = 50, clinic_id: str | None = None,
+    since: str | None = None,
     auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
 ):
     clinic = await _resolve_clinic(session, auth, clinic_id)
+    since_dt = _parse_since(since)
     stmt = select(Patient).where(
         Patient.tenant_id == clinic.tenant_id, Patient.clinic_id == clinic.id,
     )
+    if since_dt is not None:
+        stmt = stmt.where(Patient.updated_at >= since_dt)
     if q:
         like = f"%{q.strip()}%"
         stmt = stmt.where((Patient.phone.like(like)) | (Patient.name.like(like)))
@@ -1759,10 +1923,24 @@ async def get_patient(patient_id: str, auth: DashboardAuth = Auth, session: Asyn
 
 @router.post("/patients", status_code=201)
 async def create_patient(
-    body: PatientCreateRequest, clinic_id: str | None = None,
+    body: PatientCreateRequest, response: Response, clinic_id: str | None = None,
     auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
 ):
+    from sqlalchemy.exc import IntegrityError
+
     clinic = await _resolve_clinic(session, auth, clinic_id)
+    # Idempotent retry: the same key already created this patient.
+    if body.idempotency_key:
+        existing = (await session.execute(
+            select(Patient).where(
+                Patient.tenant_id == clinic.tenant_id,
+                Patient.idempotency_key == body.idempotency_key,
+            )
+        )).scalar_one_or_none()
+        if existing is not None:
+            response.status_code = 200
+            return {"id": str(existing.id), "phone": existing.phone,
+                    "name": existing.name, "visits": existing.visits}
     existing = (await session.execute(
         select(Patient).where(Patient.tenant_id == clinic.tenant_id, Patient.phone == body.phone)
     )).scalar_one_or_none()
@@ -1770,8 +1948,27 @@ async def create_patient(
         raise HTTPException(status_code=409, detail="patient with this phone already exists",
                             headers={"X-Existing-Id": str(existing.id)})
     row = Patient(tenant_id=clinic.tenant_id, clinic_id=clinic.id,
-                  phone=body.phone, name=body.name, notes=body.notes)
-    session.add(row)
+                  phone=body.phone, name=body.name, notes=body.notes,
+                  idempotency_key=body.idempotency_key)
+    # Same savepoint pattern as create_service: the partial unique
+    # index on (tenant, idempotency_key) — or the phone unique — is the
+    # backstop for a race past the lookups above.
+    try:
+        async with session.begin_nested():
+            session.add(row)
+            await session.flush()
+    except IntegrityError:
+        existing = (await session.execute(
+            select(Patient).where(
+                Patient.tenant_id == clinic.tenant_id,
+                Patient.idempotency_key == body.idempotency_key,
+            )
+        )).scalar_one_or_none() if body.idempotency_key else None
+        if existing is not None:
+            response.status_code = 200
+            return {"id": str(existing.id), "phone": existing.phone,
+                    "name": existing.name, "visits": existing.visits}
+        raise HTTPException(status_code=409, detail="patient with this phone already exists") from None
     await session.commit()
     return {"id": str(row.id), "phone": row.phone, "name": row.name, "visits": 0}
 
@@ -1786,13 +1983,17 @@ class StaffAssignRequest(BaseModel):
 
 @router.get("/staff")
 async def list_staff(
-    clinic_id: str | None = None, auth: DashboardAuth = Auth,
+    clinic_id: str | None = None, since: str | None = None, auth: DashboardAuth = Auth,
     session: AsyncSession = Depends(_get_session),
 ):
     """Dashboard ``listStaff``: admin sees every membership; anyone else
     sees their own clinic's team. Rows are ``tenant_users`` + user email,
     rendered in the dashboard's Staff shape (``clinic_id`` is the clinic
-    of the member's tenant)."""
+    of the member's tenant). ``since`` (ISO-8601) is the desktop delta
+    watermark: only memberships with ``updated_at`` at or after it are
+    returned (role changes move ``updated_at``; removals surface as
+    tombstones in ``GET /api/sync/delta``)."""
+    since_dt = _parse_since(since)
     if auth.is_admin and clinic_id:
         clinic = await _resolve_clinic(session, auth, clinic_id)
         tenant_ids = [clinic.tenant_id]
@@ -1800,12 +2001,15 @@ async def list_staff(
         tenant_ids = [t for (t,) in (await session.execute(select(Tenant.id))).all()]
     else:
         tenant_ids = [auth.tenant_id]
-    rows = (await session.execute(
+    stmt = (
         select(TenantUser, User)
         .join(User, User.id == TenantUser.user_id)
         .where(TenantUser.tenant_id.in_(tenant_ids))
         .order_by(TenantUser.created_at.desc()).limit(200)
-    )).all()
+    )
+    if since_dt is not None:
+        stmt = stmt.where(TenantUser.updated_at >= since_dt)
+    rows = (await session.execute(stmt)).all()
     clinics_by_tenant = {
         str(c.tenant_id): str(c.id)
         for c in (await session.execute(
@@ -1903,6 +2107,10 @@ async def remove_staff(user_id: str, clinic_id: str, auth: DashboardAuth = Auth,
     _guard_staff_target(auth, row)
     await _audit(session, auth, action="staff.removed", resource_type="staff",
                  resource_id=str(uid))
+    # Hard delete of the membership: leave a tombstone (keyed by the
+    # membership id, the ``id`` in the GET /api/staff shape) so the
+    # desktop delta sync learns the member left.
+    await record_sync_deletion(session, clinic.tenant_id, "staff", row.id)
     await session.delete(row)
     await session.commit()
     return {"ok": True}
@@ -1986,22 +2194,25 @@ def _invitation_result(
 
 @router.get("/invitations")
 async def list_invitations(
-    clinic_id: str | None = None, auth: DashboardAuth = Auth,
+    clinic_id: str | None = None, since: str | None = None, auth: DashboardAuth = Auth,
     session: AsyncSession = Depends(_get_session),
 ):
     """List the clinic's invitations (owner or platform admin), newest
-    first. ``status`` is computed: ``pending`` / ``accepted`` / ``expired``."""
+    first. ``status`` is computed: ``pending`` / ``accepted`` / ``expired``.
+    ``since`` (ISO-8601) is the desktop delta watermark."""
     clinic = await _resolve_clinic(session, auth, clinic_id)
-    rows = (
-        await session.execute(
-            select(StaffInvitation)
-            .where(
-                StaffInvitation.tenant_id == clinic.tenant_id,
-                StaffInvitation.clinic_id == clinic.id,
-            )
-            .order_by(StaffInvitation.created_at.desc())
+    since_dt = _parse_since(since)
+    stmt = (
+        select(StaffInvitation)
+        .where(
+            StaffInvitation.tenant_id == clinic.tenant_id,
+            StaffInvitation.clinic_id == clinic.id,
         )
-    ).scalars().all()
+        .order_by(StaffInvitation.created_at.desc())
+    )
+    if since_dt is not None:
+        stmt = stmt.where(StaffInvitation.updated_at >= since_dt)
+    rows = (await session.execute(stmt)).scalars().all()
     return {"invitations": [_invitation_out(r, clinic.name) for r in rows]}
 
 
@@ -2118,6 +2329,8 @@ async def revoke_invitation(
     ).scalar_one_or_none() if iid else None
     if inv is None or (not auth.is_admin and inv.tenant_id != auth.tenant_id):
         raise HTTPException(status_code=404, detail="invitation not found")
+    # Hard delete: leave a tombstone for the desktop delta sync.
+    await record_sync_deletion(session, inv.tenant_id, "invitations", inv.id)
     await session.delete(inv)
     await _audit(session, auth, action="invitation.revoked", resource_type="invitation",
                  resource_id=str(inv.id), details=inv.email)
@@ -2257,7 +2470,11 @@ def _message_out(m: Message) -> dict:
         "body": m.body, "channel": m.channel, "status": m.status,
         "content_type": m.content_type, "media_url": m.media_url,
         "wa_message_id": (m.provider_metadata or {}).get("wamid") or m.channel_message_id,
-        "created_at": _s(m.created_at),
+        "created_at": _s(m.created_at), "updated_at": _s(m.updated_at),
+        # Soft-delete flag (§155): a deleted message reads as a
+        # placeholder in the inbox; the delta feed reports its id under
+        # ``deleted`` instead of returning the row again.
+        "deleted": bool(m.deleted),
     }
 
 
@@ -2302,15 +2519,19 @@ async def _last_previews(
 @router.get("/conversations")
 async def list_conversations(
     channel: str | None = None, status: str | None = None, limit: int = 60,
-    clinic_id: str | None = None, auth: DashboardAuth = Auth,
+    clinic_id: str | None = None, since: str | None = None, auth: DashboardAuth = Auth,
     session: AsyncSession = Depends(_get_session),
 ):
     """Dashboard ``listConversations`` (newest first, 60). Patient phone /
     name come from the joined ``customers`` row — the inbox tables have
     no ``patient_phone`` column of their own. For the full inbox feature
     set (assign / close / read / reactions / SSE stream) use the reused
-    inbox router (``/conversations…``) — see API-CONTRACT.md §Reused."""
+    inbox router (``/conversations…``) — see API-CONTRACT.md §Reused.
+    ``since`` (ISO-8601) is the desktop delta watermark: only
+    conversations with ``updated_at`` at or after it are returned
+    (a new message moves the conversation's ``updated_at``)."""
     clinic = await _resolve_clinic(session, auth, clinic_id)
+    since_dt = _parse_since(since)
     stmt = (
         select(Conversation, Customer)
         .join(Customer, Customer.id == Conversation.customer_id)
@@ -2320,6 +2541,8 @@ async def list_conversations(
                   Conversation.created_at.desc())
         .limit(min(max(limit, 1), 200))
     )
+    if since_dt is not None:
+        stmt = stmt.where(Conversation.updated_at >= since_dt)
     if channel:
         stmt = stmt.where(Conversation.channel == channel)
     if status:
@@ -2352,24 +2575,35 @@ async def get_conversation(conversation_id: str, auth: DashboardAuth = Auth, ses
 
 
 @router.get("/conversations/{conversation_id}/messages")
-async def get_thread(conversation_id: str, limit: int = 100, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
-    """Dashboard ``getThread``: last 100 messages, oldest first (P0-5)."""
+async def get_thread(conversation_id: str, limit: int = 100, since: str | None = None, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    """Dashboard ``getThread``: last 100 messages, oldest first (P0-5).
+    ``since`` (ISO-8601) narrows to messages created AFTER it — the
+    thread view's watermark is creation time (delivery-status changes
+    on older messages surface through ``GET /api/sync/delta``, which
+    reads ``updated_at``)."""
     cid = _parse_uuid(conversation_id)
     conv = (await session.execute(select(Conversation).where(Conversation.id == cid))).scalar_one_or_none() if cid else None
     if conv is None or (not auth.is_admin and conv.tenant_id != auth.tenant_id):
         raise HTTPException(status_code=404, detail="conversation not found")
+    since_dt = _parse_since(since)
     messages = await ConversationService.list_messages(
-        session, conv.tenant_id, conv.id, limit=min(max(limit, 1), 200))
+        session, conv.tenant_id, conv.id, limit=min(max(limit, 1), 200),
+        after_created_at=since_dt)
     return {"messages": [_message_out(m) for m in messages]}
 
 
 class StaffReplyRequest(BaseModel):
     body: str = Field(min_length=1, max_length=4000)
+    # Desktop outbox replay key: a retried reply carrying the same key
+    # returns the already-created message (200) instead of a second
+    # message — and instead of re-running the 24h-window policy check,
+    # which could refuse a replay whose window has since closed.
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 @router.post("/conversations/{conversation_id}/messages", status_code=201)
 async def send_staff_reply(
-    conversation_id: str, body: StaffReplyRequest,
+    conversation_id: str, body: StaffReplyRequest, response: Response,
     auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
 ):
     """Dashboard ``sendStaffReply``: staff reply pauses the bot
@@ -2377,7 +2611,11 @@ async def send_staff_reply(
     message is queued through the same ``add_message`` path as the
     inbox send endpoint, so channel-window policy applies: outside the
     24h window a plain-text reply is refused (403, template required)
-    instead of silently never arriving."""
+    instead of silently never arriving. A retried call carrying the
+    same ``idempotency_key`` returns the already-created message
+    (200) instead of a second one — the lookup runs before the policy
+    check, so a replay is not refused just because the window has
+    since closed."""
     cid = _parse_uuid(conversation_id)
     conv = (await session.execute(select(Conversation).where(Conversation.id == cid))).scalar_one_or_none() if cid else None
     if conv is None or (not auth.is_admin and conv.tenant_id != auth.tenant_id):
@@ -2385,14 +2623,29 @@ async def send_staff_reply(
     text = body.body.strip()
     if not text:
         raise HTTPException(status_code=422, detail="message is empty")
-    try:
-        message = await ConversationService.add_message(
-            session, conv.tenant_id, conversation_id=conv.id,
-            direction="outbound", sender_type="agent", body=text,
-            sender_user_id=auth.user.id,
-        )
-    except OutboundBlockedError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if body.idempotency_key:
+        # Replay: the row is already there. (add_message looks the key
+        # up again as the backstop for a race past this check.)
+        message = (await session.execute(
+            select(Message).where(
+                Message.tenant_id == conv.tenant_id,
+                Message.idempotency_key == body.idempotency_key,
+            )
+        )).scalar_one_or_none()
+        if message is not None:
+            response.status_code = 200
+    else:
+        message = None
+    if message is None:
+        try:
+            message = await ConversationService.add_message(
+                session, conv.tenant_id, conversation_id=conv.id,
+                direction="outbound", sender_type="agent", body=text,
+                sender_user_id=auth.user.id,
+                idempotency_key=body.idempotency_key,
+            )
+        except OutboundBlockedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
     await ConversationService.assign(
         session, conv.tenant_id, conv.id,
         assigned_to_user_id=auth.user.id, assigned_by_user_id=auth.user.id,
@@ -2959,16 +3212,23 @@ async def list_llm_usage(
 @router.get("/jobs")
 async def list_jobs(
     status: str | None = None, limit: int = 25, clinic_id: str | None = None,
+    since: str | None = None,
     auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
 ):
-    """Dashboard ``listJobs`` (own clinic, newest first)."""
+    """Dashboard ``listJobs`` (own clinic, newest first). ``since``
+    (ISO-8601) is the desktop delta watermark: only jobs with
+    ``updated_at`` at or after it are returned (a job's status moves
+    pending → done / failed / cancelled, which moves ``updated_at``)."""
     clinic = await _resolve_clinic(session, auth, clinic_id)
+    since_dt = _parse_since(since)
     stmt = select(ClinicAgentJob).where(
         ClinicAgentJob.tenant_id == clinic.tenant_id,
         ClinicAgentJob.clinic_id == clinic.id,
     ).order_by(ClinicAgentJob.created_at.desc()).limit(min(max(limit, 1), 100))
     if status:
         stmt = stmt.where(ClinicAgentJob.status == status)
+    if since_dt is not None:
+        stmt = stmt.where(ClinicAgentJob.updated_at >= since_dt)
     rows = (await session.execute(stmt)).scalars().all()
     return {"jobs": [_job_out(j) for j in rows]}
 
@@ -3207,22 +3467,26 @@ async def run_jobs_cron(
 @router.get("/waitlist")
 async def list_waitlist(
     status: str | None = None, limit: int = 50, clinic_id: str | None = None,
+    since: str | None = None,
     auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
 ):
     clinic = await _resolve_clinic(session, auth, clinic_id)
+    since_dt = _parse_since(since)
     stmt = select(WaitlistEntry).where(
         WaitlistEntry.tenant_id == clinic.tenant_id,
         WaitlistEntry.clinic_id == clinic.id,
     ).order_by(WaitlistEntry.created_at).limit(min(max(limit, 1), 200))
     if status:
         stmt = stmt.where(WaitlistEntry.status == status)
+    if since_dt is not None:
+        stmt = stmt.where(WaitlistEntry.updated_at >= since_dt)
     rows = (await session.execute(stmt)).scalars().all()
     return {"entries": [
         {"id": str(e.id), "clinic_id": str(e.clinic_id),
          "patient_phone": e.patient_phone, "patient_name": e.patient_name,
          "service_id": _s(e.service_id), "doctor_id": _s(e.doctor_id),
          "preferred_date": _s(e.preferred_date), "status": e.status,
-         "created_at": _s(e.created_at)}
+         "created_at": _s(e.created_at), "updated_at": _s(e.updated_at)}
         for e in rows
     ]}
 
@@ -3233,14 +3497,31 @@ class WaitlistCreateRequest(BaseModel):
     service_id: str | None = None
     doctor_id: str | None = None
     preferred_date: str | None = None
+    # Desktop outbox replay key: a retried create carrying the same key
+    # returns the already-created entry (200) instead of a second one.
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 @router.post("/waitlist", status_code=201)
 async def create_waitlist_entry(
-    body: WaitlistCreateRequest, clinic_id: str | None = None,
+    body: WaitlistCreateRequest, response: Response, clinic_id: str | None = None,
     auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
 ):
+    from sqlalchemy.exc import IntegrityError
+
     clinic = await _resolve_clinic(session, auth, clinic_id)
+    # Idempotent retry: the same key already created this entry.
+    if body.idempotency_key:
+        existing = (await session.execute(
+            select(WaitlistEntry).where(
+                WaitlistEntry.tenant_id == clinic.tenant_id,
+                WaitlistEntry.idempotency_key == body.idempotency_key,
+            )
+        )).scalar_one_or_none()
+        if existing is not None:
+            response.status_code = 200
+            return {"id": str(existing.id), "patient_phone": existing.patient_phone,
+                    "status": existing.status}
     preferred = None
     if body.preferred_date:
         try:
@@ -3252,8 +3533,26 @@ async def create_waitlist_entry(
         patient_phone=body.patient_phone, patient_name=body.patient_name,
         service_id=_parse_uuid(body.service_id), doctor_id=_parse_uuid(body.doctor_id),
         preferred_date=preferred, status="waiting",
+        idempotency_key=body.idempotency_key,
     )
-    session.add(entry)
+    # Same savepoint pattern as create_service: the partial unique
+    # index is the backstop for a race past the lookup.
+    try:
+        async with session.begin_nested():
+            session.add(entry)
+            await session.flush()
+    except IntegrityError:
+        existing = (await session.execute(
+            select(WaitlistEntry).where(
+                WaitlistEntry.tenant_id == clinic.tenant_id,
+                WaitlistEntry.idempotency_key == body.idempotency_key,
+            )
+        )).scalar_one_or_none() if body.idempotency_key else None
+        if existing is not None:
+            response.status_code = 200
+            return {"id": str(existing.id), "patient_phone": existing.patient_phone,
+                    "status": existing.status}
+        raise
     await session.commit()
     return {"id": str(entry.id), "patient_phone": entry.patient_phone, "status": "waiting"}
 

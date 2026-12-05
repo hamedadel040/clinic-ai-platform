@@ -109,7 +109,7 @@ class Conversation(TenantMixin, TimestampMixin, WorkspaceScopeMixin, Base):
     deletion_reason: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
 
-class Message(TenantMixin, AppendOnlyCreatedAtMixin, WorkspaceScopeMixin, Base):
+class Message(TenantMixin, TimestampMixin, WorkspaceScopeMixin, Base):
     __tablename__ = "messages"
     __table_args__ = (
         UniqueConstraint(
@@ -211,6 +211,33 @@ class Message(TenantMixin, AppendOnlyCreatedAtMixin, WorkspaceScopeMixin, Base):
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     deleted_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     deletion_reason: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    #: Client idempotency key of the staff-reply call that created this
+    #: row (desktop outbox replay): a retried
+    #: ``POST /api/conversations/{id}/messages`` carrying the same key
+    #: returns the already-created message instead of a second one.
+    #: NULL for inbound / agent / worker-created rows. ``updated_at``
+    #: (TimestampMixin — this used to be created-at-only) must move on
+    #: every status flip: the WhatsApp worker and the receipt path
+    #: update status through Core UPDATEs, which never fire the ORM
+    #: ``onupdate`` — those call sites stamp ``updated_at`` explicitly
+    #: (see worker ``_settle`` / ``_claim`` and ingest
+    #: ``apply_status_updates``), so the desktop delta sync sees
+    #: sent → delivered → read transitions.
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+
+#: Idempotency backstop for the staff-reply key (same pattern as the
+#: booking key in the clinic models): one message per (tenant, key).
+#: The endpoint looks the key up before inserting; this index only
+#: fires on a race.
+Index(
+    "uq_messages_idempotency_key",
+    Message.tenant_id,
+    Message.idempotency_key,
+    unique=True,
+    postgresql_where=Message.idempotency_key.is_not(None),
+    sqlite_where=Message.idempotency_key.is_not(None),
+)
 
 
 class Assignment(TenantMixin, AppendOnlyCreatedAtMixin, WorkspaceScopeMixin, Base):

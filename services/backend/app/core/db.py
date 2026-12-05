@@ -287,6 +287,26 @@ _DASHBOARD_COLUMNS: tuple[tuple[str, str, str], ...] = (
     # signature_valid" (found live 2026-12-05).
     ("webhook_events", "external_event_id", "TEXT"),
     ("webhook_events", "signature_valid", "BOOLEAN DEFAULT TRUE"),
+    # 011_sync_delta: delta-sync watermarks + outbox-replay keys.
+    # ``updated_at`` on jobs / messages / staff memberships: those rows
+    # change in place (job status, message delivery status, staff
+    # role), so a ``since`` filter needs a moving watermark there.
+    # The idempotency keys are the desktop outbox replay keys (same
+    # pattern as the booking key above). Existing rows get NULL for
+    # these columns until their first update — the delta endpoint
+    # treats a missing ``since`` as a full pull, so nothing is lost.
+    ("clinic_agent_jobs", "updated_at", "TIMESTAMPTZ"),
+    ("messages", "updated_at", "TIMESTAMPTZ"),
+    ("messages", "idempotency_key", "VARCHAR(128)"),
+    ("tenant_users", "updated_at", "TIMESTAMPTZ"),
+    ("patients", "idempotency_key", "VARCHAR(128)"),
+    ("clinic_services", "idempotency_key", "VARCHAR(128)"),
+    ("doctors", "idempotency_key", "VARCHAR(128)"),
+    ("appointments", "patch_idempotency_key", "VARCHAR(128)"),
+    ("waitlist_entries", "idempotency_key", "VARCHAR(128)"),
+    # The sync_deletions table itself is created by create_all in
+    # init_db() (see clinic/models.py SyncDeletion); the migration
+    # 011_sync_delta.sql is the source of truth for Supabase.
 )
 
 

@@ -1406,7 +1406,13 @@ class IngestService:
             allowed_from = _FORWARD_FROM.get(receipt.status)
             if allowed_from is None:
                 continue  # unknown/arbitrary provider status — never written raw
-            values: dict = {"status": receipt.status}
+            values: dict = {
+                "status": receipt.status,
+                # Core UPDATE: the ORM onupdate on Message.updated_at
+                # never fires here, so stamp it explicitly — the desktop
+                # delta sync reads receipt-driven status changes off it.
+                "updated_at": datetime.now(UTC),
+            }
             if receipt.error:
                 values["error"] = receipt.error
             await session.execute(
@@ -1592,7 +1598,8 @@ class IngestService:
                     Message.status.in_(("sent", "delivered")),
                     Message.created_at <= cutoff,
                 )
-                .values(status="read")
+                # Core UPDATE (see apply_status_updates): stamp it.
+                .values(status="read", updated_at=datetime.now(UTC))
             )
 
 
