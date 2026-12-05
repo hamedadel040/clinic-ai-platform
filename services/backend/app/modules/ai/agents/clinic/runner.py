@@ -75,6 +75,61 @@ class SimpleRunner:
     def __init__(self, client: ModelClient | None = None, *, max_iterations: int = 6):
         self.client = client or default_model_client()
         self.max_iterations = max_iterations
+        # Last run's per-call timings, kept on the instance: when a
+        # model call fails after retries the run() raises and no
+        # AgentRunResult exists — without this the failed call's
+        # seconds would vanish from the record entirely (found by the
+        # latency sweep: 5 model_error turns showed runner seconds
+        # with zero model calls).
+        self.last_model_calls: list[dict] = []
+
+    async def _complete(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None,
+        timeout: float,
+        *,
+        kind: str,
+        round_no: int,
+        timings_list: list[dict],
+    ):
+        """One model call, timed even when it fails.
+
+        Success appends the usual entry (seconds / attempts / retry
+        wait / tokens); a raise appends a ``failed: True`` entry with
+        the seconds spent and re-raises, so the caller can still see
+        where the time went.
+        """
+        started = time.monotonic()
+        entry: dict = {
+            "round": round_no,
+            "kind": kind,
+            "seconds": 0.0,
+            "attempts": None,
+            "retry_wait_s": 0.0,
+            "retry_statuses": [],
+            "tokens_in": 0,
+            "tokens_out": 0,
+        }
+        try:
+            response = await self.client.complete(
+                messages, tools=tools, timeout=timeout
+            )
+        except Exception:
+            entry["seconds"] = round(time.monotonic() - started, 3)
+            entry["failed"] = True
+            timings_list.append(entry)
+            self.last_model_calls = list(timings_list)
+            raise
+        entry["seconds"] = round(time.monotonic() - started, 3)
+        entry["attempts"] = (response.call_stats or {}).get("attempts", 1)
+        entry["retry_wait_s"] = (response.call_stats or {}).get("retry_wait_s", 0.0)
+        entry["retry_statuses"] = (response.call_stats or {}).get("statuses", [])
+        entry["tokens_in"] = int((response.usage or {}).get("prompt_tokens") or 0)
+        entry["tokens_out"] = int((response.usage or {}).get("completion_tokens") or 0)
+        timings_list.append(entry)
+        self.last_model_calls = list(timings_list)
+        return response
 
     async def run(
         self,
@@ -177,21 +232,13 @@ class SimpleRunner:
                 logger.info("clinic.runner_deadline run_id=%s", run_id)
                 break
             round_no = _round + 1
-            _call_started = time.monotonic()
-            response = await self.client.complete(
-                messages, tools=tool_specs.tool_schemas(), timeout=_remaining_timeout()
-            )
-            model_call_timings.append(
-                {
-                    "round": round_no,
-                    "kind": "tool_loop",
-                    "seconds": round(time.monotonic() - _call_started, 3),
-                    "attempts": (response.call_stats or {}).get("attempts", 1),
-                    "retry_wait_s": (response.call_stats or {}).get("retry_wait_s", 0.0),
-                    "retry_statuses": (response.call_stats or {}).get("statuses", []),
-                    "tokens_in": int((response.usage or {}).get("prompt_tokens") or 0),
-                    "tokens_out": int((response.usage or {}).get("completion_tokens") or 0),
-                }
+            response = await self._complete(
+                messages,
+                tool_specs.tool_schemas(),
+                _remaining_timeout(),
+                kind="tool_loop",
+                round_no=round_no,
+                timings_list=model_call_timings,
             )
             tokens_in += int((response.usage or {}).get("prompt_tokens") or 0)
             tokens_out += int((response.usage or {}).get("completion_tokens") or 0)
@@ -262,21 +309,13 @@ class SimpleRunner:
             # Ran out of rounds without a final message: ask for one,
             # if the budget allows.
             if _remaining_timeout() > 0:
-                _call_started = time.monotonic()
-                response = await self.client.complete(
-                    messages, tools=None, timeout=_remaining_timeout()
-                )
-                model_call_timings.append(
-                    {
-                        "round": round_no + 1,
-                        "kind": "final_after_rounds",
-                        "seconds": round(time.monotonic() - _call_started, 3),
-                        "attempts": (response.call_stats or {}).get("attempts", 1),
-                        "retry_wait_s": (response.call_stats or {}).get("retry_wait_s", 0.0),
-                        "retry_statuses": (response.call_stats or {}).get("statuses", []),
-                        "tokens_in": int((response.usage or {}).get("prompt_tokens") or 0),
-                        "tokens_out": int((response.usage or {}).get("completion_tokens") or 0),
-                    }
+                response = await self._complete(
+                    messages,
+                    None,
+                    _remaining_timeout(),
+                    kind="final_after_rounds",
+                    round_no=round_no + 1,
+                    timings_list=model_call_timings,
                 )
                 tokens_in += int((response.usage or {}).get("prompt_tokens") or 0)
                 tokens_out += int((response.usage or {}).get("completion_tokens") or 0)
@@ -291,23 +330,15 @@ class SimpleRunner:
                     "content": "رد على المريض بجملة قصيرة — متسيبش الرسالة من غير رد.",
                 }
             )
-            _call_started = time.monotonic()
-            response = await self.client.complete(
-                messages, tools=None, timeout=_remaining_timeout()
+            response = await self._complete(
+                messages,
+                None,
+                _remaining_timeout(),
+                kind="reask_empty",
+                round_no=round_no + 1,
+                timings_list=model_call_timings,
             )
-            reask_s = round(time.monotonic() - _call_started, 3)
-            model_call_timings.append(
-                {
-                    "round": round_no + 1,
-                    "kind": "reask_empty",
-                    "seconds": reask_s,
-                    "attempts": (response.call_stats or {}).get("attempts", 1),
-                    "retry_wait_s": (response.call_stats or {}).get("retry_wait_s", 0.0),
-                    "retry_statuses": (response.call_stats or {}).get("statuses", []),
-                    "tokens_in": int((response.usage or {}).get("prompt_tokens") or 0),
-                    "tokens_out": int((response.usage or {}).get("completion_tokens") or 0),
-                }
-            )
+            reask_s = model_call_timings[-1]["seconds"]
             tokens_in += int((response.usage or {}).get("prompt_tokens") or 0)
             tokens_out += int((response.usage or {}).get("completion_tokens") or 0)
             draft = response.content
@@ -329,27 +360,20 @@ class SimpleRunner:
             if reason is not None and _remaining_timeout() > 0:
                 logger.info("clinic.grounding_regen reason=%s", reason)
                 messages.append({"role": "user", "content": CORRECTION_INSTRUCTION})
-                _call_started = time.monotonic()
-                regen = await self.client.complete(
-                    messages, tools=None, timeout=_remaining_timeout()
+                regen = await self._complete(
+                    messages,
+                    None,
+                    _remaining_timeout(),
+                    kind="grounding_regen",
+                    round_no=round_no + 1,
+                    timings_list=model_call_timings,
                 )
-                regen_s = round(time.monotonic() - _call_started, 3)
-                model_call_timings.append(
-                    {
-                        "round": round_no + 1,
-                        "kind": "grounding_regen",
-                        "seconds": regen_s,
-                        "attempts": (regen.call_stats or {}).get("attempts", 1),
-                        "retry_wait_s": (regen.call_stats or {}).get("retry_wait_s", 0.0),
-                        "retry_statuses": (regen.call_stats or {}).get("statuses", []),
-                        "tokens_in": int((regen.usage or {}).get("prompt_tokens") or 0),
-                        "tokens_out": int((regen.usage or {}).get("completion_tokens") or 0),
-                    }
-                )
+                regen_s = model_call_timings[-1]["seconds"]
                 tokens_in += int((regen.usage or {}).get("prompt_tokens") or 0)
                 tokens_out += int((regen.usage or {}).get("completion_tokens") or 0)
                 draft = regen.content or draft
 
+        self.last_model_calls = list(model_call_timings)
         return AgentRunResult(
             content=draft,
             tool_calls_made=tool_calls_made,

@@ -149,6 +149,27 @@ class TestLatencyTimings(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.seconds, 0.0)
         self.assertEqual(resp.call_stats, {})
 
+    async def test_failed_model_call_is_timed(self):
+        # A model call that fails after retries must still leave its
+        # seconds in the record (the sweep found 5 model_error turns
+        # with runner seconds and zero model calls).
+        from app.core.errors import DomainError
+        from app.modules.ai.agents.clinic.runner import SimpleRunner
+
+        class ExplodingClient:
+            async def complete(self, messages, tools=None, *, timeout=45.0):
+                raise DomainError("model call failed: HTTP 429")
+
+        runner = SimpleRunner(client=ExplodingClient())
+        outcome = await run_clinic_turn(self.session, _input(), runner=runner)
+        self.assertEqual(outcome.blocked_reason, "model_error")
+        calls = outcome.timings["runner"]["model_calls"]
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0]["failed"])
+        self.assertGreaterEqual(calls[0]["seconds"], 0.0)
+        self.assertTrue(outcome.timings["runner"]["failed"])
+        self.assertGreaterEqual(outcome.timings["runner_s"], 0.0)
+
     async def test_empty_reply_reask_is_timed(self):
         class SilentThenHelpful(FakeClient):
             async def complete(self, messages, tools=None, *, timeout=45.0):

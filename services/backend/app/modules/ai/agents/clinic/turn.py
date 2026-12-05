@@ -854,6 +854,17 @@ async def run_clinic_turn(
         # grounding never trips on it.
         logger.warning("clinic.turn_model_error error=%s", exc)
         _timings["runner_s"] = round(time.monotonic() - _t0, 3)
+        # The runner raised, so there is no AgentRunResult — but the
+        # runner kept the failed call(s) on itself (see
+        # SimpleRunner.last_model_calls). Surface them so a model_error
+        # turn still says where the seconds went.
+        _last_calls = getattr(_runner, "last_model_calls", None)
+        if _last_calls:
+            _timings["runner"] = {
+                "model_calls": _last_calls,
+                "model_total_s": round(sum(m["seconds"] for m in _last_calls), 3),
+                "failed": True,
+            }
         return _out(
             reply="حصلت مشكلة مؤقتة في الاتصال ومقدرتش أكمل ردّي دلوقتي — جرّب تبعت رسالتك تاني بعد شوية.",
             state_version=state_version,
