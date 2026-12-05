@@ -210,7 +210,7 @@ class TestPartialTimingsOnFailure(unittest.IsolatedAsyncioTestCase):
                 raise DomainError("model call failed: HTTP 429")
 
         runner = SimpleRunner(client=FlakyClient())
-        with self.assertRaises(DomainError) as ctx:
+        with self.assertRaises(DomainError):
             await runner.run(
                 self.session,
                 TENANT_ID,
@@ -221,12 +221,15 @@ class TestPartialTimingsOnFailure(unittest.IsolatedAsyncioTestCase):
                 clinic=self.seed["clinic"],
                 patient_phone=PATIENT_PHONE,
             )
-        timings = getattr(ctx.exception, "runner_timings", None)
-        self.assertIsNotNone(timings)
-        # The successful first round is recorded, with its tool dispatch.
-        self.assertEqual(len(timings["model_calls"]), 1)
-        self.assertEqual(timings["model_calls"][0]["kind"], "tool_loop")
-        self.assertEqual(timings["tools"][0]["name"], "search_services")
+        # The runner keeps the failed call on itself (probe c568d39c):
+        # the successful first round AND the failed second call, the
+        # latter marked failed with its seconds.
+        calls = runner.last_model_calls
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["kind"], "tool_loop")
+        self.assertNotIn("failed", calls[0])
+        self.assertTrue(calls[1]["failed"])
+        self.assertGreaterEqual(calls[1]["seconds"], 0.0)
 
 
 def _turn_input(**overrides):
@@ -281,6 +284,196 @@ class TestEmptyReplyHandsOver(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(outcome.reply, "أهلًا بيك")
         self.assertEqual(outcome.timings.get("model"), "anthropic/claude-sonnet-5.5")
+
+
+class TestParallelToolDispatch(unittest.IsolatedAsyncioTestCase):
+    """One round, several read-only tool calls: they run concurrently,
+    each on its own fresh session, and the transcript keeps the model's
+    original call order. Writes (get_free_slots records the pending
+    booking on the turn's session) stay sequential."""
+
+    async def asyncSetUp(self):
+        # Own engine + maker (StaticPool :memory: shares one
+        # connection), so the parallel batch's fresh sessions see the
+        # same seeded data as the turn's session.
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+        from sqlalchemy.pool import StaticPool
+
+        from app.core.db import Base
+
+        self.engine = create_async_engine(
+            "sqlite+aiosqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        async with self.engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        self.maker = async_sessionmaker(self.engine, expire_on_commit=False)
+        self.session = self.maker()
+        self.seed = await seed_clinic(self.session)
+        self.factory_calls = {"n": 0}
+
+    def _factory(self):
+        self.factory_calls["n"] += 1
+        return self.maker()
+
+    async def asyncTearDown(self):
+        await self.session.close()
+        await self.engine.dispose()
+
+    async def test_two_reads_run_in_parallel_on_fresh_sessions(self):
+        veneer_id = str(self.seed["veneer"].id)
+
+        class TwoReadsClient:
+            def __init__(self):
+                self.calls = 0
+
+            async def complete(self, messages, tools=None, *, timeout=45.0):
+                self.calls += 1
+                if self.calls == 1:
+                    return ModelResponse(
+                        tool_calls=[
+                            ToolCall(
+                                id="1",
+                                name="get_service_details",
+                                arguments={"service_id": veneer_id},
+                            ),
+                            ToolCall(
+                                id="2",
+                                name="get_clinic_info",
+                                arguments={"topic": "hours"},
+                            ),
+                        ]
+                    )
+                return ModelResponse(content="الفينير بـ 1500 ريال")
+
+        runner = SimpleRunner(
+            client=TwoReadsClient(), session_factory=self._factory
+        )
+        outcome = await run_clinic_turn(
+            self.session, _turn_input(body="بكام الفينير؟"), runner=runner
+        )
+        self.assertEqual(outcome.reply, "الفينير بـ 1500 ريال")
+        # One fresh session per parallel call.
+        self.assertEqual(self.factory_calls["n"], 2)
+        tool_timings = outcome.timings["runner"]["tools"]
+        parallel = [t for t in tool_timings if t.get("parallel")]
+        self.assertEqual(len(parallel), 2)
+        self.assertEqual(
+            {t["name"] for t in parallel},
+            {"get_service_details", "get_clinic_info"},
+        )
+        # Transcript order is the model's call order, not finish order.
+        self.assertEqual(
+            [c["name"] for c in outcome.tool_calls_made],
+            ["search_services", "get_service_details", "get_clinic_info"],
+        )
+
+    async def test_free_slots_stays_sequential_on_turn_session(self):
+        # get_free_slots records the pending booking on the turn's
+        # session — a fresh session would lose the write on close, so
+        # it must never join the parallel batch.
+        class SlotsClient:
+            def __init__(self):
+                self.calls = 0
+
+            async def complete(self, messages, tools=None, *, timeout=45.0):
+                self.calls += 1
+                if self.calls == 1:
+                    return ModelResponse(
+                        tool_calls=[
+                            ToolCall(
+                                id="1",
+                                name="get_free_slots",
+                                arguments={"date": "tomorrow"},
+                            )
+                        ]
+                    )
+                return ModelResponse(content="بكرة فيه مواعيد فاضية")
+
+        runner = SimpleRunner(client=SlotsClient(), session_factory=self._factory)
+        outcome = await run_clinic_turn(
+            self.session,
+            _turn_input(body="عايز أحجز فينير بكرة"),
+            runner=runner,
+        )
+        self.assertEqual(self.factory_calls["n"], 0)
+        self.assertNotIn(
+            True, [t.get("parallel") for t in outcome.timings["runner"]["tools"]]
+        )
+        self.assertEqual(outcome.reply, "بكرة فيه مواعيد فاضية")
+
+
+class TestVerifierDoctorNameExclusion(unittest.IsolatedAsyncioTestCase):
+    """Report finding (a): a patient named سارة + a doctor named
+    د. سارة أحمد used to block every reply that mentioned the doctor."""
+
+    async def asyncSetUp(self):
+        self.session = await make_session()
+        self.seed = await seed_clinic(self.session)
+        from app.modules.ai.agents.clinic.models import Patient
+
+        self.session.add_all(
+            [
+                Patient(tenant_id=TENANT_ID, phone="+966500000099", name="سارة"),
+                Patient(tenant_id=TENANT_ID, phone="+966500000098", name="خالد"),
+            ]
+        )
+        await self.session.commit()
+
+    async def asyncTearDown(self):
+        await self.session.close()
+
+    async def test_reply_mentioning_doctor_passes(self):
+        from app.modules.ai.agents.clinic.verify import verify_reply
+
+        reason = await verify_reply(
+            self.session,
+            tenant_id=TENANT_ID,
+            clinic_id=self.seed["clinic"].id,
+            patient_phone=PATIENT_PHONE,
+            reply="تمام، معادك مع د. سارة أحمد بكرة الساعة 10",
+        )
+        self.assertIsNone(reason)
+
+    async def test_genuinely_other_patient_name_still_blocked(self):
+        from app.modules.ai.agents.clinic.verify import verify_reply
+
+        reason = await verify_reply(
+            self.session,
+            tenant_id=TENANT_ID,
+            clinic_id=self.seed["clinic"].id,
+            patient_phone=PATIENT_PHONE,
+            reply="خالد حجز نفس المعاد",
+        )
+        self.assertEqual(reason, "pii:other_patient_name")
+
+
+class TestPromptTrimAndRegenLanguage(unittest.TestCase):
+    """Prompt size (~5k tokens/call, resent every round): pydantic
+    titles are pure bloat. And the grounding-regen instruction was
+    English, which flipped a regen reply to English."""
+
+    def test_tool_schemas_carry_no_title_keys(self):
+        import json
+
+        from app.modules.ai.agents.clinic.tools import specs as tool_specs
+
+        schemas = tool_specs.tool_schemas()
+        self.assertEqual(len(schemas), 13)
+        self.assertNotIn('"title"', json.dumps(schemas, ensure_ascii=False))
+        # Schemas still describe their arguments.
+        search = next(s for s in schemas if s["function"]["name"] == "search_services")
+        self.assertIn("query", search["function"]["parameters"]["properties"])
+
+    def test_regen_instruction_is_arabic_and_keeps_patient_language(self):
+        from app.modules.ai.agents.clinic.grounding import CORRECTION_INSTRUCTION
+
+        self.assertIn("بنفس لغة المريض", CORRECTION_INSTRUCTION)
+        self.assertFalse(
+            any(ch.isascii() and ch.isalpha() for ch in CORRECTION_INSTRUCTION),
+            "regen instruction must not be in English",
+        )
 
 
 if __name__ == "__main__":

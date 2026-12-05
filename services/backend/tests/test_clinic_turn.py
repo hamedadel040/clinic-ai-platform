@@ -177,18 +177,18 @@ class TestClinicTurn(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(outcome.reply)
         self.assertEqual(outcome.blocked_reason, "model_not_configured")
 
-    async def test_model_error_returns_fallback_reply_not_silence(self):
-        # Live bug (2026-12-05): gateway 429s after retries produced a
-        # null reply — the patient heard nothing. The turn still reports
-        # model_error, but the patient gets a short honest "try again"
-        # message (no numeral, no booking claim), and no human is woken.
+    async def test_model_error_hands_over_without_canned_reply(self):
+        # No fixed templates: a model failure (gateway 429 after
+        # retries) hands the thread to a human — the patient hears
+        # nothing from the agent, never a pre-written line. The turn
+        # still reports model_error.
         outcome = await run_clinic_turn(
             self.session, _input(), runner=ModelErrorRunner()
         )
         self.assertEqual(outcome.blocked_reason, "model_error")
-        self.assertIsNotNone(outcome.reply)
-        self.assertIn("مشكلة مؤقتة", outcome.reply)
-        self.assertIsNone(outcome.handover_reason)
+        self.assertIsNone(outcome.reply)
+        self.assertEqual(outcome.handover_reason, "policy")
+        self.assertEqual(outcome.handover_note, "model_error")
 
     async def test_empty_turn_short_circuits(self):
         # Anonymous empty turn: no text, no name line, no context at all.

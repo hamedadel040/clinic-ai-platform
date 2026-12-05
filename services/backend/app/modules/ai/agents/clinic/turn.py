@@ -542,7 +542,16 @@ async def run_clinic_turn(
     # Which model served this turn (the clinic's own choice, else the
     # platform default) — latency numbers are meaningless without it.
     _timings["model"] = getattr(client, "model", None) or None
-    _runner = runner or SimpleRunner(client=client)
+    if runner is None:
+        # The runner's parallel tool batch needs fresh sessions (one
+        # per parallel call — see runner._PARALLEL_SAFE_TOOLS). The
+        # production session factory; an injected runner belongs to its
+        # caller and keeps whatever factory it was built with.
+        from app.core.db import SessionLocal
+
+        _runner = SimpleRunner(client=client, session_factory=SessionLocal)
+    else:
+        _runner = runner
 
     # The runner's HTTP client is owned by this turn when the turn
     # resolved it itself (production path): close its pooled connection
@@ -879,24 +888,30 @@ async def run_clinic_turn(
     except DomainError as exc:
         # A model failure (gateway down after retries, malformed
         # response) must not raise out of the turn: the caller gets a
-        # blocked turn it can retry, not a 500. No handover — a transient
-        # failure is not a reason to wake a human. The patient still gets
-        # a short honest reply instead of silence (a 429 on the gateway
-        # must not look like the clinic ignoring them); the wording
-        # claims nothing about booking state, and carries no numeral so
-        # grounding never trips on it.
+        # blocked turn it can retry, not a 500. The patient hears
+        # NOTHING from the agent — no fixed template is ever sent (every
+        # reply the patient sees is computed live by the model); the
+        # thread hands over to a human instead, with the packet below.
+        # The runner kept the failed call(s) on itself (see
+        # SimpleRunner.last_model_calls) — surface them so a
+        # model_error turn still says where the seconds went.
         logger.warning("clinic.turn_model_error error=%s", exc)
         _timings["runner_s"] = round(time.monotonic() - _t0, 3)
-        # The runner attaches its partial timings to the failure, so a
-        # turn that dies on retries still reports what it spent (live
-        # runs used to lose the whole breakdown to the exception).
-        _partial = getattr(exc, "runner_timings", None)
-        if _partial:
-            _timings["runner"] = _partial
+        _last_calls = getattr(_runner, "last_model_calls", None)
+        if _last_calls:
+            _timings["runner"] = {
+                "model_calls": _last_calls,
+                "model_total_s": round(sum(m["seconds"] for m in _last_calls), 3),
+                "failed": True,
+            }
+        _packet = await _packet_for("policy", "model_error", tool_calls=None)
         return _out(
-            reply="حصلت مشكلة مؤقتة في الاتصال ومقدرتش أكمل ردّي دلوقتي — جرّب تبعت رسالتك تاني بعد شوية.",
+            reply=None,
             state_version=state_version,
             blocked_reason="model_error",
+            handover_reason="policy",
+            handover_note="model_error",
+            handover_packet=_packet,
         )
     finally:
         await _close_owned_client()

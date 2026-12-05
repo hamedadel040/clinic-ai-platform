@@ -352,12 +352,39 @@ patient-facing text. Model-call retries are bounded by the turn's
 remaining budget (a 429's `Retry-After` is honored only up to what
 the turn has left), and a model call's partial timings survive a
 failure in `timings.runner`, so a `model_error` turn still reports
-what it spent.
+what it spent. A failed model call is recorded in
+`timings.runner.model_calls` with `failed: true` and its seconds
+(probe commit `c568d39c`).
+
+In one tool round, read-only calls (`search_services`,
+`get_service_details`, `get_service_photos`, `get_clinic_info`,
+`get_my_appointments`, `find_clinic_playbook`) run in parallel, each
+on its own fresh session, and are marked `"parallel": true` in the
+tool timings; the transcript keeps the model's original call order.
+`get_free_slots` stays sequential on the turn's session (it records
+the pending booking there), as do all medium-risk writes
+(`propose_*`, `submit_booking_request`, `join_waitlist`,
+`handover_to_human`). Without a session factory the batch falls back
+to sequential dispatch.
+
+Tool schemas sent to the model carry no pydantic `title` keys
+(~1,130 chars / ~320 tokens saved per call, prompt ~4,467 ->
+~4,144 tokens). The grounding-regen instruction is in Arabic and
+tells the model to reply in the patient's language (a regen reply
+once came back in English). The verifier's other-patient-name check
+excludes the clinic's own doctor/staff names (a patient named سارة
++ a doctor named د. سارة أحمد used to block every reply mentioning
+the doctor).
 
 `blocked_reason: "empty_reply"` (the model returned nothing even
 after its one re-ask) hands the thread to a human
 (`handover_reason: "policy"`, `handed_over: true`) with no reply —
-no canned line is ever sent in place of a model reply.
+no canned line is ever sent in place of a model reply. The same
+applies to `blocked_reason: "model_error"`: after the retry budget
+is spent the turn fails fast, `reply` is `null`, and the thread
+hands over to a human (`handover_reason: "policy"`,
+`handover_note: "model_error"`, `handover_packet` included) — never
+a pre-written "temporary problem" line.
 
 ## Models — Claude (per-clinic model choice)
 
@@ -399,6 +426,25 @@ logged or returned; failures carry the HTTP status only.
 `POST /api/agent/simulate` records the effective model in
 `llm_usage.model` (was the literal `"automatic"`), so
 `GET /api/llm-usage` shows which model actually answered.
+
+**Rate limits are the latency bottleneck (2026-12-05, 47 live
+turns).** The free-tier Vercel AI Gateway key returns HTTP 429 on
+~55% of model calls; retry waits were 52% of all measured turn time
+(~872s of ~1,673s), and 5/47 turns (11%) died `model_error` after
+the patient waited 47–101s. The code can only bound the damage
+(retry deadline cap, fewer rounds, parallel reads) — it cannot
+remove 429s. Removing them needs one of these, provided by the
+account owner:
+* a **paid Vercel AI Gateway key** (higher quota) — set as the
+  platform `LLM_API_KEY` env var, or per clinic via
+  `PUT /api/settings/llm-key` (stored encrypted, gateway key only);
+* a **direct Anthropic API key** — set `ANTHROPIC_API_KEY` on the
+  backend service (Railway variable); with the clinic's model set to
+  a Claude id (`PATCH /api/agent/config`, `llm_model`), that clinic
+  then bypasses the gateway entirely. A clinic's `llm_model` alone
+  does NOT change the provider: without `ANTHROPIC_API_KEY`, a
+  Claude model still runs through the gateway under the platform
+  key.
 
 ## Settings — LLM key
 

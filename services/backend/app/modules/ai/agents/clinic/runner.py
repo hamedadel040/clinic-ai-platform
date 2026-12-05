@@ -22,6 +22,7 @@ returning nothing.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -44,6 +45,26 @@ from app.modules.ai.agents.clinic.tools._shared import ToolContext
 from app.core.errors import DomainError
 
 logger = logging.getLogger(__name__)
+
+#: Tools safe to dispatch in parallel in one round: low-risk reads
+#: with NO write to the turn's session. ``get_free_slots`` is low-risk
+#: but records the pending booking on the session, and every
+#: medium-risk tool writes (draft / handover / waitlist) — those stay
+#: sequential, in order, on the turn's session. Each parallel call runs
+#: on its own fresh session (see ``SimpleRunner.session_factory``):
+#: concurrent ``session.execute`` on one AsyncSession is unsafe on
+#: asyncpg, and a fresh session is discarded uncommitted, so a read
+#: there can never leak a write into the turn.
+_PARALLEL_SAFE_TOOLS = frozenset(
+    {
+        "search_services",
+        "get_service_details",
+        "get_service_photos",
+        "get_clinic_info",
+        "get_my_appointments",
+        "find_clinic_playbook",
+    }
+)
 
 
 @dataclass
@@ -75,9 +96,76 @@ class AgentRunResult:
 class SimpleRunner:
     """Tool-loop runner over an injected ``ModelClient``."""
 
-    def __init__(self, client: ModelClient | None = None, *, max_iterations: int = 6):
+    def __init__(
+        self,
+        client: ModelClient | None = None,
+        *,
+        max_iterations: int = 6,
+        # Factory for fresh sessions used by the parallel tool batch
+        # (see _PARALLEL_SAFE_TOOLS): a fresh session per parallel call
+        # keeps concurrent ``session.execute`` off the turn's single
+        # session (unsafe on asyncpg). None = sequential dispatch only.
+        session_factory=None,
+    ):
         self.client = client or default_model_client()
         self.max_iterations = max_iterations
+        self.session_factory = session_factory
+        # Last run's per-call timings, kept on the instance: when a
+        # model call fails after retries the run() raises and no
+        # AgentRunResult exists — without this the failed call's
+        # seconds would vanish from the record entirely (found by the
+        # latency sweep: 5 model_error turns showed runner seconds
+        # with zero model calls). Adopted from the latency-probe branch
+        # (commit c568d39c).
+        self.last_model_calls: list[dict] = []
+
+    async def _complete(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None,
+        timeout: float,
+        *,
+        kind: str,
+        round_no: int,
+        timings_list: list[dict],
+    ):
+        """One model call, timed even when it fails.
+
+        Success appends the usual entry (seconds / attempts / retry
+        wait / tokens); a raise appends a ``failed: True`` entry with
+        the seconds spent and re-raises, so the caller can still see
+        where the time went.
+        """
+        started = time.monotonic()
+        entry: dict = {
+            "round": round_no,
+            "kind": kind,
+            "seconds": 0.0,
+            "attempts": None,
+            "retry_wait_s": 0.0,
+            "retry_statuses": [],
+            "tokens_in": 0,
+            "tokens_out": 0,
+        }
+        try:
+            response = await self.client.complete(
+                messages, tools=tools, timeout=timeout
+            )
+        except Exception:
+            entry["seconds"] = round(time.monotonic() - started, 3)
+            entry["failed"] = True
+            timings_list.append(entry)
+            self.last_model_calls = list(timings_list)
+            raise
+        entry["seconds"] = round(time.monotonic() - started, 3)
+        entry["attempts"] = (response.call_stats or {}).get("attempts", 1)
+        entry["retry_wait_s"] = (response.call_stats or {}).get("retry_wait_s", 0.0)
+        entry["retry_statuses"] = (response.call_stats or {}).get("statuses", [])
+        entry["tokens_in"] = int((response.usage or {}).get("prompt_tokens") or 0)
+        entry["tokens_out"] = int((response.usage or {}).get("completion_tokens") or 0)
+        timings_list.append(entry)
+        self.last_model_calls = list(timings_list)
+        return response
 
     async def run(
         self,
@@ -187,12 +275,6 @@ class SimpleRunner:
                 "runner_total_s": round(time.monotonic() - started, 3),
             }
 
-        def _attach_timings(exc: Exception) -> None:
-            """Carry the partial timings on a model failure (read by the
-            coordinator, which reports them instead of losing the whole
-            turn's breakdown to the exception)."""
-            exc.runner_timings = _build_timings()  # type: ignore[attr-defined]
-
         # Identical tool calls in one turn: the model sometimes re-asks
         # for a result it already has (a second search for the same
         # service). Re-dispatching is wasted work and, worse, a second
@@ -280,25 +362,13 @@ class SimpleRunner:
                 logger.info("clinic.runner_deadline run_id=%s", run_id)
                 break
             round_no = _round + 1
-            _call_started = time.monotonic()
-            try:
-                response = await self.client.complete(
-                    messages, tools=tool_specs.tool_schemas(), timeout=_remaining_timeout()
-                )
-            except DomainError as exc:
-                _attach_timings(exc)
-                raise
-            model_call_timings.append(
-                {
-                    "round": round_no,
-                    "kind": "tool_loop",
-                    "seconds": round(time.monotonic() - _call_started, 3),
-                    "attempts": (response.call_stats or {}).get("attempts", 1),
-                    "retry_wait_s": (response.call_stats or {}).get("retry_wait_s", 0.0),
-                    "retry_statuses": (response.call_stats or {}).get("statuses", []),
-                    "tokens_in": int((response.usage or {}).get("prompt_tokens") or 0),
-                    "tokens_out": int((response.usage or {}).get("completion_tokens") or 0),
-                }
+            response = await self._complete(
+                messages,
+                tool_specs.tool_schemas(),
+                _remaining_timeout(),
+                kind="tool_loop",
+                round_no=round_no,
+                timings_list=model_call_timings,
             )
             tokens_in += int((response.usage or {}).get("prompt_tokens") or 0)
             tokens_out += int((response.usage or {}).get("completion_tokens") or 0)
@@ -308,31 +378,92 @@ class SimpleRunner:
             assistant_message: dict = {"role": "assistant", "content": response.content or ""}
             assistant_tool_calls = []
             tool_messages = []
-            for call in response.tool_calls:
-                import json as _json
+            # Phase 1 — dispatch. Cached outcomes are served in place;
+            # parallel-safe reads run concurrently, each on its own
+            # fresh session; everything else runs sequentially on the
+            # turn's session, in order. Without a session factory the
+            # parallel batch falls back to sequential dispatch.
+            import json as _json
 
-                cache_key = _json.dumps(
-                    {"name": call.name, "arguments": call.arguments},
+            def _cache_key(_call) -> str:
+                return _json.dumps(
+                    {"name": _call.name, "arguments": _call.arguments},
                     sort_keys=True,
                     ensure_ascii=False,
                     default=str,
                 )
-                if cache_key in tool_cache:
-                    outcome = tool_cache[cache_key]
+
+            _outcomes: dict[int, dict] = {}
+            _sequential: list = []
+            _parallel: list = []
+            for _idx, _call in enumerate(response.tool_calls):
+                if _cache_key(_call) in tool_cache:
+                    _outcomes[_idx] = tool_cache[_cache_key(_call)]
                     tool_call_timings.append(
-                        {"name": call.name, "seconds": 0.0, "cached": True}
+                        {"name": _call.name, "seconds": 0.0, "cached": True}
                     )
+                elif (
+                    _call.name in _PARALLEL_SAFE_TOOLS
+                    and self.session_factory is not None
+                ):
+                    _parallel.append((_idx, _call))
                 else:
-                    _tool_started = time.monotonic()
-                    outcome = await tool_specs.dispatch(ctx, call.name, call.arguments)
+                    _sequential.append((_idx, _call))
+            for _idx, _call in _sequential:
+                _tool_started = time.monotonic()
+                _outcome = await tool_specs.dispatch(ctx, _call.name, _call.arguments)
+                tool_call_timings.append(
+                    {
+                        "name": _call.name,
+                        "seconds": round(time.monotonic() - _tool_started, 3),
+                        "cached": False,
+                    }
+                )
+                tool_cache[_cache_key(_call)] = _outcome
+                _outcomes[_idx] = _outcome
+            if _parallel:
+
+                async def _parallel_one(_idx: int, _call):
+                    _started = time.monotonic()
+                    _fresh = self.session_factory()
+                    try:
+                        _fctx = ToolContext(
+                            session=_fresh,
+                            tenant_id=tenant_id,
+                            clinic=clinic,
+                            conversation_id=conversation_id,
+                            patient_phone=patient_phone,
+                            patient_name=patient_name,
+                        )
+                        return (
+                            _idx,
+                            await tool_specs.dispatch(_fctx, _call.name, _call.arguments),
+                            round(time.monotonic() - _started, 3),
+                        )
+                    finally:
+                        try:
+                            await _fresh.close()
+                        except Exception:  # noqa: BLE001 — close is best-effort
+                            pass
+
+                for _idx, _outcome, _secs in await asyncio.gather(
+                    *(_parallel_one(_idx, _call) for _idx, _call in _parallel)
+                ):
+                    _call = response.tool_calls[_idx]
                     tool_call_timings.append(
                         {
-                            "name": call.name,
-                            "seconds": round(time.monotonic() - _tool_started, 3),
+                            "name": _call.name,
+                            "seconds": _secs,
                             "cached": False,
+                            "parallel": True,
                         }
                     )
-                    tool_cache[cache_key] = outcome
+                    tool_cache[_cache_key(_call)] = _outcome
+                    _outcomes[_idx] = _outcome
+            # Phase 2 — records and transcript, in the model's original
+            # call order (dispatch order never leaks into the transcript).
+            for _idx, call in enumerate(response.tool_calls):
+                outcome = _outcomes[_idx]
                 record = {"name": call.name, "status": outcome["status"]}
                 if outcome["status"] == "ok":
                     record["result"] = outcome["result"]
@@ -380,25 +511,13 @@ class SimpleRunner:
             # Ran out of rounds without a final message: ask for one,
             # if the budget allows.
             if _remaining_timeout() > 0:
-                _call_started = time.monotonic()
-                try:
-                    response = await self.client.complete(
-                        messages, tools=None, timeout=_remaining_timeout()
-                    )
-                except DomainError as exc:
-                    _attach_timings(exc)
-                    raise
-                model_call_timings.append(
-                    {
-                        "round": round_no + 1,
-                        "kind": "final_after_rounds",
-                        "seconds": round(time.monotonic() - _call_started, 3),
-                        "attempts": (response.call_stats or {}).get("attempts", 1),
-                        "retry_wait_s": (response.call_stats or {}).get("retry_wait_s", 0.0),
-                        "retry_statuses": (response.call_stats or {}).get("statuses", []),
-                        "tokens_in": int((response.usage or {}).get("prompt_tokens") or 0),
-                        "tokens_out": int((response.usage or {}).get("completion_tokens") or 0),
-                    }
+                response = await self._complete(
+                    messages,
+                    None,
+                    _remaining_timeout(),
+                    kind="final_after_rounds",
+                    round_no=round_no + 1,
+                    timings_list=model_call_timings,
                 )
                 tokens_in += int((response.usage or {}).get("prompt_tokens") or 0)
                 tokens_out += int((response.usage or {}).get("completion_tokens") or 0)
@@ -413,27 +532,15 @@ class SimpleRunner:
                     "content": "رد على المريض بجملة قصيرة — متسيبش الرسالة من غير رد.",
                 }
             )
-            _call_started = time.monotonic()
-            try:
-                response = await self.client.complete(
-                    messages, tools=None, timeout=_remaining_timeout()
-                )
-            except DomainError as exc:
-                _attach_timings(exc)
-                raise
-            reask_s = round(time.monotonic() - _call_started, 3)
-            model_call_timings.append(
-                {
-                    "round": round_no + 1,
-                    "kind": "reask_empty",
-                    "seconds": reask_s,
-                    "attempts": (response.call_stats or {}).get("attempts", 1),
-                    "retry_wait_s": (response.call_stats or {}).get("retry_wait_s", 0.0),
-                    "retry_statuses": (response.call_stats or {}).get("statuses", []),
-                    "tokens_in": int((response.usage or {}).get("prompt_tokens") or 0),
-                    "tokens_out": int((response.usage or {}).get("completion_tokens") or 0),
-                }
+            response = await self._complete(
+                messages,
+                None,
+                _remaining_timeout(),
+                kind="reask_empty",
+                round_no=round_no + 1,
+                timings_list=model_call_timings,
             )
+            reask_s = model_call_timings[-1]["seconds"]
             tokens_in += int((response.usage or {}).get("prompt_tokens") or 0)
             tokens_out += int((response.usage or {}).get("completion_tokens") or 0)
             draft = response.content
@@ -455,31 +562,20 @@ class SimpleRunner:
             if reason is not None and _remaining_timeout() > 0:
                 logger.info("clinic.grounding_regen reason=%s", reason)
                 messages.append({"role": "user", "content": CORRECTION_INSTRUCTION})
-                _call_started = time.monotonic()
-                try:
-                    regen = await self.client.complete(
-                        messages, tools=None, timeout=_remaining_timeout()
-                    )
-                except DomainError as exc:
-                    _attach_timings(exc)
-                    raise
-                regen_s = round(time.monotonic() - _call_started, 3)
-                model_call_timings.append(
-                    {
-                        "round": round_no + 1,
-                        "kind": "grounding_regen",
-                        "seconds": regen_s,
-                        "attempts": (regen.call_stats or {}).get("attempts", 1),
-                        "retry_wait_s": (regen.call_stats or {}).get("retry_wait_s", 0.0),
-                        "retry_statuses": (regen.call_stats or {}).get("statuses", []),
-                        "tokens_in": int((regen.usage or {}).get("prompt_tokens") or 0),
-                        "tokens_out": int((regen.usage or {}).get("completion_tokens") or 0),
-                    }
+                regen = await self._complete(
+                    messages,
+                    None,
+                    _remaining_timeout(),
+                    kind="grounding_regen",
+                    round_no=round_no + 1,
+                    timings_list=model_call_timings,
                 )
+                regen_s = model_call_timings[-1]["seconds"]
                 tokens_in += int((regen.usage or {}).get("prompt_tokens") or 0)
                 tokens_out += int((regen.usage or {}).get("completion_tokens") or 0)
                 draft = regen.content or draft
 
+        self.last_model_calls = list(model_call_timings)
         return AgentRunResult(
             content=draft,
             tool_calls_made=tool_calls_made,

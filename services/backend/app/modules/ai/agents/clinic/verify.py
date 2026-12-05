@@ -34,7 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.modules.ai.agents.clinic.grounding import check_grounding
 from app.modules.ai.agents.clinic.ledger import facts_from_tool_calls
 from app.modules.ai.agents.clinic.medical import draft_contains_medical_advice
-from app.modules.ai.agents.clinic.models import Appointment, Patient
+from app.modules.ai.agents.clinic.models import Appointment, Doctor, Patient
 from app.modules.ai.agents.clinic.tools._shared import as_utc_aware
 
 #: A phone-number-like run: 9+ digits (allowing spaces/dashes), but
@@ -176,7 +176,26 @@ async def verify_reply(
         # reason to print it back; a printed number is either theirs
         # (pointless) or someone else's (a leak). Either way, withhold.
         return "pii:phone_number"
-    # Another patient's name in this reply is a leak.
+    # Another patient's name in this reply is a leak — but a name the
+    # clinic's own staff carry is not: a reply that says "مع د. سارة
+    # أحمد" is talking about the DOCTOR, and a test patient happened to
+    # be named "سارة" (dev tenant, 2026-12-05), so the old check blocked
+    # every reply that mentioned the doctor. Staff names are excluded:
+    # a patient name that appears inside a doctor's name does not
+    # count. (Trade-off, accepted: a patient who shares a doctor's
+    # first name will not be caught when the reply mentions that name
+    # — but that mention is plausibly the doctor, which is exactly the
+    # false positive being fixed.)
+    staff_names = (
+        await session.execute(
+            select(Doctor.name).where(
+                Doctor.tenant_id == tenant_id,
+                Doctor.clinic_id == clinic_id,
+                Doctor.name.is_not(None),
+            )
+        )
+    ).scalars().all()
+    staff_texts = [str(n).strip() for n in staff_names if n and str(n).strip()]
     others = (
         await session.execute(
             select(Patient.name).where(
@@ -187,6 +206,9 @@ async def verify_reply(
         )
     ).scalars().all()
     for name in others:
-        if name and len(name.strip()) >= 3 and name.strip() in reply:
-            return "pii:other_patient_name"
+        if not name or len(name.strip()) < 3 or name.strip() not in reply:
+            continue
+        if any(name.strip() in staff for staff in staff_texts):
+            continue
+        return "pii:other_patient_name"
     return None
