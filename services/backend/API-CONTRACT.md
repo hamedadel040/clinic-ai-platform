@@ -449,14 +449,17 @@ recall_sweep`.
 
 - `GET /api/jobs?status=&limit=25&clinic_id=` — Bearer, `{jobs: […]}`.
 - `POST /api/jobs/run-now?clinic_id=` — Bearer. Manual run for the
-  caller's clinic. Response `{total, done, failed, skipped, retried}`.
+  caller's clinic. Response `{total, done, failed, skipped, retried,
+  webhook, whatsapp}` — `webhook` / `whatsapp` are the WhatsApp
+  worker cycle summaries for the clinic (see §WhatsApp worker).
 
 ### `POST /api/jobs/run` — shared secret, no Bearer (audit P0-3)
 Header `x-jobs-secret: <JOBS_RUN_SECRET>` (env var; unset → **503**,
 wrong → **401**, constant-time compare). Body (optional):
 `{clinic_id? | tenant_id?}` — without it, all clinics (max 100).
 Response `{ok: true, clinics, results: [{clinic_id, total, done,
-failed, skipped, retried} | {clinic_id, error}]}`. One clinic failing
+failed, skipped, retried, webhook, whatsapp} |
+{clinic_id, error}]}`. One clinic failing
 never stops the rest. External scheduler example (every 5 min):
 `curl -X POST https://<host>/api/jobs/run -H "x-jobs-secret: $SECRET" -d '{}'`.
 
@@ -465,14 +468,62 @@ never stops the rest. External scheduler example (every 5 min):
 queue their outbound message through the policy-checked
 `add_message` path (template names: `appointment_reminder`,
 `waitlist_offer`, `review_request`, `treatment_followup`; the rest
-send as text inside the window) — the provider send itself is the
-outbox worker's job, exactly as for a staff reply. `waitlist_offer`
+send as text inside the window). Each cron call then runs one
+WhatsApp worker cycle per clinic (webhook drain first, outbound
+drain second — see §WhatsApp worker), so the queued message is
+delivered by the same call that created it. Free-text kinds only
+deliver inside the 24h window; outside it the message fails with a
+window reason and the job retries → `failed` — a no-show follow-up
+for a patient whose last message is >24h old needs a Meta-approved
+Utility template named `no_show_followup` before it can go out.
+`waitlist_offer`
 also flips the entry to `offered`. `recall_sweep` only counts patients
 with no visit in 90 days and marks itself done with
 `{stale_patients, sent: 0}` — it sends nothing (recall is marketing;
 automated sending needs consent + an approved template). Unknown kinds
 are `cancelled` (`module_disabled`). A failed job is retried with
 backoff 5 m → 30 m → 2 h and only marked `failed` after 3 attempts.
+
+## WhatsApp worker
+
+`app/modules/conversations/worker.py` — the delivery worker. One
+cron call (`POST /api/jobs/run`, or the manual `/jobs/run-now`)
+carries a message through the whole path: due jobs queue → webhook
+drain (agent fan-out) → outbound drain (Graph API send), in that
+order, per clinic. The webhook drain runs first so a reply queued by
+this very pass is delivered by the outbound drain that follows it.
+
+- **Claim**: one atomic Core UPDATE (`queued`/`sending` +
+  `next_attempt_at IS NULL OR <= now` → `sending`, 10-min claim
+  deadline). Stale `sending` rows past the deadline are reclaimable;
+  a crash between Meta-accept and commit can resend once.
+- **Window**: re-checked at send time — free-form inside the 24h
+  window, approved Utility template only outside (template language
+  from `template_vars.language_code`, default `ar`); outside the
+  window without an approved template the row fails with a reason
+  and is never sent into Meta 131047.
+- **Retries**: transient (5xx / 429 / timeout) → re-queue with
+  backoff 60 s → 5 m → 15 m → 1 h → 4 h, max 5 attempts, then
+  `failed`. Meta 4xx fails at once. 2xx with no message id → status
+  `unknown` (reconciled by provider status events, never retried).
+  Retries cover message sends only — never booking / appointment /
+  job writes.
+- **Credentials**: per-tenant `Integration` row
+  (`provider='whatsapp'`, `kind='channel'`) first, then the
+  `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` env vars.
+  No credentials → rows stay `queued`, the cycle reports
+  `skipped_no_credentials`, retries are never burned.
+- **Status**: `sent → delivered → read` from webhook status
+  callbacks (`apply_status_updates`, monotonic — a late `sent` never
+  regresses `read`).
+- **Activation**: set the env vars (see §Migrations — Config) and
+  schedule `POST /api/jobs/run` every 5–10 min — GitHub Actions
+  (`docs/whatsapp-cron.yml`, copy to `.github/workflows/`, repo
+  secrets `BACKEND_URL` + `JOBS_RUN_SECRET`), cron-job.org
+  (`scripts/whatsapp-cron.sh`), or a Railway Cron service
+  (`scripts/run_worker.py`). No credentials are needed to test:
+  `tests/test_whatsapp_worker.py` runs 16 tests against a local
+  fake Graph server.
 
 ## Waitlist
 
@@ -546,12 +597,14 @@ request path, per §22):
 - **paused thread** (`waiting_human`) → agent not run.
 - Agent failure never fails ingest (swallowed + logged).
 
-**Remaining webhook gap**: `process_webhook_event` is only reached by
-the WebhookWorker, which does not exist in this assembly — inbound
-deliveries are durably queued as `webhook.ingest` outbox events and
-nothing drains them yet (same pre-existing gap as the outbox worker
-for outbound sends). Until a worker exists, live WhatsApp messages are
-stored but the agent does not reply. See §Gaps.
+**Webhook gap — closed**: `process_webhook_event` is now reached by
+the WhatsApp worker (`app/modules/conversations/worker.py:
+drain_webhook_events`), which runs on every `POST /api/jobs/run`
+before the outbound drain. Inbound deliveries are durably queued as
+`webhook.ingest` outbox events and drained by that cycle; the agent
+reply queued by the fan-out is delivered by the outbound drain in
+the same call. The remaining outbox gap is only for non-webhook
+event types (see §Gaps).
 
 ## Migrations
 
@@ -585,8 +638,24 @@ backfills the column idempotently at startup, same as 005):
 - `clinics`: `llm_model VARCHAR(128)` — the clinic's own model choice
   (NULL = platform default); see §Models — Claude.
 
+`migrations/007_whatsapp_worker.sql` (apply to Supabase; the app
+also backfills the columns idempotently at startup, same as 005/006):
+
+- `messages`: `send_attempts INTEGER NOT NULL DEFAULT 0`,
+  `next_attempt_at TIMESTAMPTZ` — the worker's retry bookkeeping
+  (also the claim stamp while a row is `sending`); index
+  `ix_messages_outbound_drain (tenant_id, channel, status,
+  created_at)` for the drain query.
+- `webhook_events`: `last_error TEXT` — the §24 quarantine text
+  `mark_webhook_event_failed` writes (the column was missing, so a
+  failed webhook event crashed its own quarantine path).
+
 Config: `JOBS_RUN_SECRET` added to `app/core/config.py` and
-`.env.example` (empty = `/api/jobs/run` answers 503). `ANTHROPIC_API_KEY`,
+`.env.example` (empty = `/api/jobs/run` answers 503).
+`WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`,
+`WHATSAPP_GRAPH_BASE_URL`, `WORKER_DRAIN_LIMIT` also in
+`app/core/config.py` and `.env.example` (see §WhatsApp worker —
+Activation). `ANTHROPIC_API_KEY`,
 `ANTHROPIC_BASE_URL`, `LLM_MAX_TOKENS` also in `app/core/config.py`
 and `.env.example` (see §Models — Claude).
 
@@ -609,7 +678,21 @@ range/per-day calendar queries, slot-taken 409 + past-slot 422 +
 outside-hours 409, idempotent retry, wrong-clinic 404, cancelled
 rejection, doctor change + unknown doctor 422).
 
-Full suite: **185 tests pass** (163 pre-existing + 22 new),
+`tests/test_whatsapp_worker.py` — 16 tests against a local fake
+Graph server (send success, template outside window, window block
+without an HTTP call, transient retry then success, permanent failure
+no retry, 2xx-without-id `unknown`, duplicate provider id, error
+classification, monotonic status progression, idempotent double
+drain, stale-claim recovery, no-credentials skip, env-fallback
+credentials, webhook drain, jobs end-to-end, cron wiring).
+`tests/test_clinic_medical.py` gains the emergency-path tests: a
+possible emergency runs the model (prompt-ruled "call الإسعاف"
+reply, forced handover reason `emergency`, urgent packet) and a
+model failure on an emergency hands over silently as an emergency;
+`tests/evals/dataset.py` case `clin-emergency-43` now scripts that
+model reply instead of expecting a canned ack.
+
+Full suite: **203 tests pass** (185 pre-existing + 18 new),
 `python -m unittest discover -s tests`.
 
 `tests/test_claude_provider.py` — 21 tests (Anthropic message/tool
@@ -634,13 +717,12 @@ normalised to UTC (Postgres behaviour unchanged).
    response for local use only). Needs an SMTP/transactional-mail
    provider + a reset URL pointing at the dashboard's
    `/reset-password?token=`.
-2. **No outbox / webhook worker.** Outbound messages (staff replies,
-   job reminders) are durably queued as outbox events and inbound
-   WhatsApp is queued as `webhook.ingest`, but no worker drains
-   either queue — so nothing is actually delivered to, or answered
-   from, WhatsApp until a worker exists (the same gap the assembly
-   already documented; the job runner and the agent fan-out are wired
-   to the exact points a worker would call).
+2. **No outbox consumer for the remaining event types.** The
+   WhatsApp worker now drains `webhook.ingest` events and the
+   outbound WhatsApp queue on every `POST /api/jobs/run` (see
+   §WhatsApp worker), so messages are delivered and inbound WhatsApp
+   is answered. `outbox_events` rows of other types (AI hook, SLA
+   worker, notifications) still accumulate — no consumer reads them.
 3. **Inbox extras still on dev-header auth.** Assign / close / mark
    read / reactions / media upload / SSE stream exist only on the
    reused inbox router, which authenticates by `X-*` headers, not

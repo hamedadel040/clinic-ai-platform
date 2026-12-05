@@ -8,7 +8,6 @@ import unittest
 
 from app.modules.ai.agents.clinic.llm import ModelResponse
 from app.modules.ai.agents.clinic.medical import (
-    MEDICAL_QUESTION_ACK,
     draft_contains_medical_advice,
     is_medical_question,
 )
@@ -22,7 +21,7 @@ from tests.helpers import (
     make_session,
     seed_clinic,
 )
-from tests.test_clinic_turn import FakeRunner
+from tests.test_clinic_turn import FakeRunner, ModelErrorRunner
 
 
 class TestMedicalDetection(unittest.TestCase):
@@ -107,12 +106,51 @@ class TestMedicalTurn(unittest.IsolatedAsyncioTestCase):
         return TurnInput(**kwargs)
 
     async def test_medical_question_hands_over_without_runner(self):
+        # No canned replies (standing rule, 2026-12-05): the gate hands
+        # over with NO patient message — the fixed MEDICAL_QUESTION_ACK
+        # is reference wording only and is never sent.
         runner = FakeRunner(AgentRunResult(content="should never be used"))
         outcome = await run_clinic_turn(self.session, self._input(), runner=runner)
         self.assertEqual(runner.calls, 0)
-        self.assertEqual(outcome.reply, MEDICAL_QUESTION_ACK)
+        self.assertIsNone(outcome.reply)
         self.assertEqual(outcome.handover_reason, "medical")
         self.assertEqual(outcome.handover_note, "text:medical")
+
+    async def test_emergency_runs_model_and_hands_over(self):
+        # A possible emergency RUNS the model (unlike a medical
+        # question, which is gated): the prompt rules tell it to hand
+        # over and tell the patient to call الإسعاف now, with no
+        # diagnosis and no reassurance. The reply is the model's live
+        # output — never the canned EMERGENCY_ACK — and the turn forces
+        # handover reason "emergency" whatever the model did, so the
+        # patient is never left in silence on a red flag.
+        reply = "دي حالة طارئة — اتصل بالإسعاف فورًا، وحوّلت رسالتك للفريق."
+        runner = FakeRunner(AgentRunResult(content=reply))
+        outcome = await run_clinic_turn(
+            self.session,
+            self._input(body="عندي ألم في الصدر وضيق نفس"),
+            runner=runner,
+        )
+        self.assertEqual(runner.calls, 1)
+        self.assertEqual(outcome.reply, reply)
+        self.assertIn("الإسعاف", outcome.reply)
+        self.assertEqual(outcome.handover_reason, "emergency")
+        self.assertEqual(outcome.handover_note, "text:emergency")
+        self.assertEqual(outcome.handover_packet["priority"], "urgent")
+
+    async def test_emergency_model_failure_hands_over_silently(self):
+        # If the model fails on a possible emergency, the patient gets
+        # no reply at all — but the thread still hands over as an
+        # emergency (urgent packet) so staff triage it first.
+        outcome = await run_clinic_turn(
+            self.session,
+            self._input(body="عندي ألم في الصدر وضيق نفس"),
+            runner=ModelErrorRunner(),
+        )
+        self.assertIsNone(outcome.reply)
+        self.assertEqual(outcome.blocked_reason, "model_error")
+        self.assertEqual(outcome.handover_reason, "emergency")
+        self.assertEqual(outcome.handover_note, "text:emergency")
 
     async def test_booking_with_pain_reaches_runner(self):
         runner = FakeRunner(AgentRunResult(content="تمام"))

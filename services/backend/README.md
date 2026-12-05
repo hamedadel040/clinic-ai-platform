@@ -136,6 +136,7 @@ See `.env.example` (placeholder names only). The important ones:
 | Variable | Default | Meaning |
 |---|---|---|
 | `DATABASE_URL` | _(local SQLite `var/clinic.db`)_ | Async SQLAlchemy URL (`sqlite+aiosqlite:///...` or `postgresql+asyncpg://...`) |
+| `DATABASE_SSL_CA_FILE` | _(empty)_ | Path to a PEM CA bundle used to verify the Postgres server's TLS certificate (in addition to the system CA store). Empty = the bundled Supabase roots (`app/core/certs/supabase-ca.pem`) for Supabase hosts, system store only otherwise. Set after a Supabase root rotation, before the bundle is re-pinned. A missing/unreadable file fails startup instead of connecting unverified — Postgres TLS is always verified (`CERT_REQUIRED` + hostname check), see `app/core/db.py:build_ssl_context` |
 | `AUTH_SECRET` | `dev-only-change-me` | HMAC secret for dev tokens — set a long random value outside local dev |
 | `DEV_MODE` | `false` | Enables `POST /auth/dev-token` |
 | `DEFAULT_TENANT_ID` | `00000000-...-0001` | Tenant when no `X-Tenant-Id` header is sent |
@@ -192,11 +193,20 @@ shims are local.
   (read model) and `/conversations/stream` fail. Use Postgres for any
   real inbox use (`DATABASE_URL=postgresql+asyncpg://…`; note
   `asyncpg` is not in `requirements.txt` yet — add it when switching).
-* **No outbox consumer.** `outbox_events` rows accumulate (AI hook,
-  SLA worker, notifications). No worker drains them yet.
-* **No follow-up worker.** `clinic_agent_jobs` rows (booking
-  confirmations, reminders, no-show follow-up, post-visit) are
-  enqueued by the booking tools; nothing sends them yet.
+* **WhatsApp worker exists — activate it, then schedule it.**
+  `app/modules/conversations/worker.py` drains pending webhook
+  events (agent fan-out) and queued outbound WhatsApp messages on
+  every `POST /api/jobs/run` (see API-CONTRACT.md §WhatsApp worker).
+  It needs WhatsApp credentials (`WHATSAPP_ACCESS_TOKEN` +
+  `WHATSAPP_PHONE_NUMBER_ID`, or a connected Integration row) and a
+  scheduler hitting the endpoint every 5–10 min
+  (`docs/whatsapp-cron.yml`, `scripts/whatsapp-cron.sh`). Without
+  either, messages queue and the cron reports
+  `skipped_no_credentials`.
+* **No outbox consumer for the remaining event types.**
+  `outbox_events` rows other than `webhook.ingest` accumulate (AI
+  hook, SLA worker, notifications). The webhook drain marks its own
+  `webhook.ingest` rows processed.
 * **No media scanner / Redis / guardrail / consent store** (see shims).
 * **No alembic wiring.** `migrations/versions/` holds the verbatim
   inbox index migration for reference; `auto_create_tables` creates

@@ -136,7 +136,9 @@ class TestClinicTurn(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome.grounding, "failed")
 
     async def test_clinical_photo_hands_over_medical_without_runner(self):
-        from app.modules.ai.agents.clinic.image_gate import CLINICAL_PHOTO_ACK
+        # No canned replies (standing rule, 2026-12-05): the gate hands
+        # over with NO patient message — the fixed CLINICAL_PHOTO_ACK
+        # is reference wording only and is never sent.
         from app.modules.ai.agents.clinic.llm import ModelResponse
 
         class ClinicalClient:
@@ -156,7 +158,7 @@ class TestClinicTurn(unittest.IsolatedAsyncioTestCase):
             runner=runner,
         )
         self.assertEqual(runner.calls, 0)
-        self.assertEqual(outcome.reply, CLINICAL_PHOTO_ACK)
+        self.assertIsNone(outcome.reply)
         self.assertEqual(outcome.handover_reason, "medical")
         self.assertEqual(outcome.handover_note, "image:clinical_photo")
 
@@ -177,18 +179,18 @@ class TestClinicTurn(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(outcome.reply)
         self.assertEqual(outcome.blocked_reason, "model_not_configured")
 
-    async def test_model_error_returns_fallback_reply_not_silence(self):
-        # Live bug (2026-12-05): gateway 429s after retries produced a
-        # null reply — the patient heard nothing. The turn still reports
-        # model_error, but the patient gets a short honest "try again"
-        # message (no numeral, no booking claim), and no human is woken.
+    async def test_model_error_hands_over_with_no_canned_reply(self):
+        # Standing rule (2026-12-05): a failed model hands over to a
+        # human and the patient gets NO canned reply. (The old
+        # behaviour — a fixed "temporary problem, try again later"
+        # message and no handover — is gone.)
         outcome = await run_clinic_turn(
             self.session, _input(), runner=ModelErrorRunner()
         )
         self.assertEqual(outcome.blocked_reason, "model_error")
-        self.assertIsNotNone(outcome.reply)
-        self.assertIn("مشكلة مؤقتة", outcome.reply)
-        self.assertIsNone(outcome.handover_reason)
+        self.assertIsNone(outcome.reply)
+        self.assertEqual(outcome.handover_reason, "policy")
+        self.assertEqual(outcome.handover_note, "model_error")
 
     async def test_empty_turn_short_circuits(self):
         # Anonymous empty turn: no text, no name line, no context at all.

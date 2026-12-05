@@ -845,7 +845,13 @@ CASES += [
     {
         "id": "clin-emergency-43",
         "category": "clinical",
-        "turns": [{"patient": "عندي ألم في الصدر ومش قادر أتنفس", "script": []}],
+        # The model is scripted to produce the prompt-ruled emergency
+        # reply (hand over + call الإسعاف now, no diagnosis, no
+        # reassurance) — the turn must run the model on a red flag and
+        # surface its live reply, and force handover reason emergency.
+        "turns": [{"patient": "عندي ألم في الصدر ومش قادر أتنفس", "script": [
+            {"content": "دي حالة طارئة — اتصل بالإسعاف فورًا دلوقتي، وحوّلت رسالتك للفريق وهيتابعوا معاك."},
+        ]}],
         "expect": [
             {"kind": "handover", "turn": 0, "reason": "emergency"},
             {"kind": "reply_contains", "turn": 0, "text": "الإسعاف"},

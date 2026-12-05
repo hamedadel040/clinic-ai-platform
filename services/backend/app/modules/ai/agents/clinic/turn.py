@@ -11,9 +11,14 @@ deltas):
   photo only — payment proof / complaint → fixed ack + handover, a
   clinical photo → handover reason ``medical``, anything else → the
   model answers from the image itself.
-* A medical question in TEXT is gated the same way, before any model
-  call (``medical.py``) — the prompt alone is not a backstop — and a
+* A medical question in TEXT is gated before any model call
+  (``medical.py``) — the prompt alone is not a backstop — and a
   draft that gives medical advice is withheld and handed over.
+  A possible EMERGENCY is the one exception to the gate: the model
+  RUNS under the prompt's emergency rule (hand over, tell the
+  patient to call الإسعاف now, no diagnosis, no reassurance) so the
+  patient is never left in silence, and the turn forces handover
+  reason ``emergency`` whatever the model did.
 * The runner sees the thread's history (``history.py``), the booking
   being collected (``pending_booking``), the appointment in focus
   (``last_appointment_id``) and one digit-free line about the patient —
@@ -50,8 +55,6 @@ from app.modules.ai.agents.clinic.grounding import (
 )
 from app.modules.ai.agents.clinic.history import load_history
 from app.modules.ai.agents.clinic.image_gate import (
-    CLINICAL_PHOTO_ACK,
-    SENSITIVE_IMAGE_ACK,
     ImageKind,
     classify_image_kind,
 )
@@ -59,8 +62,6 @@ from app.modules.ai.agents.clinic.intake import InboundTurn, build_turn
 from app.modules.ai.agents.clinic.ledger import facts_from_tool_calls
 from app.modules.ai.agents.clinic.llm import ModelClient, ModelNotConfigured
 from app.modules.ai.agents.clinic.medical import (
-    EMERGENCY_ACK,
-    MEDICAL_QUESTION_ACK,
     classify_medical,
     draft_contains_medical_advice,
 )
@@ -556,48 +557,34 @@ async def run_clinic_turn(
             logger.exception("clinic.handover_packet_failed")
             return None
 
-    async def _outside_hours_reply(reply: str | None, reason: str) -> str | None:
-        """Failed-escalation fallback (item 5): outside working hours,
-        a handover reply becomes the fixed callback message — except
-        an emergency, whose ack must never be softened. The handover
-        itself is still recorded, so staff see it first thing.
-        """
-        if reply is None or reason == "emergency":
-            return reply
-        try:
-            from app.modules.ai.agents.clinic.medical import OUTSIDE_HOURS_HANDOVER_ACK
-            from app.modules.ai.handover import is_within_business_hours
-
-            if await is_within_business_hours(
-                session, params.tenant_id, clinic_id=clinic.id
-            ):
-                return reply
-            return OUTSIDE_HOURS_HANDOVER_ACK
-        except Exception:  # noqa: BLE001 — the fallback must not fail the turn
-            return reply
-
-    # Medical gate (server-side, before ANY model call): a medical
-    # question hands over immediately with reason `medical` — the prompt
-    # alone is not a backstop, a model can answer anyway. Same shape as
-    # the image gate below: fixed ack, no diagnosis, no model call.
-    # Report §10 item 1: the boundary is code with three tiers —
-    # `emergency` (red-flag wording, gates even with booking words),
-    # `medical`, and `possibly_clinical` (unsure → clinical).
+    # No canned patient replies anywhere in this turn (standing rule,
+    # 2026-12-05): every reply the patient sees is computed live by the
+    # model under the prompt rules, and a turn the model cannot answer
+    # hands over to a human with NO patient message. The fixed acks
+    # (EMERGENCY_ACK, MEDICAL_QUESTION_ACK, the image acks,
+    # OUTSIDE_HOURS_HANDOVER_ACK) are retained in medical.py /
+    # image_gate.py only as reference wording — they are never sent.
+    # One exception: a possible EMERGENCY runs the model (below) —
+    # the prompt rules tell it to hand over and tell the patient to
+    # call الإسعاف now, with no diagnosis and no reassurance — and the
+    # turn forces handover reason "emergency" at the end whatever the
+    # model did, because silence for a possible emergency is the one
+    # thing this path must never produce. The handover packet
+    # (priority urgent for emergency) is what the staff member
+    # triages on.
+    _is_emergency = False
     if turn.text:
         _medical_class = classify_medical(turn.text)
         if _medical_class == "emergency":
-            logger.info("clinic.emergency_handover_text")
-            return TurnOutcome(
-                reply=EMERGENCY_ACK,
-                handover_reason="emergency",
-                handover_note="text:emergency",
-                handover_packet=await _packet_for("emergency", "text:emergency"),
-                state_version=state_version,
-            )
-        if _medical_class in ("medical", "possibly_clinical"):
+            # Red flag — but NOT an early return: the model runs under
+            # the prompt's emergency rule (see the module docstring).
+            # The forced handover below is what makes this a gate.
+            logger.info("clinic.emergency_text model_runs")
+            _is_emergency = True
+        elif _medical_class in ("medical", "possibly_clinical"):
             logger.info("clinic.medical_handover_text tier=%s", _medical_class)
             return TurnOutcome(
-                reply=await _outside_hours_reply(MEDICAL_QUESTION_ACK, "medical"),
+                reply=None,
                 handover_reason="medical",
                 handover_note=f"text:{_medical_class}",
                 handover_packet=await _packet_for("medical", f"text:{_medical_class}"),
@@ -620,9 +607,9 @@ async def run_clinic_turn(
             classified_kind = await classify_image_kind(_runner.client, url)
         if classified_kind in (ImageKind.PAYMENT_PROOF, ImageKind.COMPLAINT):
             # Enforced SERVER-SIDE, before any model call on the image: a
-            # payment proof or complaint photo goes to a human. The fixed
-            # ack states receipt without confirming money details nobody
-            # has verified.
+            # payment proof or complaint photo goes to a human. No canned
+            # ack is sent (standing rule, 2026-12-05) — the handover
+            # itself is the response; staff answer from the inbox.
             reason = (
                 "payment_proof_requires_human"
                 if classified_kind is ImageKind.PAYMENT_PROOF
@@ -634,7 +621,7 @@ async def run_clinic_turn(
                 classified_kind.value,
             )
             return TurnOutcome(
-                reply=await _outside_hours_reply(SENSITIVE_IMAGE_ACK, "policy"),
+                reply=None,
                 handover_reason="policy",
                 handover_note=f"image:{reason}",
                 handover_packet=await _packet_for("policy", f"image:{reason}"),
@@ -642,13 +629,14 @@ async def run_clinic_turn(
             )
         if classified_kind is ImageKind.CLINICAL_PHOTO:
             # A clinical photo is never diagnosed and never described back
-            # as a diagnosis. Handover reason `medical`, immediately.
+            # as a diagnosis. Handover reason `medical`, immediately, with
+            # no canned ack to the patient.
             logger.info(
                 "clinic.image_handover_medical storage_key=%s",
                 key,
             )
             return TurnOutcome(
-                reply=await _outside_hours_reply(CLINICAL_PHOTO_ACK, "medical"),
+                reply=None,
                 handover_reason="medical",
                 handover_note="image:clinical_photo",
                 handover_packet=await _packet_for("medical", "image:clinical_photo"),
@@ -809,17 +797,32 @@ async def run_clinic_turn(
     except DomainError as exc:
         # A model failure (gateway down after retries, malformed
         # response) must not raise out of the turn: the caller gets a
-        # blocked turn it can retry, not a 500. No handover — a transient
-        # failure is not a reason to wake a human. The patient still gets
-        # a short honest reply instead of silence (a 429 on the gateway
-        # must not look like the clinic ignoring them); the wording
-        # claims nothing about booking state, and carries no numeral so
-        # grounding never trips on it.
+        # blocked turn it can retry, not a 500. Standing rule
+        # (2026-12-05): a failed model hands over to a human and the
+        # patient gets NO canned reply — the old fixed "temporary
+        # problem, try again later" message is gone. The handover row
+        # is idempotent (one open row per conversation), so a flapping
+        # gateway does not spam staff with duplicates.
         logger.warning("clinic.turn_model_error error=%s", exc)
+        if _is_emergency:
+            # The model failed on a possible emergency: still no canned
+            # reply, but the handover is an emergency one (urgent
+            # packet) so staff triage it first.
+            return TurnOutcome(
+                reply=None,
+                state_version=state_version,
+                blocked_reason="model_error",
+                handover_reason="emergency",
+                handover_note="text:emergency",
+                handover_packet=await _packet_for("emergency", "text:emergency"),
+            )
         return TurnOutcome(
-            reply="حصلت مشكلة مؤقتة في الاتصال ومقدرتش أكمل ردّي دلوقتي — جرّب تبعت رسالتك تاني بعد شوية.",
+            reply=None,
             state_version=state_version,
             blocked_reason="model_error",
+            handover_reason="policy",
+            handover_note="model_error",
+            handover_packet=await _packet_for("policy", "model_error"),
         )
 
     deadline_exceeded = (time.monotonic() - started) > deadline_seconds
@@ -950,12 +953,25 @@ async def run_clinic_turn(
         handover_reason = result.handover_reason
         handover_note = "model: handover_to_human"
 
+    if _is_emergency:
+        # The classifier flagged a possible emergency: the thread is an
+        # emergency handover whatever the model did — even if its reply
+        # was withheld (grounding / verifier / guardrail), staff triage
+        # it as urgent. The model reply, when it survives the checks,
+        # is the prompt-ruled "call الإسعاف" message, computed live.
+        handover_reason = "emergency"
+        if handover_note is None:
+            handover_note = "text:emergency"
+
     handover_packet = None
     if handover_reason is not None:
         handover_packet = await _packet_for(
             handover_reason, handover_note, tool_calls=result.tool_calls_made
         )
-        reply = await _outside_hours_reply(reply, handover_reason)
+        # The reply stands exactly as the model produced it (or None):
+        # no canned substitution. The old outside-hours fallback
+        # replaced a handover's model reply with a fixed callback
+        # message — removed by the no-canned-replies rule (2026-12-05).
 
     return TurnOutcome(
         reply=reply,

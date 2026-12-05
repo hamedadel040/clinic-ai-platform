@@ -128,6 +128,15 @@ class Message(TenantMixin, AppendOnlyCreatedAtMixin, WorkspaceScopeMixin, Base):
             "tenant_id",
             "reply_to_message_id",
         ),
+        # The WhatsApp delivery worker's drain query: due outbound rows
+        # for one tenant/channel by status, oldest first.
+        Index(
+            "ix_messages_outbound_drain",
+            "tenant_id",
+            "channel",
+            "status",
+            "created_at",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -188,6 +197,16 @@ class Message(TenantMixin, AppendOnlyCreatedAtMixin, WorkspaceScopeMixin, Base):
         String(15), nullable=False, default="received", server_default="received"
     )
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # WhatsApp delivery worker: how many send attempts this queued
+    # message has had, and when it may next be attempted (NULL = due
+    # now). Also the claim stamp: while status is "sending",
+    # next_attempt_at is the claim deadline — a row still "sending"
+    # past it belongs to a worker that died mid-send and may be
+    # reclaimed (see app/modules/conversations/worker.py).
+    send_attempts: Mapped[int] = mapped_column(default=0, server_default="0")
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     # §143: tombstone — soft-delete columns (privacy deletion).
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     deleted_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)

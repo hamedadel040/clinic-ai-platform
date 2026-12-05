@@ -186,6 +186,12 @@ _DASHBOARD_COLUMNS: tuple[tuple[str, str, str], ...] = (
     # 006_claude_model: the clinic's own model choice (NULL = platform
     # default); see llm.MODEL_OPTIONS for the verified ids.
     ("clinics", "llm_model", "VARCHAR(128)"),
+    # 007_whatsapp_worker: retry bookkeeping for the outbound drain
+    # (next_attempt_at also doubles as the claim stamp while a row is
+    # 'sending'); the webhook quarantine text.
+    ("messages", "send_attempts", "INTEGER DEFAULT 0"),
+    ("messages", "next_attempt_at", "TIMESTAMPTZ"),
+    ("webhook_events", "last_error", "TEXT"),
 )
 
 

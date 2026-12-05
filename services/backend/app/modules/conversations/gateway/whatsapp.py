@@ -35,6 +35,18 @@ from app.modules.conversations.policy import template_language
 
 GRAPH_BASE = "https://graph.facebook.com/v27.0"
 
+
+def _graph_base() -> str:
+    """The Graph API base for this send, from settings.
+
+    Same default as the module constant above; overridable via
+    ``WHATSAPP_GRAPH_BASE_URL`` so tests can point the adapter at a
+    local fake Graph server (and a future Graph version bump is an env
+    change, not a code change). Read per call, not at import, so a
+    test that swaps the setting actually moves the next send.
+    """
+    return (get_settings().whatsapp_graph_base_url or GRAPH_BASE).rstrip("/")
+
 # §155: provider media type → canonical Message.content_type. The model
 # supports text | image | voice | video | file | location | contact | buttons
 # | list | reaction | unsupported — every surface reads THAT column, so the
@@ -458,7 +470,7 @@ class WhatsAppAdapter:
 
         async def _post() -> str:
             """Post and return the provider message id — entirely inside the breaker."""
-            url = f"{GRAPH_BASE}/{phone_number_id}/messages"
+            url = f"{_graph_base()}/{phone_number_id}/messages"
             headers = {"Authorization": f"Bearer {token}"}
             if _client is not None:
                 response = await _client.post(url, headers=headers, json=body_payload)
@@ -536,7 +548,7 @@ class WhatsAppAdapter:
         body_payload = self.build_read_signal(provider_message_id, typing=typing)
 
         async def _post() -> None:
-            url = f"{GRAPH_BASE}/{phone_number_id}/messages"
+            url = f"{_graph_base()}/{phone_number_id}/messages"
             headers = {"Authorization": f"Bearer {token}"}
             if _client is not None:
                 response = await _client.post(url, headers=headers, json=body_payload)

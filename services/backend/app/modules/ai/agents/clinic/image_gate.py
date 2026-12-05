@@ -42,8 +42,10 @@ _IMAGE_CLASSIFY_PROMPT = (
 #: BEFORE any model call on the image's content.
 SENSITIVE_IMAGE_KINDS = frozenset({ImageKind.PAYMENT_PROOF, ImageKind.COMPLAINT})
 
-#: Fixed ack for a sensitive image (receipt stated, no money details
-#: confirmed, no diagnosis offered).
+#: Reference wording ONLY (standing rule, 2026-12-05: no canned patient
+#: replies). Never sent — the image gate hands over with reply=None.
+#: Kept as the wording the prompt must produce when the model itself
+#: acknowledges an image, and pinned by the turn tests' imports.
 SENSITIVE_IMAGE_ACK = "وصلتني الصورة، وحوّلتها لفريق العمل يتابعوا معاك فيها في أقرب وقت."
 
 #: Fixed ack for a clinical photo (no diagnosis, no reassurance).

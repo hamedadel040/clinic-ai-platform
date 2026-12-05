@@ -330,24 +330,30 @@ def draft_contains_medical_advice(reply: str | None) -> bool:
     return _contains_any(folded, _DRAFT_MEDICAL_ADVICE)
 
 
-#: Fixed ack for a gated medical question — no diagnosis, no advice, no
-#: medical reassurance ("don't worry, it's nothing" is forbidden by the
-#: prompt for exactly this reason).
+#: Reference wording ONLY (standing rule, 2026-12-05: no canned patient
+#: replies — every reply the patient sees is computed live by the model
+#: under the prompt rules, and a gated/failed turn hands over with NO
+#: patient message). These strings are NEVER sent; the turn returns
+#: reply=None on the gate paths. Kept because the safety wording they
+#: encode (no diagnosis, no advice, no medical reassurance; emergency
+#: → call emergency services now) is what the PROMPT must produce, and
+#: the design test pins that wording here rather than in a live reply.
+#: Do NOT re-wire them into a reply path.
 MEDICAL_QUESTION_ACK = (
     "سؤالك ده محتاج حد من الفريق يرد عليه — حوّلته للفريق وهيكملوا معاك."
 )
 
-#: Fixed ack for a red-flag emergency — no triage, no reassurance, no
-#: appointment offer. Tells the patient to call emergency services now
-#: and hands over immediately with reason ``emergency``.
+#: Reference wording for a red-flag emergency — no triage, no
+#: reassurance, no appointment offer. (Never sent; see above. The
+#: emergency turn runs the model under the prompt rules, which produce
+#: this wording live, and forces handover reason emergency.)
 EMERGENCY_ACK = (
     "دي حالة طارئة — اتصل بالإسعاف فورًا، وحوّلت رسالتك للفريق عشان "
     "يتابعوا معاك دلوقتي."
 )
 
-#: Fixed reply when a handover is recorded outside the clinic's working
-#: hours: the escalation is kept (staff see it first thing), and the
-#: patient is told when to expect a callback — without inventing a time.
+#: Reference wording for a handover recorded outside working hours.
+#: (Never sent; see above.)
 OUTSIDE_HOURS_HANDOVER_ACK = (
     "الفريق مش متاح دلوقتي، بس سجّلت رسالتك وحوّلتها ليهم — هيكلموك "
     "في أول وقت شغل."

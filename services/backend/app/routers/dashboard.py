@@ -90,6 +90,7 @@ from app.modules.ai.agents.clinic.models import (
 from app.modules.conversations.models import Conversation, Message
 from app.modules.conversations.policy import OutboundBlockedError
 from app.modules.conversations.service import ConversationService
+from app.modules.conversations.worker import run_worker_cycle
 from app.modules.customers.models import Customer
 from app.modules.customers.service import CustomerService
 from app.modules.identity.models import Tenant, TenantUser, User
@@ -2416,6 +2417,17 @@ async def run_due_jobs_for_clinic(
             "skipped": skipped, "retried": retried}
 
 
+async def _run_worker_cycle_for_clinic(session, clinic):
+    """One worker cycle (webhook drain + outbound drain) for a clinic.
+
+    Never raises — a worker failure must not fail the whole cron call;
+    the per-clinic result carries the error instead."""
+    try:
+        return await run_worker_cycle(session, clinic.tenant_id)
+    except Exception as exc:  # noqa: BLE001 — worker must not kill the cron
+        return {"error": str(exc)[:200]}
+
+
 @router.post("/jobs/run-now")
 async def run_due_jobs(
     clinic_id: str | None = None, auth: DashboardAuth = Auth,
@@ -2423,7 +2435,9 @@ async def run_due_jobs(
 ):
     """Manual 'run jobs' button (dashboard ``runDueJobs``), own clinic."""
     clinic = await _resolve_clinic(session, auth, clinic_id)
-    return await run_due_jobs_for_clinic(session, clinic)
+    jobs = await run_due_jobs_for_clinic(session, clinic)
+    worker = await _run_worker_cycle_for_clinic(session, clinic)
+    return {**jobs, **worker}
 
 
 class JobsRunRequest(BaseModel):
@@ -2440,8 +2454,10 @@ async def run_jobs_cron(
     shared secret ``JOBS_RUN_SECRET`` in the ``x-jobs-secret`` header is
     the only credential. Unset secret → 503; wrong secret → 401.
     Runs due jobs for every clinic (max 100 per call), or one clinic
-    when ``clinic_id`` / ``tenant_id`` is given. One clinic failing
-    never stops the rest."""
+    when ``clinic_id`` / ``tenant_id`` is given, then one WhatsApp
+    worker cycle per clinic (webhook drain + outbound drain) so the
+    jobs' messages actually go out. One clinic failing never stops
+    the rest."""
     expected = get_settings().jobs_run_secret
     if not expected:
         raise HTTPException(status_code=503, detail="JOBS_RUN_SECRET is not configured")
@@ -2465,7 +2481,8 @@ async def run_jobs_cron(
     for clinic in clinics:
         try:
             summary = await run_due_jobs_for_clinic(session, clinic)
-            results.append({"clinic_id": str(clinic.id), **summary})
+            worker = await _run_worker_cycle_for_clinic(session, clinic)
+            results.append({"clinic_id": str(clinic.id), **summary, **worker})
         except Exception as exc:  # noqa: BLE001 — per-clinic isolation
             results.append({"clinic_id": str(clinic.id), "error": str(exc)[:200]})
     return {"ok": True, "clinics": len(results), "results": results}

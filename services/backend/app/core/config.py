@@ -27,6 +27,12 @@ class Settings(BaseSettings):
     # Shared secret protecting POST /api/jobs/run (the external cron entry
     # point, audit P0-3). Empty = the endpoint answers 503, never runs jobs.
     jobs_run_secret: str = ""
+    # WhatsApp delivery worker - env activation only; see
+    # .env.example for where each value comes from.
+    whatsapp_access_token: str = ""
+    whatsapp_phone_number_id: str = ""
+    whatsapp_graph_base_url: str = "https://graph.facebook.com/v27.0"
+    worker_drain_limit: int = 25
     # Tenant used when a request carries no X-Tenant-Id header (local dev).
     default_tenant_id: str = "00000000-0000-0000-0000-000000000001"
     # Create all tables on startup (SQLite dev convenience; harmless on an
