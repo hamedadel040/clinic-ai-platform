@@ -38,8 +38,15 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
-from app.modules.ai.agents.clinic.llm import EnvModelClient, ModelClient, default_model_client
-from app.modules.ai.agents.clinic.models import ClinicLlmKey
+from app.modules.ai.agents.clinic.llm import (
+    AnthropicModelClient,
+    EnvModelClient,
+    ModelClient,
+    default_model_client,
+    is_anthropic_model,
+    model_client_for,
+)
+from app.modules.ai.agents.clinic.models import Clinic, ClinicLlmKey
 
 logger = logging.getLogger(__name__)
 
@@ -169,17 +176,46 @@ async def clear_clinic_llm_key(session: AsyncSession, tenant_id: uuid.UUID) -> b
     return True
 
 
+async def effective_llm_model(session: AsyncSession, tenant_id: uuid.UUID) -> tuple[str | None, str]:
+    """(model id, source) for one clinic's turns.
+
+    The clinic's own choice (``clinics.llm_model``, set via ``PATCH
+    /api/agent/config``) wins; otherwise the platform default
+    (``LLM_MODEL`` env var). ``source`` is ``"clinic"`` or
+    ``"platform"`` — the agent-config endpoint and the usage recorder
+    report it so a clinic can see which model it is actually on.
+    """
+    row = (
+        await session.execute(
+            select(Clinic).where(Clinic.tenant_id == tenant_id)
+        )
+    ).scalar_one_or_none()
+    if row is not None and (row.llm_model or "").strip():
+        return row.llm_model.strip(), "clinic"
+    return get_settings().llm_model or None, "platform"
+
+
 async def model_client_for_tenant(session: AsyncSession, tenant_id: uuid.UUID) -> ModelClient:
     """The model client for one clinic's turn.
 
-    The clinic's stored key wins when present (and decrypts); otherwise
-    the env-configured client is used (``LLM_API_KEY``), and when
-    neither exists the loud null client — the turn answers 503, never a
-    fake reply.
+    Resolution order: the clinic's model choice (else the platform
+    default) decides the model; the provider follows the model — a
+    Claude model with a direct Anthropic key goes direct
+    (``ANTHROPIC_API_KEY`` env only), everything else goes through the
+    gateway client. The clinic's stored key wins as the *gateway* key
+    when present (and decrypts); otherwise the env-configured client
+    is used (``LLM_API_KEY``), and when neither exists the loud null
+    client — the turn answers 503, never a fake reply.
     """
+    model, _source = await effective_llm_model(session, tenant_id)
+    settings = get_settings()
+    if is_anthropic_model(model) and settings.anthropic_api_key:
+        client: ModelClient = AnthropicModelClient(model=model)
+        if client.configured:
+            return client
     stored = await get_stored_llm_key(session, tenant_id)
     if stored:
-        client = EnvModelClient(api_key=stored)
+        client = model_client_for(model, gateway_api_key=stored)
         if client.configured:
             return client
     return default_model_client()

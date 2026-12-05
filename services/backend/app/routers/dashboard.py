@@ -1737,7 +1737,15 @@ async def set_bot_paused(
 
 @router.get("/agent/config")
 async def get_agent_config(clinic_id: str | None = None, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
-    """Agent settings page: persona + limits + FAQ + today's spend."""
+    """Agent settings page: persona + limits + FAQ + today's spend.
+
+    Also reports the clinic's effective model (``model`` + ``model_source``)
+    and the curated ``model_options`` the dashboard picker may offer —
+    every option id was verified on the Vercel AI Gateway model list.
+    """
+    from app.modules.ai.agents.clinic.llm import MODEL_OPTIONS
+    from app.modules.ai.agents.clinic.llm_keys import effective_llm_model
+
     clinic = await _resolve_clinic(session, auth, clinic_id)
     today = _today_str(clinic.timezone)
     spend = (
@@ -1749,12 +1757,15 @@ async def get_agent_config(clinic_id: str | None = None, auth: DashboardAuth = A
         )
     ).scalar_one()
     limits = clinic.limits or {}
+    model, model_source = await effective_llm_model(session, clinic.tenant_id)
     return {
         "clinic_id": str(clinic.id),
         "agent_persona": clinic.persona_prompt, "persona_prompt": clinic.persona_prompt,
         "greeting": clinic.greeting, "dialect": clinic.dialect,
         "response_language": clinic.response_language,
         "show_prices": clinic.show_prices, "handoff_enabled": clinic.handoff_enabled,
+        "model": model, "model_source": model_source,
+        "model_options": [dict(option) for option in MODEL_OPTIONS],
         "limits": {
             "max_bot_msgs_per_conversation_per_day": limits.get("max_bot_msgs_per_conversation_per_day", 40),
             "llm_daily_budget_usd": limits.get("llm_daily_budget_usd", 3),
@@ -1770,13 +1781,27 @@ async def update_agent_config(
     auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
 ):
     """Agent settings save (manager+). Accepts ``agent_persona`` (dashboard
-    name) or ``persona_prompt``; ``faq`` replaces the FAQ knowledge items."""
+    name) or ``persona_prompt``; ``faq`` replaces the FAQ knowledge items.
+    ``model`` switches the clinic's model (must be one of the verified
+    ``MODEL_OPTIONS`` ids; null/empty clears back to the platform
+    default) — unknown ids are 422, so a typo can never silently break
+    the clinic's turns."""
+    from app.modules.ai.agents.clinic.llm import ALLOWED_MODEL_IDS
+
     _require_manage(auth)
     clinic = await _resolve_clinic(session, auth, clinic_id)
     if "agent_persona" in body:
         clinic.persona_prompt = body["agent_persona"]
     if "persona_prompt" in body:
         clinic.persona_prompt = body["persona_prompt"]
+    if "model" in body:
+        raw = body["model"]
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            clinic.llm_model = None
+        elif isinstance(raw, str) and raw.strip() in ALLOWED_MODEL_IDS:
+            clinic.llm_model = raw.strip()
+        else:
+            raise HTTPException(status_code=422, detail="unknown model id")
     for key in ("greeting", "dialect", "response_language", "show_prices", "handoff_enabled"):
         if key in body:
             setattr(clinic, key, body[key])
@@ -1974,10 +1999,13 @@ async def simulate_message(
         except OutboundBlockedError:
             pass  # guardrail refusal: the turn result is still returned
     if outcome.tokens_in or outcome.tokens_out:
+        from app.modules.ai.agents.clinic.llm_keys import effective_llm_model
+
+        _model, _source = await effective_llm_model(session, clinic.tenant_id)
         session.add(LlmUsage(
             tenant_id=clinic.tenant_id, clinic_id=clinic.id,
             date=_today_str(clinic.timezone), purpose="simulator",
-            model="automatic", tokens_in=outcome.tokens_in,
+            model=_model or "automatic", tokens_in=outcome.tokens_in,
             tokens_out=outcome.tokens_out,
             cost_usd=round((outcome.tokens_in + outcome.tokens_out) * 0.0000006, 6),
         ))

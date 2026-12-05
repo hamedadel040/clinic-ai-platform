@@ -63,7 +63,7 @@ under `/api`. Base URL (production): `https://backend-production-b97c4a17.up.rai
 | `sendStaffReply` | `POST /api/conversations/{id}/messages` |
 | `setBotPaused` | `POST /api/conversations/{id}/bot-paused` |
 | `simulateMessage` | `POST /api/agent/simulate` |
-| agent settings pages | `GET`/`PATCH /api/agent/config` |
+| agent settings pages (incl. model choice) | `GET`/`PATCH /api/agent/config` (model: verified ids only, null = platform default) |
 | `getReports` | `GET /api/reports` |
 | `getPlatformStats` | `GET /api/reports/platform` (admin) |
 | `listAuditLogs` | `GET /api/audit-logs` |
@@ -304,15 +304,63 @@ content_type, media_url, wa_message_id, created_at}`.
 
 ### `GET /api/agent/config?clinic_id=` — Bearer
 `{clinic_id, agent_persona, persona_prompt, greeting, dialect,
-response_language, show_prices, handoff_enabled, limits:
+response_language, show_prices, handoff_enabled, model,
+model_source: "clinic" | "platform",
+model_options: [{id, label, provider}…], limits:
 {max_bot_msgs_per_conversation_per_day, llm_daily_budget_usd},
-spend_today_usd, faq: [{q, a}]}`.
+spend_today_usd, faq: [{q, a}]}`. `model` is the clinic's effective
+model (§Models — Claude): its own choice when set, else the platform
+``LLM_MODEL``. `model_options` is the curated list the dashboard
+picker may offer (every id verified on the gateway).
 
 ### `PATCH /api/agent/config?clinic_id=` — Bearer, manager+
 `{agent_persona?|persona_prompt?, greeting?, dialect?,
-response_language?, show_prices?, handoff_enabled?, limits?,
+response_language?, show_prices?, handoff_enabled?, model?, limits?,
 faq?: [{q, a}]}` (`faq` replaces the FAQ knowledge items).
+`model` must be one of the verified `model_options` ids; null/empty
+clears back to the platform default; an unknown id is **422**.
 Response: the updated config (same shape as `GET`).
+
+## Models — Claude (per-clinic model choice)
+
+The agent runs on the platform default model (``LLM_MODEL`` env,
+currently `alibaba/qwen3.8-omni-flash` through the Vercel AI Gateway)
+unless a clinic picks its own via `PATCH /api/agent/config`
+(`clinics.llm_model`, migration 006; NULL = platform default). The
+only ids the API accepts are the verified ones in
+`app/modules/ai/agents/clinic/llm.py: MODEL_OPTIONS` — every id there
+was checked against the gateway's `/v1/models` list (2026-12-05,
+531 models): `alibaba/qwen3.8-omni-flash` (default),
+`anthropic/claude-sonnet-5.5`, `anthropic/claude-haiku-5.5`,
+`anthropic/claude-opus-5.5`. A clinic picks Claude Sonnet 5.5 the
+same way it picks anything else — no key of its own is needed,
+because the gateway serves it under its `anthropic/` id with the
+platform gateway key.
+
+**Provider selection** (`llm.py: model_client_for`,
+`llm_keys.py: model_client_for_tenant`): the effective model decides
+the provider. A Claude model id **with** `ANTHROPIC_API_KEY` set
+goes direct to the Anthropic Messages API
+(`ANTHROPIC_BASE_URL`/v1/messages, default api.anthropic.com) via
+`AnthropicModelClient`, which translates the runner's OpenAI-shaped
+messages/tools into Anthropic shapes (system param, `tool_use` /
+`tool_result` blocks, `input_schema`, required `max_tokens`) and the
+response back into the shared `ModelResponse` — so the turn
+coordinator, booking state machine, grounding, verifier and medical
+boundary behave identically on either path. **Without** a direct key,
+a Claude model goes through the gateway's OpenAI-compatible endpoint
+like any other model. The per-clinic stored key (`PUT
+/api/settings/llm-key`) is always a *gateway* key and is never sent
+to api.anthropic.com; the direct path uses only `ANTHROPIC_API_KEY`.
+
+**Env vars** (also in `.env.example`): `ANTHROPIC_API_KEY` (empty =
+no direct Anthropic client), `ANTHROPIC_BASE_URL`
+(default `https://api.anthropic.com`), `LLM_MAX_TOKENS` (default
+4096, required by Anthropic on every call). No key material is ever
+logged or returned; failures carry the HTTP status only.
+`POST /api/agent/simulate` records the effective model in
+`llm_usage.model` (was the literal `"automatic"`), so
+`GET /api/llm-usage` shows which model actually answered.
 
 ## Settings — LLM key
 
@@ -531,8 +579,16 @@ migration still boots, but run the migration as the source of truth):
 - `appointments`: `reschedule_idempotency_key` — the idempotency key of
   the last dashboard reschedule.
 
+`migrations/006_claude_model.sql` (apply to Supabase; the app also
+backfills the column idempotently at startup, same as 005):
+
+- `clinics`: `llm_model VARCHAR(128)` — the clinic's own model choice
+  (NULL = platform default); see §Models — Claude.
+
 Config: `JOBS_RUN_SECRET` added to `app/core/config.py` and
-`.env.example` (empty = `/api/jobs/run` answers 503).
+`.env.example` (empty = `/api/jobs/run` answers 503). `ANTHROPIC_API_KEY`,
+`ANTHROPIC_BASE_URL`, `LLM_MAX_TOKENS` also in `app/core/config.py`
+and `.env.example` (see §Models — Claude).
 
 ## Tests
 
@@ -553,8 +609,17 @@ range/per-day calendar queries, slot-taken 409 + past-slot 422 +
 outside-hours 409, idempotent retry, wrong-clinic 404, cancelled
 rejection, doctor change + unknown doctor 422).
 
-Full suite: **163 tests pass** (154 pre-existing + 9 new),
+Full suite: **185 tests pass** (163 pre-existing + 22 new),
 `python -m unittest discover -s tests`.
+
+`tests/test_claude_provider.py` — 21 tests (Anthropic message/tool
+translation incl. same-role merging and image blocks, response
+parsing incl. usage mapping, the Anthropic HTTP client incl. retries
+and no key material in failures, provider selection gateway vs
+direct, per-clinic model fallback chain, stored gateway key never
+leaving the gateway path). `test_dashboard_api.py` gains
+`test_agent_config_model` (options listed, unknown id 422, set +
+clear, reception 403).
 
 One fix the staff-reply test exposed (pre-existing, SQLite-only):
 `app/modules/conversations/policy.py: evaluate()` compared an

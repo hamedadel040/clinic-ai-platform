@@ -265,6 +265,31 @@ class TestDashboardApi(unittest.TestCase):
                                    json={"agent_persona": "x"})
         self.assertEqual(denied.status_code, 403)
 
+    def test_agent_config_model(self):
+        got = self.client.get("/api/agent/config", headers=self._owner_a)
+        self.assertEqual(got.status_code, 200)
+        self.assertIn("model_options", got.json())
+        self.assertIn("anthropic/claude-sonnet-5.5",
+                      [o["id"] for o in got.json()["model_options"]])
+        self.assertEqual(got.json()["model_source"], "platform")
+        try:
+            bad = self.client.patch("/api/agent/config", headers=self._owner_a,
+                                    json={"model": "claude-sonnet-9.9"})
+            self.assertEqual(bad.status_code, 422)
+            ok = self.client.patch("/api/agent/config", headers=self._owner_a,
+                                   json={"model": "anthropic/claude-sonnet-5.5"})
+            self.assertEqual(ok.status_code, 200, ok.text)
+            self.assertEqual(ok.json()["model"], "anthropic/claude-sonnet-5.5")
+            self.assertEqual(ok.json()["model_source"], "clinic")
+            denied = self.client.patch("/api/agent/config", headers=self._reception_a,
+                                       json={"model": "anthropic/claude-sonnet-5.5"})
+            self.assertEqual(denied.status_code, 403)
+        finally:
+            cleared = self.client.patch("/api/agent/config", headers=self._owner_a,
+                                        json={"model": None})
+            self.assertEqual(cleared.status_code, 200, cleared.text)
+            self.assertEqual(cleared.json()["model_source"], "platform")
+
     def test_simulate_without_llm_is_503(self):
         resp = self.client.post("/api/agent/simulate", headers=self._owner_a,
                                 json={"phone": "+966500000001", "text": "بكام التنظيف؟"})

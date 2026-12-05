@@ -1,15 +1,33 @@
-"""Model client interface — env-configured, OpenAI-compatible.
+"""Model client interface — env-configured, OpenAI-compatible + Anthropic.
 
 The clinic agent never imports a provider SDK directly. It talks to a
-``ModelClient``: ``complete(messages, tools) -> ModelResponse``. Two
+``ModelClient``: ``complete(messages, tools) -> ModelResponse``. Three
 implementations ship:
 
 * ``EnvModelClient`` — POSTs to ``LLM_BASE_URL``/chat/completions with
   ``LLM_API_KEY`` and ``LLM_MODEL`` (any OpenAI-compatible endpoint:
   OpenAI, a local gateway, the platform's gateway). No key is bundled.
+  The Vercel AI Gateway serves Anthropic models through this same
+  endpoint, so a Claude model id works here with the gateway key.
+* ``AnthropicModelClient`` — POSTs to the Anthropic Messages API
+  (``ANTHROPIC_BASE_URL``/v1/messages, default api.anthropic.com)
+  with ``ANTHROPIC_API_KEY``. Used only when a direct Anthropic key is
+  configured AND the effective model is a Claude model. It translates
+  the runner's OpenAI-shaped messages/tools into Anthropic shapes and
+  the response back, so the turn coordinator sees exactly the same
+  ``ModelResponse`` (content + tool calls + usage) from either path.
 * ``NullModelClient`` — raises ``ModelNotConfigured`` on every call;
   used when the endpoint is not configured, so a turn fails loudly
   instead of pretending to answer.
+
+Provider selection lives in ``model_client_for`` / ``llm_keys.
+model_client_for_tenant``: a clinic's own model choice (``PATCH
+/api/agent/config`` → ``clinics.llm_model``) wins, else the ``LLM_MODEL``
+env var. A Claude model id with a direct Anthropic key goes direct;
+everything else goes through the gateway client — including Claude
+through the gateway. The per-clinic stored key (``PUT
+/api/settings/llm-key``) is always a *gateway* key, so it is never sent
+to api.anthropic.com; the direct path uses only ``ANTHROPIC_API_KEY``.
 
 The runner and the image classifier both take a client, so tests
 substitute a fake without touching this module.
@@ -41,6 +59,8 @@ _MAX_ATTEMPTS = 4
 _RETRY_BACKOFF_SECONDS = (1.0, 2.0, 4.0)
 #: A Retry-After header is honored, but never longer than this.
 _MAX_RETRY_AFTER_SECONDS = 20.0
+#: Anthropic API version header (the Messages API pins the version).
+_ANTHROPIC_VERSION = "2023-06-01"
 
 
 class ModelNotConfigured(DomainError):
@@ -72,6 +92,41 @@ def _retry_after_seconds(response) -> float | None:
         return max(0.0, min(float(raw), _MAX_RETRY_AFTER_SECONDS))
     except (TypeError, ValueError):
         return None
+
+
+async def _with_retries(post_once, *, timeout: float) -> dict:
+    """Run one POST callable with the shared retry policy; return its JSON.
+
+    ``post_once`` is ``async (timeout) -> dict`` and raises
+    ``_RetryableModelError`` for transient failures or ``DomainError``
+    for anything retrying won't fix. A non-retryable failure raises
+    immediately; exhaustion after ``_MAX_ATTEMPTS`` raises ``DomainError``.
+    No key material ever appears in these errors (only the HTTP status).
+    """
+    data: dict | None = None
+    last_error: Exception | None = None
+    for attempt in range(1, _MAX_ATTEMPTS + 1):
+        try:
+            data = await post_once(timeout=timeout)
+            last_error = None
+            break
+        except _RetryableModelError as exc:
+            last_error = exc
+            logger.warning(
+                "clinic.llm_retry attempt=%s/%s status=%s",
+                attempt,
+                _MAX_ATTEMPTS,
+                exc.status_code,
+            )
+            if attempt >= _MAX_ATTEMPTS:
+                break
+            wait = exc.retry_after
+            if wait is None:
+                wait = _RETRY_BACKOFF_SECONDS[attempt - 1]
+            await asyncio.sleep(wait)
+    if data is None:
+        raise DomainError(f"model call failed: {last_error}") from last_error
+    return data
 
 
 @dataclass
@@ -116,6 +171,185 @@ class NullModelClient(ModelClient):
         )
 
 
+# ---------------------------------------------------------------------------
+# Anthropic translation — OpenAI shapes in, Anthropic shapes out, and back.
+# Pure functions, so tests cover them without any HTTP.
+# ---------------------------------------------------------------------------
+
+#: Model-id prefixes that mean "this model is served by Anthropic"
+#: (directly, or through the gateway under its ``anthropic/`` id).
+_ANTHROPIC_MODEL_PREFIXES = ("anthropic/", "claude-")
+
+
+def is_anthropic_model(model: str | None) -> bool:
+    """True when a model id is a Claude model (gateway or direct)."""
+    mid = (model or "").strip().lower()
+    return any(mid.startswith(prefix) for prefix in _ANTHROPIC_MODEL_PREFIXES)
+
+
+#: Model ids the dashboard may offer per clinic. Every id here was
+#: verified present on the Vercel AI Gateway model list (2026-12-05,
+#: 531 models); the platform default stays Qwen 3.8 Omni Flash
+#: (``LLM_MODEL`` env). Do not add an id here without verifying it
+#: exists on the gateway first — a bad id fails every turn loudly.
+MODEL_OPTIONS: tuple[dict, ...] = (
+    {"id": "alibaba/qwen3.8-omni-flash", "label": "Qwen 3.8 Omni Flash (default)", "provider": "gateway"},
+    {"id": "anthropic/claude-sonnet-5.5", "label": "Claude Sonnet 5.5", "provider": "gateway"},
+    {"id": "anthropic/claude-haiku-5.5", "label": "Claude Haiku 5.5", "provider": "gateway"},
+    {"id": "anthropic/claude-opus-5.5", "label": "Claude Opus 5.5", "provider": "gateway"},
+)
+#: The only model ids ``PATCH /api/agent/config`` accepts.
+ALLOWED_MODEL_IDS = frozenset(option["id"] for option in MODEL_OPTIONS)
+
+
+def _openai_tools_to_anthropic(tools: list[dict] | None) -> list[dict]:
+    """OpenAI function tools -> Anthropic tools (``input_schema``)."""
+    out: list[dict] = []
+    for tool in tools or []:
+        fn = tool.get("function") or {}
+        out.append(
+            {
+                "name": fn.get("name") or "",
+                "description": fn.get("description") or "",
+                "input_schema": fn.get("parameters")
+                or {"type": "object", "properties": {}},
+            }
+        )
+    return out
+
+
+def _user_content_blocks(content) -> list[dict]:
+    """An OpenAI user content (str or parts list) -> Anthropic blocks."""
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content else []
+    blocks: list[dict] = []
+    for part in content or []:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "text" and part.get("text"):
+            blocks.append({"type": "text", "text": part["text"]})
+        elif part.get("type") == "image_url":
+            url = (part.get("image_url") or {}).get("url")
+            if url:
+                blocks.append({"type": "image", "source": {"type": "url", "url": url}})
+    return blocks
+
+
+def _append_anthropic(messages: list[dict], role: str, blocks) -> None:
+    """Append blocks to the Anthropic message list, merging same-role runs.
+
+    Anthropic requires strict user/assistant alternation; the runner's
+    transcript can produce two user messages in a row (a tool result
+    followed by the next user turn), so consecutive same-role blocks
+    merge into one message instead of failing the call.
+    """
+    if isinstance(blocks, dict):
+        blocks = [blocks]
+    if not blocks:
+        return
+    if messages and messages[-1]["role"] == role:
+        messages[-1]["content"].extend(blocks)
+    else:
+        messages.append({"role": role, "content": list(blocks)})
+
+
+def _openai_messages_to_anthropic(messages: list[dict]) -> tuple[str | None, list[dict]]:
+    """Split OpenAI messages into (system text, Anthropic messages).
+
+    System messages concatenate (in order) into one ``system`` string.
+    Assistant ``tool_calls`` become ``tool_use`` blocks; ``role: "tool"``
+    messages become user ``tool_result`` blocks. Unknown roles are
+    treated as user text — never dropped silently.
+    """
+    system_parts: list[str] = []
+    anthropic: list[dict] = []
+    for message in messages or []:
+        role = message.get("role")
+        content = message.get("content")
+        if role == "system":
+            if isinstance(content, str) and content:
+                system_parts.append(content)
+            continue
+        if role == "tool":
+            text = content if isinstance(content, str) else json.dumps(
+                content, ensure_ascii=False, default=str
+            )
+            _append_anthropic(
+                anthropic,
+                "user",
+                {
+                    "type": "tool_result",
+                    "tool_use_id": message.get("tool_call_id") or "",
+                    "content": text,
+                },
+            )
+            continue
+        if role == "assistant":
+            blocks: list[dict] = []
+            if isinstance(content, str) and content:
+                blocks.append({"type": "text", "text": content})
+            for call in message.get("tool_calls") or []:
+                fn = call.get("function") or {}
+                arguments = fn.get("arguments")
+                if isinstance(arguments, str):
+                    try:
+                        arguments = json.loads(arguments or "{}")
+                    except ValueError:
+                        arguments = {}
+                if not isinstance(arguments, dict):
+                    arguments = {}
+                blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": call.get("id") or "",
+                        "name": fn.get("name") or "",
+                        "input": arguments,
+                    }
+                )
+            _append_anthropic(anthropic, "assistant", blocks)
+            continue
+        # "user" and anything else: user blocks.
+        _append_anthropic(anthropic, "user", _user_content_blocks(content))
+    return ("\n\n".join(system_parts) or None, anthropic)
+
+
+def _anthropic_response_to_model(data: dict) -> ModelResponse:
+    """An Anthropic Messages response -> the shared ``ModelResponse``.
+
+    Text blocks join into ``content``; ``tool_use`` blocks become
+    ``ToolCall``s with their ``input`` dict; usage maps
+    ``input_tokens``/``output_tokens`` onto the OpenAI-style keys the
+    runner and the usage recorder already read.
+    """
+    text_parts: list[str] = []
+    tool_calls: list[ToolCall] = []
+    for block in data.get("content") or []:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "text" and block.get("text"):
+            text_parts.append(block["text"])
+        elif block.get("type") == "tool_use":
+            arguments = block.get("input") or {}
+            if not isinstance(arguments, dict):
+                arguments = {}
+            tool_calls.append(
+                ToolCall(
+                    id=block.get("id") or "",
+                    name=block.get("name") or "",
+                    arguments=arguments,
+                )
+            )
+    usage = data.get("usage") or {}
+    return ModelResponse(
+        content="\n".join(text_parts) or None,
+        tool_calls=tool_calls,
+        usage={
+            "prompt_tokens": usage.get("input_tokens") or 0,
+            "completion_tokens": usage.get("output_tokens") or 0,
+        },
+    )
+
+
 class EnvModelClient(ModelClient):
     """OpenAI-compatible chat-completions client from environment settings."""
 
@@ -140,7 +374,8 @@ class EnvModelClient(ModelClient):
 
         Raises `_RetryableModelError` for transient failures (retryable
         HTTP status, timeout, dropped connection) and `DomainError` for
-        anything that retrying won't fix.
+        anything that retrying won't fix. The error carries the HTTP
+        status only — never the key, never the response body.
         """
         try:
             # trust_env=False: httpx's default proxy-from-env parsing crashes
@@ -199,32 +434,9 @@ class EnvModelClient(ModelClient):
         # exponential backoff, honoring Retry-After. A non-retryable
         # status (400 / 401 / 403 / 404 / 422) fails immediately — the
         # gateway will reject the same request again.
-
-        data: dict | None = None
-        last_error: Exception | None = None
-        for attempt in range(1, _MAX_ATTEMPTS + 1):
-            try:
-                data = await self._post_once(payload, timeout=timeout)
-                last_error = None
-                break
-            except _RetryableModelError as exc:
-                last_error = exc
-                logger.warning(
-                    "clinic.llm_retry attempt=%s/%s status=%s",
-                    attempt,
-                    _MAX_ATTEMPTS,
-                    exc.status_code,
-                )
-                if attempt >= _MAX_ATTEMPTS:
-                    break
-                # The server's Retry-After wins; otherwise exponential
-                # backoff for this attempt (1s, 2s, then 4s).
-                wait = exc.retry_after
-                if wait is None:
-                    wait = _RETRY_BACKOFF_SECONDS[attempt - 1]
-                await asyncio.sleep(wait)
-        if data is None:
-            raise DomainError(f"model call failed: {last_error}") from last_error
+        data = await _with_retries(
+            lambda timeout: self._post_once(payload, timeout=timeout), timeout=timeout
+        )
         try:
             choice = data["choices"][0]["message"]
         except (KeyError, IndexError, TypeError) as exc:
@@ -248,13 +460,141 @@ class EnvModelClient(ModelClient):
         )
 
 
+class AnthropicModelClient(ModelClient):
+    """Direct Anthropic Messages API client.
+
+    Used only when a direct Anthropic key is configured
+    (``ANTHROPIC_API_KEY``) and the effective model is a Claude model.
+    The runner still speaks OpenAI shapes — this client translates both
+    ways (see ``_openai_messages_to_anthropic`` /
+    ``_anthropic_response_to_model``), so the turn coordinator, the
+    booking state machine, grounding and the verifier behave identically
+    on either path. Anthropic requires ``max_tokens`` on every call.
+    """
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        model: str | None = None,
+        max_tokens: int | None = None,
+    ):
+        settings = get_settings()
+        self.api_key = api_key if api_key is not None else settings.anthropic_api_key
+        self.base_url = (base_url if base_url is not None else settings.anthropic_base_url).rstrip("/")
+        self.model = model if model is not None else settings.llm_model
+        self.max_tokens = max_tokens if max_tokens is not None else settings.llm_max_tokens
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.api_key and self.model)
+
+    def _require_configured(self) -> None:
+        if not self.configured:
+            raise ModelNotConfigured(
+                "set ANTHROPIC_API_KEY and a claude model to use the direct Anthropic client"
+            )
+
+    async def _post_once(self, payload: dict, *, timeout: float) -> dict:
+        """One POST to the Anthropic Messages API (same failure contract
+        as ``EnvModelClient._post_once``: retryable vs fatal, status
+        only in errors, never the key or the response body)."""
+        try:
+            async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+                response = await client.post(
+                    f"{self.base_url}/v1/messages",
+                    headers={
+                        "x-api-key": self.api_key,
+                        "anthropic-version": _ANTHROPIC_VERSION,
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            raise _RetryableModelError(
+                f"model transport failed: {exc}",
+                status_code=None,
+            ) from exc
+        except Exception as exc:
+            raise DomainError(f"model call failed: {exc}") from exc
+        if response.status_code in _RETRYABLE_STATUS:
+            raise _RetryableModelError(
+                f"model call failed: HTTP {response.status_code}",
+                status_code=response.status_code,
+                retry_after=_retry_after_seconds(response),
+            )
+        if response.status_code >= 400:
+            logger.warning("clinic.anthropic_http_error status=%s", response.status_code)
+            raise DomainError(f"model call failed: HTTP {response.status_code}")
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise DomainError("model returned invalid JSON") from exc
+
+    async def complete(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        *,
+        timeout: float = 45.0,
+    ) -> ModelResponse:
+        self._require_configured()
+        system, anthropic_messages = _openai_messages_to_anthropic(messages)
+        payload: dict = {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "temperature": 0.2,
+            "messages": anthropic_messages,
+        }
+        if system:
+            payload["system"] = system
+        anthropic_tools = _openai_tools_to_anthropic(tools)
+        if anthropic_tools:
+            payload["tools"] = anthropic_tools
+            payload["tool_choice"] = {"type": "auto"}
+        data = await _with_retries(
+            lambda timeout: self._post_once(payload, timeout=timeout), timeout=timeout
+        )
+        try:
+            return _anthropic_response_to_model(data)
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise DomainError("model returned no content") from exc
+
+
+def model_client_for(
+    model: str | None,
+    *,
+    gateway_api_key: str | None = None,
+) -> ModelClient:
+    """Pick the client for one model id.
+
+    A Claude model with a direct Anthropic key configured goes direct
+    (api.anthropic.com); everything else — including Claude through the
+    gateway — uses the OpenAI-compatible client with the gateway key.
+    ``gateway_api_key`` is the gateway key to use (the per-clinic
+    stored key when one exists, else the env ``LLM_API_KEY``);
+    ``None`` means the env key. An unconfigured result is
+    the loud null client, never a fake one.
+    """
+    settings = get_settings()
+    effective_model = (model or "").strip() or settings.llm_model
+    if is_anthropic_model(effective_model) and settings.anthropic_api_key:
+        client: ModelClient = AnthropicModelClient(model=effective_model)
+        if client.configured:
+            return client
+    env_client = EnvModelClient(api_key=gateway_api_key, model=effective_model)
+    return env_client if env_client.configured else NullModelClient()
+
+
 def default_model_client() -> ModelClient:
     """Env client when configured, else the loud null client.
 
     This is the PLATFORM fallback. A clinic turn should resolve its
     client through ``llm_keys.model_client_for_tenant`` instead, which
     prefers the clinic's own stored key (``PUT /api/settings/llm-key``)
-    and falls back to this.
+    and its own model choice (``PATCH /api/agent/config``) and falls
+    back to this.
     """
-    client = EnvModelClient()
-    return client if client.configured else NullModelClient()
+    settings = get_settings()
+    return model_client_for(settings.llm_model, gateway_api_key=settings.llm_api_key or None)
