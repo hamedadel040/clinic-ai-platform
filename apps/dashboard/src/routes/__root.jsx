@@ -1,4 +1,5 @@
 import { Outlet, createRootRoute } from "@tanstack/react-router";
+import { ThemeProvider } from "next-themes";
 import { DefaultCatchBoundary } from "@/components/DefaultCatchBoundary";
 import { NotFound } from "@/components/NotFound";
 import { Toaster } from "@/components/ui/sonner";
@@ -16,11 +17,13 @@ export const Route = createRootRoute({
 
 function RootComponent() {
   return (
-    <AuthProvider>
-      <LanguageProvider>
-        <Outlet />
-        <Toaster />
-      </LanguageProvider>
-    </AuthProvider>
+    <ThemeProvider attribute="class" defaultTheme="system" enableSystem storageKey="clinic-theme">
+      <AuthProvider>
+        <LanguageProvider>
+          <Outlet />
+          <Toaster />
+        </LanguageProvider>
+      </AuthProvider>
+    </ThemeProvider>
   );
 }

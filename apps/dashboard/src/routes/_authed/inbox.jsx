@@ -6,6 +6,7 @@ import { useClinic } from "@/components/app/ClinicContext";
 import ConversationList from "@/components/app/inbox/ConversationList";
 import ChatThread from "@/components/app/inbox/ChatThread";
 import { getThread, listConversations, sendStaffReply, setBotPaused } from "@/lib/api";
+import { useLang } from "@/lib/i18n";
 
 export const Route = createFileRoute("/_authed/inbox")({
   component: InboxPage,
@@ -17,6 +18,7 @@ const DEFAULT_W = 300;
 
 function InboxPage() {
   const { clinic } = useClinic();
+  const { t } = useLang();
   const fetchList = listConversations;
   const fetchThread = getThread;
   const reply = sendStaffReply;
@@ -65,16 +67,16 @@ function InboxPage() {
       setText("");
       qc.invalidateQueries({ queryKey: ["thread", activeId] });
       qc.invalidateQueries({ queryKey: ["conversations", clinic.id] });
-      toast.success("اتبعتت — البوت وقف على المحادثة دي");
+      toast.success(t("toast.reply_sent"));
     },
-    onError: (e) => toast.error(e?.message || "تعذّر الإرسال"),
+    onError: (e) => toast.error(e?.message || t("toast.send_failed")),
   });
 
   const toggleMutation = useMutation({
     mutationFn: (paused) => toggle({ data: { clinicId: clinic.id, conversationId: activeId, paused } }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["conversations", clinic.id] });
-      toast.success("تم تحديث حالة البوت");
+      toast.success(t("toast.bot_status_updated"));
     },
   });
 
@@ -121,12 +123,12 @@ function InboxPage() {
 
   return (
     <div
-      className="flex flex-col overflow-hidden rounded-2xl border border-black/5 bg-white shadow-lift lg:h-[calc(100vh-2rem)]"
+      className="flex flex-col overflow-hidden rounded-2xl border border-border bg-card lg:h-[calc(100vh-2rem)]"
       style={{ "--lw": `${listWidth}px` }}
     >
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         {listOpen && (
-          <div className="relative flex max-h-[42vh] min-h-0 w-full shrink-0 flex-col border-b border-black/5 lg:max-h-none lg:w-[var(--lw)] lg:border-b-0 lg:border-e">
+          <div className="relative flex max-h-[42vh] min-h-0 w-full shrink-0 flex-col border-b border-border lg:max-h-none lg:w-[var(--lw)] lg:border-b-0 lg:border-e">
             <ConversationList
               conversations={filtered}
               activeId={activeId}
@@ -140,7 +142,7 @@ function InboxPage() {
             <div
               onMouseDown={startResize}
               onDoubleClick={() => setListWidth(DEFAULT_W)}
-              title="اسحب لتغيير العرض"
+              title={t("common.drag_resize")}
               className="absolute inset-y-0 end-0 hidden w-1.5 cursor-col-resize transition-colors hover:bg-brand/25 lg:block"
             />
           </div>

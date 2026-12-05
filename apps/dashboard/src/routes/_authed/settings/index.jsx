@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import useClinicForm from "@/components/app/settings/useClinicForm";
 import { Field, SectionCard, SettingsHead, inputClass } from "@/components/app/settings/fields";
+import { useLang } from "@/lib/i18n";
 
 export const Route = createFileRoute("/_authed/settings/")({
   component: GeneralSettings,
@@ -8,21 +9,22 @@ export const Route = createFileRoute("/_authed/settings/")({
 
 const TIMEZONES = ["Asia/Riyadh", "Asia/Dubai", "Africa/Cairo", "UTC"];
 const SPECIALTIES = [
-  { v: "dental", l: "أسنان" },
-  { v: "derma", l: "جلدية وتجميل" },
+  { v: "dental", key: "cat.specialty.dental" },
+  { v: "derma", key: "cat.specialty.derma" },
 ];
 const SIZES = [
-  { v: "solo", l: "عيادة دكتور واحد" },
-  { v: "center", l: "مركز فيه كذا دكتور" },
+  { v: "solo", key: "set.size_solo" },
+  { v: "center", key: "set.size_center" },
 ];
 const STATUSES = [
-  { v: "active", l: "نشطة" },
-  { v: "paused", l: "موقوفة" },
-  { v: "draft", l: "مسودة" },
+  { v: "active", key: "set.status_active" },
+  { v: "paused", key: "set.status_paused" },
+  { v: "draft", key: "set.status_draft" },
 ];
 
 function GeneralSettings() {
   const { form, set, canManage, saving, save } = useClinicForm();
+  const { t } = useLang();
   if (!form) return null;
 
   const submit = () =>
@@ -39,21 +41,21 @@ function GeneralSettings() {
   return (
     <div>
       <SettingsHead
-        title="عام"
-        subtitle="المعلومات الأساسية للعيادة — بتظهر للبوت وفي كل التقارير."
+        title={t("set.nav_general")}
+        subtitle={t("set.general_subtitle")}
         onSave={submit}
         pending={saving}
         canManage={canManage}
       />
 
       <div className="grid gap-4 lg:grid-cols-2">
-        <SectionCard title="بيانات العيادة">
+        <SectionCard title={t("set.general_clinic_title")}>
           <div className="space-y-3">
-            <Field label="اسم العيادة">
+            <Field label={t("set.clinic_name")}>
               <input className={inputClass} value={form.name || ""} onChange={(e) => set("name", e.target.value)} />
             </Field>
             <div className="grid grid-cols-2 gap-3">
-              <Field label="التخصص">
+              <Field label={t("set.clinic_specialty")}>
                 <select
                   className={inputClass}
                   value={form.specialty || "dental"}
@@ -61,22 +63,22 @@ function GeneralSettings() {
                 >
                   {SPECIALTIES.map((s) => (
                     <option key={s.v} value={s.v}>
-                      {s.l}
+                      {t(s.key)}
                     </option>
                   ))}
                 </select>
               </Field>
-              <Field label="حجم العيادة">
+              <Field label={t("set.clinic_size")}>
                 <select className={inputClass} value={form.size || "solo"} onChange={(e) => set("size", e.target.value)}>
                   {SIZES.map((s) => (
                     <option key={s.v} value={s.v}>
-                      {s.l}
+                      {t(s.key)}
                     </option>
                   ))}
                 </select>
               </Field>
             </div>
-            <Field label="حالة العيادة" hint="الموقوفة بتوقف ردود البوت مؤقتًا">
+            <Field label={t("set.clinic_status")} hint={t("set.clinic_status_hint")}>
               <select
                 className={inputClass}
                 value={form.status || "active"}
@@ -84,7 +86,7 @@ function GeneralSettings() {
               >
                 {STATUSES.map((s) => (
                   <option key={s.v} value={s.v}>
-                    {s.l}
+                    {t(s.key)}
                   </option>
                 ))}
               </select>
@@ -92,10 +94,10 @@ function GeneralSettings() {
           </div>
         </SectionCard>
 
-        <SectionCard title="التوقيت والخصوصية">
+        <SectionCard title={t("set.tz_privacy_title")}>
           <div className="space-y-3">
             <div className="grid grid-cols-2 gap-3">
-              <Field label="التوقيت">
+              <Field label={t("set.timezone")}>
                 <select
                   className={inputClass}
                   value={form.timezone || "Asia/Riyadh"}
@@ -108,7 +110,7 @@ function GeneralSettings() {
                   ))}
                 </select>
               </Field>
-              <Field label="العملة">
+              <Field label={t("set.currency")}>
                 <input
                   className={inputClass}
                   value={form.currency || "SAR"}
@@ -116,7 +118,7 @@ function GeneralSettings() {
                 />
               </Field>
             </div>
-            <Field label="مدة الاحتفاظ بالرسايل (أيام)" hint="الرسايل المتبعتة للموديل الخارجي — أقل بيانات ممكنة">
+            <Field label={t("set.retention")} hint={t("set.retention_hint")}>
               <input
                 type="number"
                 className={inputClass}
@@ -127,6 +129,36 @@ function GeneralSettings() {
           </div>
         </SectionCard>
       </div>
+
+      {/* Danger zone: destructive actions live in a separate card at the
+          bottom, with the consequence spelled out. Pausing stops every
+          bot reply on WhatsApp immediately; nothing is deleted. */}
+      <section className="mt-4 rounded-2xl border border-destructive/40 bg-card p-4">
+        <h2 className="font-heading text-base font-semibold text-destructive">{t("set.danger_title")}</h2>
+        <p className="mt-1 text-[15px] leading-7 text-muted-foreground">
+          {form.status === "paused" ? t("set.danger_paused") : t("set.danger_active")}
+        </p>
+        <div className="mt-4">
+          <button
+            onClick={() => {
+              const next = form.status === "paused" ? "active" : "paused";
+              save({
+                name: form.name || "",
+                specialty: form.specialty || "dental",
+                size: form.size || "solo",
+                status: next,
+                timezone: form.timezone || "Asia/Riyadh",
+                currency: form.currency || "SAR",
+                retention_days: Number(form.retention_days) || 30,
+              });
+            }}
+            disabled={saving || !canManage}
+            className="inline-flex items-center gap-2 rounded-full border border-destructive/40 px-5 py-3 text-[15px] font-medium text-destructive transition-colors hover:bg-destructive/10 disabled:opacity-50"
+          >
+            {form.status === "paused" ? t("set.danger_resume") : t("set.danger_pause")}
+          </button>
+        </div>
+      </section>
     </div>
   );
 }

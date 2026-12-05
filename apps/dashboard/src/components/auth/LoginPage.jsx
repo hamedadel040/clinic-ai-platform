@@ -50,7 +50,7 @@ export function LoginPage() {
         <div className="space-y-2">
           <div className="flex items-center justify-between">
             <Label htmlFor="login-password">{t("auth.password")}</Label>
-            <AuthLink to="/forgot-password" returnTo={destination} className="text-xs text-primary hover:underline">
+            <AuthLink to="/forgot-password" returnTo={destination} className="text-[13px] text-primary hover:underline">
               {t("auth.forgot")}
             </AuthLink>
           </div>
@@ -63,7 +63,7 @@ export function LoginPage() {
           {t("auth.signin")}
         </SubmitButton>
       </form>
-      <p className="mt-6 text-center text-sm text-muted-foreground">
+      <p className="mt-6 text-center text-[15px] text-muted-foreground">
         {t("auth.no_account")}{" "}
         <AuthLink to="/register" returnTo={destination}>
           {t("auth.create_account")}
@@ -72,7 +72,7 @@ export function LoginPage() {
       <button
         type="button"
         onClick={() => setLang(lang === "ar" ? "en" : "ar")}
-        className="mt-4 w-full text-center text-xs text-muted-foreground hover:underline"
+        className="mt-4 w-full text-center text-[13px] text-muted-foreground hover:underline"
       >
         {t("lang_switch")}
       </button>

@@ -20,13 +20,13 @@ export default function SettingsNav({ clinicName }) {
       <div className="px-4 pb-3 pt-4">
         <Link
           to="/dashboard"
-          className="inline-flex items-center gap-1.5 rounded-full border border-black/10 bg-white px-3 py-1.5 text-[12.5px] font-medium text-foreground/80 transition-colors hover:bg-black/[0.03]"
+          className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-[15px] font-medium text-foreground/80 transition-colors hover:bg-accent"
         >
-          <ArrowRight className="h-4 w-4" />
+          <ArrowRight className="h-4 w-4 ltr:-scale-x-100" />
           {t("settings.back")}
         </Link>
-        <div className="mt-4 text-[11px] font-medium tracking-wide text-muted-foreground">الإعدادات</div>
-        <div className="mt-0.5 truncate font-heading text-[15px] font-semibold">{clinicName || "—"}</div>
+        <div className="mt-4 text-[13px] font-medium text-muted-foreground">{t("set.nav_heading")}</div>
+        <div className="mt-0.5 truncate font-heading text-base font-semibold">{clinicName || "—"}</div>
       </div>
 
       <nav className="flex gap-1 overflow-x-auto px-3 pb-3 lg:mt-1 lg:flex-col lg:gap-1 lg:overflow-visible">
@@ -38,7 +38,7 @@ export default function SettingsNav({ clinicName }) {
               key={s.to}
               to={s.to}
               activeOptions={{ exact: !!s.exact }}
-              className="flex shrink-0 items-center gap-2.5 whitespace-nowrap rounded-xl px-3 py-2.5 text-[13.5px] text-muted-foreground transition-colors hover:bg-black/[0.04] hover:text-foreground"
+              className="flex shrink-0 items-center gap-2 whitespace-nowrap rounded-xl px-3 py-2 text-base text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
               activeProps={{
                 className: "bg-brand-soft text-brand font-medium hover:bg-brand-soft hover:text-brand",
               }}

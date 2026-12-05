@@ -14,14 +14,15 @@ export default {
   		},
   		colors: {
   			brand: {
-  				DEFAULT: 'hsl(172 55% 21%)',
+  				DEFAULT: 'hsl(var(--brand))',
   				deep: 'hsl(175 60% 15%)',
-  				soft: 'hsl(168 28% 94%)',
+  				soft: 'hsl(var(--brand-soft))',
   				ink: 'hsl(197 34% 13%)'
   			},
   			gold: {
   				DEFAULT: 'hsl(36 62% 52%)',
-  				soft: 'hsl(40 70% 94%)'
+  				soft: 'hsl(var(--gold-soft))',
+				ink: 'hsl(var(--gold-ink))'
   			},
   			background: 'hsl(var(--background))',
   			foreground: 'hsl(var(--foreground))',
@@ -70,6 +71,7 @@ export default {
   				'primary-foreground': 'hsl(var(--sidebar-primary-foreground))',
   				accent: 'hsl(var(--sidebar-accent))',
   				'accent-foreground': 'hsl(var(--sidebar-accent-foreground))',
+				'active': 'hsl(var(--sidebar-active))',
   				border: 'hsl(var(--sidebar-border))',
   				ring: 'hsl(var(--sidebar-ring))'
   			}

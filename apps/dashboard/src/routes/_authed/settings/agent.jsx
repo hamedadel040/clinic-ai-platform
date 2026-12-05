@@ -2,6 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import ListEditor from "@/components/app/ListEditor";
 import useClinicForm from "@/components/app/settings/useClinicForm";
 import { Field, SectionCard, SettingsHead, inputClass } from "@/components/app/settings/fields";
+import { useLang } from "@/lib/i18n";
 
 export const Route = createFileRoute("/_authed/settings/agent")({
   component: AgentSettings,
@@ -9,6 +10,7 @@ export const Route = createFileRoute("/_authed/settings/agent")({
 
 function AgentSettings() {
   const { form, set, canManage, saving, save } = useClinicForm();
+  const { t } = useLang();
   if (!form) return null;
 
   const submit = () =>
@@ -25,16 +27,16 @@ function AgentSettings() {
   return (
     <div>
       <SettingsHead
-        title="البوت والأسئلة"
-        subtitle="شخصية البوت وحدود الاستخدام والأسئلة الشائعة."
+        title={t("set.nav_agent")}
+        subtitle={t("set.agent_subtitle")}
         onSave={submit}
         pending={saving}
         canManage={canManage}
       />
 
       <div className="grid gap-4 lg:grid-cols-2">
-        <SectionCard title="شخصية البوت">
-          <Field label="التعليمات / النبرة" hint="النبرة اللي بيرد بيها البوت على المرضى — مختصرة وودودة.">
+        <SectionCard title={t("set.agent_persona_title")}>
+          <Field label={t("set.agent_persona_label")} hint={t("set.agent_persona_hint")}>
             <textarea
               className={inputClass}
               rows={7}
@@ -44,9 +46,9 @@ function AgentSettings() {
           </Field>
         </SectionCard>
 
-        <SectionCard title="حدود الاستخدام">
+        <SectionCard title={t("set.agent_limits_title")}>
           <div className="space-y-3">
-            <Field label="حد رسايل البوت / محادثة">
+            <Field label={t("set.agent_msg_limit")}>
               <input
                 type="number"
                 className={inputClass}
@@ -59,7 +61,7 @@ function AgentSettings() {
                 }
               />
             </Field>
-            <Field label="حد مصروف LLM اليومي ($)">
+            <Field label={t("set.agent_llm_budget")}>
               <input
                 type="number"
                 step="0.5"
@@ -73,15 +75,15 @@ function AgentSettings() {
           </div>
         </SectionCard>
 
-        <SectionCard title="الأسئلة الشائعة" className="lg:col-span-2">
+        <SectionCard title={t("set.agent_faq_title")} className="lg:col-span-2">
           <ListEditor
             items={form.faq || []}
             onChange={(v) => set("faq", v)}
             fields={[
-              { key: "q", placeholder: "السؤال" },
-              { key: "a", placeholder: "الإجابة" },
+              { key: "q", placeholder: t("set.faq_q_placeholder") },
+              { key: "a", placeholder: t("set.faq_a_placeholder") },
             ]}
-            addLabel="إضافة سؤال"
+            addLabel={t("set.faq_add")}
           />
         </SectionCard>
       </div>

@@ -1,9 +1,13 @@
 // أدوات الوقت — الرياض UTC+3 بدون توقيت صيفي.
+import { tStatic } from "@/lib/i18n";
 export const TZ = "Asia/Riyadh";
 export const TZ_OFFSET = "+03:00";
 const SHIFT = 3 * 3600 * 1000;
 
 export const DAY_NAMES = ["الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"];
+
+// Same JS index order as DAY_NAMES (Sunday = 0).
+export const DAY_NAMES_EN = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
 export function dateStr(d = new Date()) {
   return new Date(d.getTime() + SHIFT).toISOString().slice(0, 10);
@@ -40,7 +44,7 @@ export function isPast(date, time, now = new Date()) {
 }
 
 export function timeLabel(iso) {
-  if (!iso) return "بدون ميعاد";
+  if (!iso) return tStatic("time.no_time");
   return String(iso).slice(11, 16);
 }
 
