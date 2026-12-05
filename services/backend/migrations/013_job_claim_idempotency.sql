@@ -1,4 +1,8 @@
--- 011_job_claim_idempotency.sql — P1-5: duplicate job messages.
+-- 013_job_claim_idempotency.sql — P1-5: duplicate job messages.
+-- (Renumbered from 011 in the review-2-fixes assembly:
+-- 011_consent_records.sql already held 011, and 012 is taken by the
+-- parallel webhook-event-columns fix. Both 011s were already applied
+-- to Supabase with IF NOT EXISTS guards, so no re-run is needed.)
 --
 -- Two concurrent cron runs could select the same pending job and each
 -- queue its reminder, so one patient got the message twice.
