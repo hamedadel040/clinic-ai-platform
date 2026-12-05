@@ -7,7 +7,7 @@ import { useLang } from "@/lib/i18n";
 const SECTIONS = [
   { to: "/settings", label: "عام", labelEn: "General", icon: Building2, exact: true },
   { to: "/settings/booking", label: "الخدمات والمواعيد", labelEn: "Services & booking", icon: CalendarDays },
-  { to: "/settings/agent", label: "البوت والأسئلة", labelEn: "Bot & FAQ", icon: Bot },
+  { to: "/settings/agent", label: "الوكيل الذكي والأسئلة", labelEn: "Bot & FAQ", icon: Bot },
   { to: "/settings/api-key", label: "مفتاح الذكاء", labelEn: "AI key", icon: KeyRound },
   { to: "/settings/whatsapp", label: "واتساب", labelEn: "WhatsApp", icon: MessageSquare },
   { to: "/settings/team", label: "الفريق", labelEn: "Team", icon: Users },
