@@ -72,6 +72,8 @@ app/
         llm.py             ModelClient: env OpenAI-compatible / null client
         runner.py          tool loop + one grounded regen
         turn.py            intake → state → image gate → runner → grounding → patch
+        limits.py          DAILY LIMITS, ENFORCED: LLM budget + bot-message cap
+                           (audit review-2 item 7 — see "Agent limits" below)
         jobs.py            booking confirmation / reminders / no-show follow-up
         models.py          Clinic/Service/Doctor/Patient/Appointment/...
         tools/             search_services, get_service_details,
@@ -93,8 +95,11 @@ tests/                     unittest suite (grounding/intake/state/tools/turn/smo
 | `GET /agent/clinic/tools` | The clinic agent's closed tool vocabulary |
 | `POST /agent/clinic/chat` | Run one clinic-agent turn (see below) |
 | `POST /auth/dev-token` | Mint a staff token — **dev only**, 404 unless `DEV_MODE=true` |
+| `POST /api/auth/register` / `POST /api/auth/login` | Staff account + login — PBKDF2 password, returns an HMAC access token (Bearer, 12h); logout / password reset revoke tokens via `auth_version` |
+| `POST /api/conversations/{id}/consent` | Record marketing consent (opt-in / opt-out, channel, source) for the conversation's customer — the opt-out is honored immediately by the promotional gate |
 | `/api/…` | **Dashboard REST API** (auth, clinics, appointments, patients, staff, conversations, agent config + simulator, reports, jobs) — full contract in `API-CONTRACT.md` |
 | `POST /api/jobs/run` | External-cron job runner, `x-jobs-secret: $JOBS_RUN_SECRET` (503 when unset) |
+| `POST /api/jobs/run-now` | Same runner for a signed-in staff member (Bearer) — manual "run now" from the dashboard |
 | `GET /files/{key}` | Stored media — authenticated, tenant-scoped (Bearer <redacted> or signed `?exp=&sig=` URL; Supabase mode 302-redirects to a short-lived signed URL, local mode streams the file) |
 | `/conversations…` | Staff inbox (list, messages, send, assign, close, read, …) |
 | `/conversations/stream` | SSE inbox stream (JWT auth — see Postgres note) |
@@ -124,10 +129,46 @@ Notes:
   the patient hears nothing from the agent.
 * A clinical photo hands over with reason `medical` without any model
   call on the image's content; payment-proof / complaint photos hand
-  over with a fixed ack.
+  over with a model-generated reply in the clinic's dialect (never a
+  canned line — see "No fixed templates" below).
 * Booking tools use the service's `duration_minutes` and the
   doctor's own hours/days off; cancel/reschedule look appointments up
   **by phone** — the patient is never asked for an appointment number.
+
+### Agent limits (enforced, not just recorded)
+
+The clinic's `limits` (`PATCH /api/agent/config`) are enforced at the
+single choke point each — they used to be displayed only:
+
+* **Daily LLM budget** (`llm_daily_budget_usd`, default 3): at/over
+  budget a turn makes **no model call at all** and hands over with
+  `handover_reason=llm_daily_budget_exceeded` and `reply: null`; the
+  block is recorded as an `llm.budget_blocked` outbox event.
+  `GET /api/agent/config` reports `llm_budget_exceeded` and
+  `GET /api/reports` reports `budgetExceeded`.
+* **Daily bot-message cap** (`max_bot_msgs_per_conversation_per_day`,
+  default 40): once a conversation has sent that many bot messages in
+  the clinic-local day, the WhatsApp fan-out sends nothing and hands
+  the thread to a human (`bot_message_cap_reached`). The cap state is
+  visible in `GET /api/agent/config` (`bot_message_cap`), `GET
+  /api/reports` (`conversationsAtBotCap`) and `GET
+  /api/conversations/{id}` (`bot_msgs_today`, `bot_cap_reached`).
+* **Marketing consent**: promotional sends require an explicit
+  opt-in record (`consent_records` table — per customer, channel and
+  purpose, append-only, with timestamp and source). No record, or a
+  latest opt-out, refuses the send; an opt-out is honored
+  immediately. Transactional messages (booking confirmations,
+  reminders, replies in an open conversation) are separate and are
+  never blocked by a marketing opt-out.
+
+### No fixed templates
+
+Every reply the patient sees is computed live by the model — no
+canned lines, no pre-written fallback replies. If the model fails,
+the turn hands over with `reply: null`; a handover reply that misses
+its required safety content is retried once, then handed over with no
+reply. Safety content comes from prompt rules + verifier, not
+hardcoded strings.
 
 ## Environment variables
 
@@ -193,20 +234,20 @@ shims are local.
 | Shim | Status | Production replacement |
 |---|---|---|
 | `app/core/config.py` (settings) | **Real** (pydantic-settings) | Add the platform's remaining settings as needed |
-| `app/core/db.py` (Base/SessionLocal/bind_tenant) | **Real** (async SQLAlchemy; SQLite `@compiles` for Postgres `UUID`/`JSONB`) | Postgres URL; remove SQLite compile rules if desired |
+| `app/core/db.py` (Base/SessionLocal/bind_tenant) | **Real** (async SQLAlchemy; SQLite `@compiles` for Postgres `UUID`/`JSONB`; Postgres via `asyncpg`, in `requirements.txt`) | Postgres URL; remove SQLite compile rules if desired |
 | `app/core/errors.py` | **Real** (same names/shapes) | — |
 | `app/core/model_kit.py` (mixins) | **Real** | — |
 | `app/core/pagination.py` | **Real** (base64 keyset cursors) | — |
 | `app/core/storage.py` | **Real** (Supabase Storage private bucket + short-lived signed URLs; local filesystem fallback is dev-only) | — |
-| `app/core/security.py` | **Minimal** (HMAC tokens, stdlib) | Real JWT issuer/verifier |
-| `app/modules/identity/deps.py` | **Stub — DEV ONLY** (trusts `X-Tenant-Id`/`X-User-Id`/`X-Permissions` headers) | Real JWT auth + permission checks |
+| `app/core/security.py` | **Real** (HMAC access tokens, 12h, stdlib; PBKDF2 password hashes; reset/invitation tokens) | Real JWT issuer/verifier (these tokens are only verifiable by this service) |
+| `app/modules/identity/deps.py` | **Real** (Bearer access token required; token `tenant_id` is authoritative; `X-Tenant-Id`/`X-User-Id`/`X-Permissions` headers are ignored; permissions come from the `tenant_users` role) | Real JWT auth + permission checks |
 | `app/modules/identity/models.py`, `platform/models.py`, `customers/models.py`, `operations/models.py` | **Minimal** (tables the inbox reads/writes) | Platform tables |
 | `app/modules/platform/services/channel_access.py` | **Minimal** (reads `Integration` rows; no per-member grants — `allowed/sendable_providers` return `None` = unrestricted) | Real channel grants; credentials from the platform's secret store |
 | `app/modules/customers/service.py` | **Minimal** (find/get-or-create by identity) | Platform customer service |
 | `app/modules/operations/sla.py` | **Minimal** (first-response clock, fixed deadline from settings) | Per-tenant SLA policies |
 | `app/modules/ai/handover.py` | **Real** (idempotent handover writer + outbox event) | Platform handover writer (same contract) |
 | `app/core/guardrails.py` | **Stub** (always allows) | Platform guardrail (content/PII/injection checks) |
-| `app/core/consent.py` | **Stub** (always allows) | Real consent records — otherwise opted-out customers can be messaged |
+| `app/core/consent.py` | **Real** (`consent_records` table — append-only opt-in/opt-out per customer, channel, purpose, with timestamp + source; marketing requires an explicit opt-in, opt-outs honored immediately, transactional messages unaffected) | — |
 | `app/core/circuit_breaker.py` | **Stub** (always closed) | Real breaker state |
 | `app/core/redis.py` | **Stub** (always `None`) | Real Redis client |
 | `app/core/ratelimit.py` | **Minimal** (in-process sliding window) | Redis-backed limiter |
@@ -219,30 +260,39 @@ shims are local.
 
 ## Known gaps / open items
 
-* **Auth is dev-only.** Headers are trusted; there is no login flow.
-  Do not expose this service publicly as-is.
+* **Auth is real Bearer, not dev-only.** `POST /api/auth/login`
+  (PBKDF2 password) mints an HMAC access token (12h) sent as
+  `Authorization: Bearer <token>`; the token's `tenant_id` is
+  authoritative and `X-Tenant-Id`/`X-User-Id` headers are ignored.
+  Remaining gap: the tokens are only verifiable by this service (no
+  external JWT issuer yet), and `POST /auth/dev-token` still exists
+  behind `DEV_MODE=true` — keep `DEV_MODE=false` outside local dev.
 * **Postgres-only inbox SQL.** The inbox read model (`inbox.py`:
   `->>` operators, `timestamptz` casts, `LATERAL`) and the SSE stream
   auth (`set_config('app.user_id', …)`) need Postgres. On SQLite the
   app boots, routes mount, and ORM paths work; `GET /conversations`
   (read model) and `/conversations/stream` fail. Use Postgres for any
   real inbox use (`DATABASE_URL=postgresql+asyncpg://…`; note
-  `asyncpg` is not in `requirements.txt` yet — add it when switching).
-* **WhatsApp worker exists — activate it, then schedule it.**
-  `app/modules/conversations/worker.py` drains pending webhook
-  events (agent fan-out) and queued outbound WhatsApp messages on
-  every `POST /api/jobs/run` (see API-CONTRACT.md §WhatsApp worker).
-  It needs WhatsApp credentials (`WHATSAPP_ACCESS_TOKEN` +
-  `WHATSAPP_PHONE_NUMBER_ID`, or a connected Integration row) and a
-  scheduler hitting the endpoint every 5–10 min
-  (`docs/whatsapp-cron.yml`, `scripts/whatsapp-cron.sh`). Without
-  either, messages queue and the cron reports
-  `skipped_no_credentials`.
+  `asyncpg==0.30.0` **is** in `requirements.txt`).
+* **WhatsApp worker runs on a schedule you enable.** One cycle per
+  clinic — due jobs → pending webhook events (agent fan-out) → queued
+  WhatsApp delivery — runs on every `POST /api/jobs/run`
+  (`x-jobs-secret: $JOBS_RUN_SECRET`) or `python
+  scripts/run_worker.py`, and on demand via `POST /api/jobs/run-now`
+  (staff Bearer). The GitHub Actions template is
+  `docs/whatsapp-cron.yml` — copy it to `.github/workflows/` and set
+  the `BACKEND_URL` + `JOBS_RUN_SECRET` repository secrets (or use
+  cron-job.org / a Railway Cron service; all three options are in
+  that file). **No scheduled workflow lives in this repo yet** — until
+  one is enabled, jobs and queued WhatsApp messages only run when
+  someone/something hits the endpoint. Without WhatsApp credentials
+  (`WHATSAPP_ACCESS_TOKEN` + `WHATSAPP_PHONE_NUMBER_ID`, or a
+  connected Integration row) a run reports `skipped_no_credentials`.
 * **No outbox consumer for the remaining event types.**
   `outbox_events` rows other than `webhook.ingest` accumulate (AI
   hook, SLA worker, notifications). The webhook drain marks its own
   `webhook.ingest` rows processed.
-* **No media scanner / Redis / guardrail / consent store** (see shims).
+* **No media scanner / Redis / guardrail** (see shims).
 * **No alembic wiring.** `migrations/versions/` holds the verbatim
   inbox index migration for reference; `auto_create_tables` creates
   tables on startup for dev. Use real migrations before Postgres.
@@ -277,22 +327,26 @@ shims are local.
 python -m unittest discover -s tests -v
 ```
 
-53 tests, stdlib `unittest` only (no extra deps): grounding
-(Arabic-Indic folding, ungrounded/unsourced numerals), intake, state
-(closed vocabulary, optimistic concurrency), tools (Arabic service
-search, slots vs working hours, booking uses service duration,
-slot-taken alternatives, cancel/reschedule by phone, playbook
-matching, deposit-null semantics, medical handover), turn (grounded
-reply passes, ungrounded reply withheld + handed over, clinical-photo
-→ medical handover, model-not-configured), and smoke (health, inbox
-routes mounted, chat 404 without a clinic / 503 without an LLM).
+376 tests, stdlib `unittest` style (runnable with `python -m
+unittest discover -s tests` or `pytest tests`): grounding (Arabic-Indic
+folding, ungrounded/unsourced numerals), intake, state (closed
+vocabulary, optimistic concurrency), tools (Arabic service search,
+slots vs working hours, booking uses service duration, slot-taken
+alternatives, cancel/reschedule by phone, playbook matching,
+deposit-null semantics, medical handover), turn (grounded reply
+passes, ungrounded reply withheld + handed over, clinical-photo →
+medical handover, model-not-configured), dashboard API (auth, tenancy,
+clinics, appointments, agent config/simulator, reports, jobs),
+security (Bearer auth, login, permissions), WhatsApp worker, and the
+enforced daily limits (consent opt-in/opt-out, LLM budget block,
+bot-message cap handover) in `tests/test_review2_gaps.py`.
 
 ## Verification performed
 
 * `python -m compileall` over the whole tree: clean.
 * `python -c "import app.main"`: succeeds; OpenAPI lists 70+ paths
   (inbox + webhooks + webchat + templates + agent).
-* `python -m unittest discover -s tests`: 53 passed.
+* `python -m pytest tests -q`: 376 passed.
 * End-to-end turn against a stub OpenAI-compatible LLM server:
   grounded reply quoting the tool-returned price (see report).
 * Tree scanned for credential-looking strings: none (only placeholder
