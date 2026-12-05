@@ -27,6 +27,7 @@ replaces the old one.
 from __future__ import annotations
 
 import hashlib
+import re
 import uuid
 from datetime import datetime
 
@@ -54,38 +55,119 @@ DRAFT_COMMITTED = "committed"
 #: Free-text confirmation words (folded Arabic + English). A WhatsApp
 #: button tap arrives as its TITLE, so a "تأكيد الحجز" button is a
 #: confirmation by the same rule — no separate payload path needed.
-_CONFIRM_WORDS = (
-    "تمام",
-    "ايوه",
-    "أيوه",
-    "نعم",
-    "موافق",
-    "موافقه",
-    "اكد",
-    "أكد",
-    "احجز",
-    "احجزه",
-    "ثبت",
-    "ثبته",
-    "تاكيد",
-    "تأكيد",
-    "confirm",
-    "yes",
-    "ok",
-    "okay",
+#:
+#: Matching is TOKEN-based, never substring: the old substring test
+#: committed refused bookings ("مش عايز أحجز" contains "احجز") and
+#: committed on English words that merely contain "ok" ("booking",
+#: "look"). Tokens are folded Arabic / lowercased English words; a
+#: leading negator (``_NEGATOR_TOKENS``) before the first confirm word
+#: wins over any confirm word, so a refusal can never commit.
+_CONFIRM_TOKENS = frozenset(
+    (
+        "تمام",
+        "ايوه",
+        "نعم",
+        "موافق",
+        "موافقه",
+        "اكد",
+        "احجز",
+        "احجزه",
+        "ثبت",
+        "ثبته",
+        "تاكيد",
+        "حاضر",
+        "اوكي",
+        "confirm",
+        "yes",
+        "ok",
+        "okay",
+        "sure",
+        "yep",
+        "yeah",
+    )
 )
 
-#: Words that reject the draft (patient changed their mind).
-_REJECT_WORDS = (
-    "مش عايز",
-    "مش عايزه",
-    "بلاش",
-    "غير",
-    "مش مناسب",
-    "لا",
-    "no",
-    "cancel",
+#: Negator tokens. When one appears BEFORE the first confirm token,
+#: the message is a refusal, not a confirmation ("مش عايز أحجز",
+#: "لا مش عايز أحجز", "don't want to book"). A negator after the
+#: confirm word does not undo it ("تمام، لا مشكلة" stays a confirm).
+_NEGATOR_TOKENS = frozenset(
+    (
+        "لا",
+        "مش",
+        "ما",
+        "مو",
+        "ليس",
+        "not",
+        "no",
+        "don't",
+        "dont",
+        "never",
+    )
 )
+
+#: Tokens that reject the draft on their own (patient changed their
+#: mind). "لا" matches as a whole token only — the old substring test
+#: dropped the draft on bare greetings ("هلا", "سلام", "خلاص" all
+#: contain "لا"). "غير" is deliberately NOT here: a change request
+#: ("غيّر المعاد للساعة 7") leaves the draft alone so the model can
+#: re-propose instead of silently discarding it.
+_REJECT_TOKENS = frozenset(
+    (
+        "لا",
+        "بلاش",
+        "الغاء",
+        "no",
+        "cancel",
+    )
+)
+
+#: Multi-word rejection phrases, matched as contiguous token runs
+#: ("مش عايز أحجز", "ما عايز أحجز", "don't want to book").
+_REJECT_PHRASES = (
+    ("مش", "عايز"),
+    ("مش", "عايزه"),
+    ("مش", "عايزها"),
+    ("مش", "مناسب"),
+    ("مش", "حابب"),
+    ("مش", "حابه"),
+    ("مش", "قادر"),
+    ("ما", "عايز"),
+    ("لا", "مش"),
+    ("don't", "want"),
+    ("dont", "want"),
+    ("do", "not", "want"),
+    ("not", "want"),
+)
+
+
+def _tokens(text: str | None) -> list[str]:
+    """Folded word tokens of a patient message.
+
+    ``\\w`` (Unicode) covers Arabic letters and Latin/digits; the
+    apostrophe is kept so "don't" stays one token. Punctuation and
+    whitespace are the only separators — "هلا" is one token (≠ "لا"),
+    "booking" is one token (≠ "ok").
+    """
+    from app.modules.ai.agents.clinic.tools._shared import _fold_arabic
+
+    folded = _fold_arabic((text or "").strip().lower())
+    return re.findall(r"[\w']+", folded, flags=re.UNICODE)
+
+
+def _first_index(tokens: list[str], wanted: frozenset) -> int | None:
+    for index, token in enumerate(tokens):
+        if token in wanted:
+            return index
+    return None
+
+
+def _has_phrase(tokens: list[str], phrase: tuple[str, ...]) -> bool:
+    width = len(phrase)
+    return any(
+        tuple(tokens[start : start + width]) == phrase
+        for start in range(len(tokens) - width + 1)
+    )
 
 
 def draft_idempotency_key(
@@ -122,28 +204,61 @@ def draft_idempotency_key(
 
 
 def is_confirmation(text: str | None) -> bool:
-    """True when the patient's message confirms the awaiting draft."""
-    from app.modules.ai.agents.clinic.tools._shared import _fold_arabic
+    """True when the patient's message confirms the awaiting draft.
 
-    folded = _fold_arabic((text or "").strip().lower())
-    if not folded:
+    Token-based: a confirm token must be present AND no negator token
+    may appear before it. "مش عايز أحجز" / "لا مش عايز أحجز" /
+    "don't want to book" are refusals, never confirmations; "booking"
+    and "look" are not confirmations ("ok" is a whole token now).
+    """
+    tokens = _tokens(text)
+    if not tokens:
         return False
-    return any(_fold_arabic(word) in folded for word in _CONFIRM_WORDS)
+    confirm_at = _first_index(tokens, _CONFIRM_TOKENS)
+    if confirm_at is None:
+        return False
+    negator_at = _first_index(tokens, _NEGATOR_TOKENS)
+    if negator_at is not None and negator_at < confirm_at:
+        return False
+    return True
+
+
+def is_cancel_confirmation(text: str | None) -> bool:
+    """True when the message confirms a draft that IS a cancellation.
+
+    "ألغي" / "إلغاء" confirms the cancellation — unless a negator
+    precedes it: "مش عايز ألغي" refuses the cancellation and must
+    never commit it. Used by the caller only for ``action == "cancel"``
+    drafts; ``is_confirmation`` covers the generic confirm words.
+    """
+    tokens = _tokens(text)
+    if not tokens:
+        return False
+    cancel_at = _first_index(tokens, frozenset({"الغي", "الغاء"}))
+    if cancel_at is None:
+        return False
+    negator_at = _first_index(tokens, _NEGATOR_TOKENS)
+    if negator_at is not None and negator_at < cancel_at:
+        return False
+    return True
 
 
 def is_draft_rejection(text: str | None) -> bool:
     """True when the patient's message rejects the awaiting draft.
 
-    "ألغي" is deliberately NOT a rejection here: when the draft itself
-    is a cancellation, "ألغي" IS the confirmation — that case is
-    decided by the caller from the draft's action.
+    Token-based: a bare greeting ("هلا", "سلام", "خلاص") or a change
+    request ("غيّر المعاد للساعة 7") is NOT a rejection — the draft
+    stays and the turn continues to the model. "ألغي" is deliberately
+    NOT a rejection here: when the draft itself is a cancellation,
+    "ألغي" IS the confirmation — that case is decided by the caller
+    from the draft's action (see ``is_cancel_confirmation``).
     """
-    from app.modules.ai.agents.clinic.tools._shared import _fold_arabic
-
-    folded = _fold_arabic((text or "").strip().lower())
-    if not folded:
+    tokens = _tokens(text)
+    if not tokens:
         return False
-    return any(_fold_arabic(word) in folded for word in _REJECT_WORDS)
+    if any(token in _REJECT_TOKENS for token in tokens):
+        return True
+    return any(_has_phrase(tokens, phrase) for phrase in _REJECT_PHRASES)
 
 
 def build_draft(

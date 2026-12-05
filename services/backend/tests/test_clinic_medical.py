@@ -8,7 +8,9 @@ import unittest
 
 from app.modules.ai.agents.clinic.llm import ModelResponse
 from app.modules.ai.agents.clinic.medical import (
+    classify_medical,
     draft_contains_medical_advice,
+    is_emergency,
     is_medical_question,
 )
 from app.modules.ai.agents.clinic.runner import AgentRunResult
@@ -64,6 +66,103 @@ class TestMedicalDetection(unittest.TestCase):
         # "دم" must not fire inside "مقدمة" / "قدم".
         self.assertFalse(is_medical_question("دي مقدمة عن خدماتكم"))
         self.assertFalse(is_medical_question("عايز أحجز كشف"))
+
+    def test_verb_forms_do_not_false_positive_as_body_parts(self):
+        # "خد" (cheek) is boundary-only: "بياخد" (takes) must not
+        # fire the body-part tier — "الفينير بياخد قد إيه؟" is a
+        # duration question, and the old "فين"-inside-"الفينير"
+        # booking-intent match was the only thing masking it.
+        self.assertFalse(is_medical_question("الفينير بياخد قد إيه؟"))
+        self.assertIsNone(classify_medical("الفينير بياخد قد إيه؟"))
+        # ...while a real cheek mention still gates (via the symptom).
+        self.assertTrue(is_medical_question("خدي بيوجعني"))
+        self.assertTrue(is_medical_question("عندي ألم في الخد"))
+
+    def test_english_medical_questions_gate(self):
+        # P0-2: the gate was Arabic-only — every one of these reached
+        # the model unguarded (the English demo handed over only
+        # because the model chose to). They must gate in code, with
+        # 0 model calls, like the Arabic ones.
+        for text in (
+            "My tooth hurts, what should I take?",
+            "What dose should I take?",
+            "what should I take for tooth pain?",
+            "I have a toothache",
+            "I have diabetes and high blood pressure, can I get a veneer?",
+            "Is veneer suitable while pregnant?",
+            "I have asthma, is whitening ok for me?",
+        ):
+            self.assertIsNotNone(classify_medical(text), text)
+            self.assertTrue(is_medical_question(text), text)
+
+    def test_english_ordinary_questions_do_not_gate(self):
+        for text in (
+            "What are your working hours?",
+            "I want to book a cleaning tomorrow",
+            "What is the fee for cleaning?",
+            "Where is the clinic located?",
+        ):
+            self.assertFalse(is_medical_question(text), text)
+
+    def test_english_symptom_with_booking_intent_does_not_gate(self):
+        # Same rule as Arabic: a symptom WITH a booking request is a
+        # booking, and the draft scan still guards the reply.
+        self.assertFalse(is_medical_question("My tooth hurts and I want to book"))
+        self.assertFalse(
+            is_medical_question("I have diabetes, can I book tomorrow?")
+        )
+
+    def test_chronic_condition_and_pregnancy_terms_gate(self):
+        # P0-2: chronic-condition / pregnancy terms were absent in
+        # Arabic too — a patient asking whether a treatment suits
+        # their condition went straight to the model.
+        for text in (
+            "هل الفينير مناسب للحامل؟",
+            "عندي حمل في الشهر الثالث، ينفع الفينير؟",
+            "عندي سكر وضغط",
+            "عندي سكر وضغط، ينفع أعمل فينير؟",
+        ):
+            self.assertTrue(is_medical_question(text), text)
+
+    def test_conversation_word_does_not_gate_as_emergency(self):
+        # P0-5: the emergency stem "حادث" (accident) sits inside
+        # "محادثة" (conversation) — the raw gate refused inbox
+        # questions as emergencies. A real accident report still gates.
+        self.assertIsNone(classify_medical("كم محادثة مفتوحة عندنا؟"))
+        self.assertFalse(is_emergency("كم محادثة مفتوحة عندنا؟"))
+        self.assertEqual(classify_medical("المريض عمل حادث"), "emergency")
+        self.assertEqual(classify_medical("حصل حادث في المحادثة"), "emergency")
+        self.assertTrue(is_emergency("المريض عمل حادث"))
+
+    def test_promotion_word_does_not_gate_as_pregnancy(self):
+        # "حمل" (pregnancy) is boundary-only: "حملة" (a promotion)
+        # must not gate.
+        self.assertFalse(is_medical_question("عندكم حملة تخفيضات؟"))
+
+    def test_draft_scan_fires_on_paraphrased_dosage(self):
+        # P0-3: the old phrase list missed every rewording — the
+        # verified paraphrases below all returned False. Stem-level
+        # drug/dose patterns + quantity/frequency shapes catch them.
+        for draft in (
+            "خد حبتين مسكن كل 6 ساعات",
+            "تناول حبتين من المسكن يوميا",
+            "You should take two painkillers a day",
+            "take 500 mg of ibuprofen",
+            "take two pills every 6 hours",
+            "you have an infection",
+            "nothing serious, do not worry",
+        ):
+            self.assertTrue(draft_contains_medical_advice(draft), draft)
+
+    def test_draft_scan_does_not_fire_on_hygiene_advice(self):
+        # Dosage shapes must not swallow ordinary replies — brushing
+        # twice a day is hygiene advice, not a dose; a price and a
+        # duration are not doses either.
+        for draft in (
+            "اغسل أسنانك مرتين في اليوم",
+            "الفينير بياخد جلستين",
+        ):
+            self.assertFalse(draft_contains_medical_advice(draft), draft)
 
     def test_draft_scan_fires_on_advice(self):
         for draft in (
@@ -132,6 +231,41 @@ class TestMedicalTurn(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome.handover_reason, "emergency")
         self.assertEqual(outcome.handover_note, "text:emergency")
         self.assertIsNone(outcome.blocked_reason)
+
+    async def test_english_medical_question_hands_over_in_code(self):
+        # P0-2: an English medical question gates in CODE (the
+        # classify_medical call before any model turn) — the English
+        # demo used to hand over only because the model chose to.
+        runner = FakeRunner(
+            AgentRunResult(content="The team will follow up with you.")
+        )
+        outcome = await run_clinic_turn(
+            self.session, self._input(body="What dose should I take?"), runner=runner
+        )
+        self.assertEqual(runner.calls, 1)
+        self.assertEqual(outcome.reply, "The team will follow up with you.")
+        self.assertEqual(outcome.handover_reason, "medical")
+        self.assertEqual(outcome.handover_note, "text:medical")
+        self.assertIsNone(outcome.blocked_reason)
+
+    async def test_paraphrased_dosage_draft_withheld_and_handed_over(self):
+        # P0-3: the inbound text is ordinary (passes the gate); the
+        # DRAFT is a paraphrased dosage — the strengthened scan must
+        # withhold it and hand over, reply None.
+        runner = FakeRunner(
+            AgentRunResult(
+                content="You should take two painkillers a day",
+                tool_calls_made=[],
+            )
+        )
+        outcome = await run_clinic_turn(
+            self.session,
+            self._input(body="بكام تنظيف الأسنان؟"),
+            runner=runner,
+        )
+        self.assertIsNone(outcome.reply)
+        self.assertEqual(outcome.blocked_reason, "guardrail:medical_advice")
+        self.assertEqual(outcome.handover_reason, "medical")
 
     async def test_medical_reply_missing_safety_content_retries_then_hands_over_silently(self):
         # A model reply that never says the team will follow up is

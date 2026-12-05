@@ -3600,6 +3600,14 @@ async def run_due_jobs_for_clinic(
 
     A job whose appointment was cancelled is never sent — it is marked
     ``cancelled`` (``appointment_cancelled``) instead.
+
+    Late-delivery guard (P0-4): a retried reminder/confirmation must
+    never arrive after the appointment it is about, and only for an
+    appointment that is still ``confirmed`` — a job whose ``run_at``
+    slipped past ``starts_at`` (worker down, retries with backoff) is
+    cancelled (``appointment_passed`` / ``appointment_not_confirmed``),
+    not sent. ``no_show_followup`` is sent only while the appointment
+    is still ``no_show``.
     """
     from app.modules.ai.agents.clinic.jobs import (
         build_booking_confirmation,
@@ -3608,6 +3616,7 @@ async def run_due_jobs_for_clinic(
         build_reminder,
         build_review_request,
     )
+    from app.modules.ai.agents.clinic.tools._shared import as_utc_aware
 
     now = datetime.now(UTC)
     lease_cutoff = now - timedelta(minutes=JOB_CLAIM_LEASE_MIN)
@@ -3696,6 +3705,35 @@ async def run_due_jobs_for_clinic(
                 # *about* a cancelled appointment by design.)
                 job.status = "cancelled"
                 job.last_error = "appointment_cancelled"
+                skipped += 1
+                continue
+            if job.kind in ("booking_confirmation", "reminder_24h", "reminder_2h"):
+                # Late-delivery guard (P0-4): reminders/confirmations are
+                # only for appointments that are still confirmed, and
+                # never after the appointment's start — a retried job
+                # whose run_at slipped past starts_at is stale, not
+                # late: sending "we're waiting for you" after the visit
+                # (or after a cancel the drain above missed) is a false
+                # statement from the clinic. Cancel it instead of
+                # sending it; the retry loop must not resurrect it.
+                if appt.status != "confirmed":
+                    job.status = "cancelled"
+                    job.last_error = "appointment_not_confirmed"
+                    skipped += 1
+                    continue
+                starts = as_utc_aware(appt.starts_at)
+                if starts is not None and now >= starts:
+                    job.status = "cancelled"
+                    job.last_error = "appointment_passed"
+                    skipped += 1
+                    continue
+            if job.kind == "no_show_followup" and appt.status != "no_show":
+                # The follow-up is only for a missed visit: if the
+                # appointment is confirmed again (rebooked) or was
+                # cancelled after the follow-up was armed, the "we
+                # missed you" message is wrong. Cancel it.
+                job.status = "cancelled"
+                job.last_error = "appointment_not_no_show"
                 skipped += 1
                 continue
             if job.kind == "booking_confirmation":

@@ -892,7 +892,9 @@ async def _run_clinic_turn_impl(
     if draft is not None and turn.text:
         _confirm = booking_flow.is_confirmation(turn.text)
         if not _confirm and draft.get("action") == "cancel":
-            _confirm = "الغي" in (turn.text or "") or "ألغي" in (turn.text or "")
+            # "ألغي" confirms a cancellation — unless negated
+            # ("مش عايز ألغي" refuses it and must never commit it).
+            _confirm = booking_flow.is_cancel_confirmation(turn.text)
         if _confirm:
             _ctx = ToolContext(
                 session=session,
