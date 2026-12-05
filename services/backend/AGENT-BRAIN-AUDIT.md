@@ -234,6 +234,44 @@ obviously a placeholder, so asking for a real name is reasonable.
 In production the name comes from the WhatsApp profile. No fix; the
 next live run answers the name question conversationally.
 
+UPDATE — run 4 (2026-12-05, slot-cap fix commit `4d21710f`, patient
++966500000004, 75s spacing): the booking WORKED end-to-end — turn 2
+booked veneer tomorrow 17:00 with Dr. Sara, confirmed in words AND in
+the DB (confirmed, 2026-12-06 14:00 UTC, patient أحمد محمد). Price
+question correct with memory of the appointment ("تحب أضيفه لمعادك
+بكرة"). Medical handover clean. BUT two new bugs:
+
+### L7. Model-facing times were UTC — the agent misquotes appointment times (HIGH)
+Turn 4 (reschedule) and turn 7 (cancel) both said the appointment is
+at "الساعة ٢:٠٠ م" — the real time is 17:00 Riyadh. Both the slot
+`starts_at` and the appointment view's `starts_at`/`label` were built
+from UTC moments (14:00 UTC); the model reads the hour straight out
+of them. Grounding cannot catch it: "2" grounds against the 14:00
+(2 PM) slot label that IS in the tool result. Fix (commit 4): every
+model-facing time is clinic-local — slot `starts_at` is the local ISO
+with offset, `_appointment_view` converts to the clinic timezone
+before formatting the label AND the ISO (`tools/appointments.py`).
+Storage stays UTC; `_parse_starts_at` already accepts offset ISOs, so
+booking from a local ISO works. Tests: `TestAppointmentViewLocalTime`
+(view label "4:00 م" + ISO "16:00+03:00") and the slot-local
+assertion in `TestFreeSlotsCoverTheWholeDay`.
+
+### L8. Focus line didn't say the appointment is BOOKED (MEDIUM)
+Turn 3 ("تمام احجزها الساعة 5 اسمي أحمد محمد") — the patient was
+confirming the booking turn 2 had just made. The model re-checked
+free slots, found 17:00 gone (taken by its own booking) and replied
+"الساعة ٥ ما ظهرت عندي ضمن الأوقات المتاحة" offering 4/6 PM. The
+focus line said "المعاد اللي بنتكلم عنه:" — never that it is booked.
+Fix (commit 4): confirmed appointments render as "المعاد المحجوز
+والمؤكد:" (`turn.py`), plus a prompt rule: when a booked appointment
+is in context and the patient confirms/asks about it, confirm it from
+context and don't re-check slots — that hour won't show as available
+precisely because it is booked. (Note: `pending_booking` WAS cleared
+by the booking itself — turn 3's `get_free_slots` re-armed it; the
+clearing code was correct.)
+Tests: `test_focus_line_says_booked_and_confirmed`; the existing
+history test updated to the new wording.
+
 ## Repo divergence found while branching
 `main` on GitHub (@3b9dd7ea) does NOT contain `webhook_reply.py`,
 `app/routers/dashboard.py` (jobs runner + `/api/jobs/run`),

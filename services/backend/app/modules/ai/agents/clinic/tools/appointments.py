@@ -268,7 +268,13 @@ async def _free_slots_for_day(
             if ends > now and _slot_free(cursor, ends, busy):
                 slots.append(
                     {
-                        "starts_at": cursor.astimezone(UTC).isoformat(),
+                        # Clinic-LOCAL ISO (with offset), not UTC: the
+                        # model reads the hour straight out of this
+                        # string, and a UTC "14:00" made it tell a live
+                        # patient their 17:00 appointment was at "2 PM"
+                        # (live test run 4, 2026-12-05). The label says
+                        # the same time in words; the two must agree.
+                        "starts_at": cursor.isoformat(),
                         "label": format_datetime_label(cursor),
                         "doctor_id": str(candidate.id),
                         "doctor_name": candidate.name,
@@ -292,8 +298,17 @@ def _appointment_view(ctx: ToolContext, appt: Appointment) -> dict:
         "status": appt.status,
     }
     if starts_at is not None:
-        view["starts_at"] = starts_at.isoformat()
-        view["label"] = format_datetime_label(starts_at)
+        # Clinic-LOCAL time everywhere the model can see it. The old
+        # code returned the UTC hour ("14:00") and formatted the label
+        # from the UTC moment too, so the model told a live patient their
+        # 17:00 appointment was at "2 PM" (live test run 4). Storage
+        # stays UTC; only the model-facing rendering is local.
+        try:
+            local = starts_at.astimezone(ZoneInfo(ctx.clinic.timezone or "Asia/Riyadh"))
+        except Exception:  # noqa: BLE001 — a bad tz string degrades to UTC
+            local = starts_at
+        view["starts_at"] = local.isoformat()
+        view["label"] = format_datetime_label(local)
     elif appt.preferred_time:
         view["preferred_time"] = appt.preferred_time
     if ctx.show_prices and appt.price is not None:

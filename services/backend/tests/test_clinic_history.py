@@ -169,7 +169,7 @@ class TestTurnMemory(unittest.IsolatedAsyncioTestCase):
         runner = CapturingRunner(AgentRunResult(content="تمام"))
         await run_clinic_turn(self.session, self._input(body="ألغي المعاد"), runner=runner)
         context = runner.kwargs["context_lines"]
-        self.assertIn("المعاد اللي بنتكلم عنه", context)
+        self.assertIn("المعاد المحجوز والمؤكد:", context)
         self.assertIn("تنظيف الأسنان", context)
 
     async def test_first_time_patient_line(self):

@@ -320,7 +320,17 @@ async def _appointment_focus_line(
     ).scalar_one_or_none()
     if row is None or row.status not in ("confirmed", "requested"):
         return None
-    parts = ["المعاد اللي بنتكلم عنه:"]
+    # Say plainly that this appointment EXISTS and is booked: the old
+    # wording ("المعاد اللي بنتكلم عنه") left the model unsure whether
+    # it was booked yet, so after a successful booking it re-checked
+    # free slots, found the hour gone (taken by its own booking) and
+    # told the patient the slot "isn't available" (live test run 4).
+    header = (
+        "المعاد المحجوز والمؤكد:"
+        if row.status == "confirmed"
+        else "المعاد اللي بنتكلم عنه:"
+    )
+    parts = [header]
     if row.service_name:
         parts.append(row.service_name)
     if row.doctor_name:

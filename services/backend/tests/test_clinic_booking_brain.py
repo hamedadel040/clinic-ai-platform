@@ -8,6 +8,7 @@ reschedule cancels the old time's reminders and arms fresh ones.
 """
 
 import unittest
+import uuid
 from datetime import UTC, timedelta
 
 from sqlalchemy import select
@@ -213,6 +214,76 @@ class TestFreeSlotsCoverTheWholeDay(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("5:00 م" in label for label in labels))
         self.assertTrue(any("7:00 م" in label for label in labels))
         self.assertTrue(any("8:00 م" in label for label in labels))
+
+    async def test_slot_starts_at_is_clinic_local(self):
+        # Live bug (run 4): slots carried a UTC ISO ("14:00") next to a
+        # local label ("5:00 م") and the model quoted the UTC hour. The
+        # ISO the model sees must be clinic-local too.
+        from datetime import date as _date
+
+        clinic = self.seed["clinic"]
+        clinic.working_hours = [
+            {"weekday": d, "open": "09:00", "close": "21:00"} for d in range(7)
+        ]
+        await self.session.flush()
+        day = _date.today() + timedelta(days=3)
+        result = await appointments._get_free_slots(
+            self.ctx,
+            date=day.isoformat(),
+            service_id=str(self.seed["veneer"].id),
+        )
+        slots = result["days"][0]["slots"]
+        five_pm = [s for s in slots if "5:00 م" in s["label"]]
+        self.assertEqual(len(five_pm), 1)
+        self.assertIn("17:00", five_pm[0]["starts_at"])
+        self.assertIn("+03:00", five_pm[0]["starts_at"])
+
+
+class TestAppointmentViewLocalTime(unittest.IsolatedAsyncioTestCase):
+    """Booked-appointment views must render in clinic-local time.
+
+    Live bug (run 4): the view carried UTC "14:00" and a label built
+    from the UTC moment, so the model told the patient their 17:00
+    appointment was at "2 PM" — twice (reschedule + cancel turns).
+    """
+
+    async def asyncSetUp(self):
+        self.session = await make_session()
+        self.seed = await seed_clinic(self.session)
+        self.ctx = _ctx(self.session, self.seed["clinic"])
+
+    async def asyncTearDown(self):
+        await self.session.close()
+
+    async def test_booked_view_label_and_iso_are_local(self):
+        day = next_weekday_at(16, 0)  # 16:00 Riyadh
+        result = await appointments._book_appointment(
+            self.ctx,
+            patient_name="مريض الاختبار",
+            service_id=str(self.seed["cleaning"].id),
+            starts_at=day.astimezone(UTC).isoformat(),
+        )
+        self.assertEqual(result["status"], "confirmed")
+        self.assertIn("4:00 م", result["label"])
+        self.assertIn("16:00", result["starts_at"])
+        self.assertIn("+03:00", result["starts_at"])
+
+    async def test_focus_line_says_booked_and_confirmed(self):
+        from app.modules.ai.agents.clinic.turn import _appointment_focus_line
+
+        day = next_weekday_at(16, 0)
+        result = await appointments._book_appointment(
+            self.ctx,
+            patient_name="مريض الاختبار",
+            service_id=str(self.seed["cleaning"].id),
+            starts_at=day.astimezone(UTC).isoformat(),
+        )
+        line = await _appointment_focus_line(
+            self.session, TENANT_ID, uuid.UUID(result["appointment_id"]), "Asia/Riyadh"
+        )
+        self.assertIsNotNone(line)
+        self.assertTrue(line.startswith("المعاد المحجوز والمؤكد:"))
+        self.assertIn("تنظيف الأسنان", line)
 
 
 if __name__ == "__main__":
