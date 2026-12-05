@@ -100,10 +100,13 @@ Response: `{user, tenant_id, role, is_admin, can_manage, clinic: <Clinic|null>}`
 
 ### `POST /api/auth/forgot-password` — 200 (always `{ok: true}`)
 Request: `{email}`. Stores only the SHA-256 of a random reset token,
-expiry 1 h. **No mailer is wired in this assembly (no SMTP settings)**,
-so in production the token cannot reach the user yet: in `DEV_MODE`
-only, the response also carries `reset_token` (for local dev / tests).
-Adding an email sender is a documented gap (§Gaps).
+expiry 1 h, and — when the mailer is configured (`SMTP_HOST`,
+`SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_USE_TLS`,
+`SMTP_FROM`, `DASHBOARD_URL` — see `.env.example`) — emails the user a link to the
+dashboard's `/reset-password?token=<token>` page. The response is
+identical for unknown emails, inactive accounts and mail failures, so
+nothing leaks whether an account exists. In `DEV_MODE` only, the
+response also carries `reset_token` (for local dev / tests).
 
 ### `POST /api/auth/reset-password` — 200
 Request: `{token, new_password (≥8)}`. Invalid/expired token → **400**.
@@ -629,49 +632,44 @@ normalised to UTC (Postgres behaviour unchanged).
 
 ## Gaps — what the dashboard still cannot do through the API
 
-1. **No email sender for password reset.** `forgot-password` stores
-   the token but cannot deliver it (DEV_MODE returns it in the
-   response for local use only). Needs an SMTP/transactional-mail
-   provider + a reset URL pointing at the dashboard's
-   `/reset-password?token=`.
-2. **No outbox / webhook worker.** Outbound messages (staff replies,
+1. **No outbox / webhook worker.** Outbound messages (staff replies,
    job reminders) are durably queued as outbox events and inbound
    WhatsApp is queued as `webhook.ingest`, but no worker drains
    either queue — so nothing is actually delivered to, or answered
    from, WhatsApp until a worker exists (the same gap the assembly
    already documented; the job runner and the agent fan-out are wired
    to the exact points a worker would call).
-3. **Inbox extras still on dev-header auth.** Assign / close / mark
+2. **Inbox extras still on dev-header auth.** Assign / close / mark
    read / reactions / media upload / SSE stream exist only on the
    reused inbox router, which authenticates by `X-*` headers, not
    Bearer tokens. Migrating `app/modules/identity/deps.py` to accept
    Bearer session tokens would unify this; the `/api` wrappers cover
    only list / thread / reply / pause.
-4. **No MFA.** The dashboard has `mfa.jsx` / `authMfa*` (Base44);
+3. **No MFA.** The dashboard has `mfa.jsx` / `authMfa*` (Base44);
    this API has password-only sessions. TOTP would be a new
    `users.totp_secret` + challenge step on login.
-5. **Base44-only concepts are stored, not executed.** `modules`,
+4. **Base44-only concepts are stored, not executed.** `modules`,
    `storage_adapter: google_sheets`, `sheet_id`, `calendar_adapter`,
    `channels`, `languages` are persisted (modules validated against
    the known registry ids) but the backend has no Google Sheets
    adapter, no calendar adapter, and no per-module runtime beyond the
    job kinds in §Jobs — the dashboard must not assume enabling a
    module here wires up its behaviour.
-6. **Reports spend is an estimate.** `llm_usage.cost_usd` is
+5. **Reports spend is an estimate.** `llm_usage.cost_usd` is
    tokens × 6e-7, not provider billing; the dashboard's daily-budget
    guardrail (`llm_daily_budget_usd`) is advisory and is **not**
    enforced by `/api/agent/simulate` or the webhook fan-out (the
    dashboard orchestrator enforced it; the backend turn does not).
-7. **Recall is counted, not sent.** `recall_sweep` jobs mark done
+6. **Recall is counted, not sent.** `recall_sweep` jobs mark done
    with a stale-patient count; no recall message is sent (marketing
    consent + approved template required).
-8. **No per-conversation bot message cap in the API.** The dashboard
+7. **No per-conversation bot message cap in the API.** The dashboard
    orchestrator's `max_bot_msgs_per_conversation_per_day` limit is
    stored in `limits` but not enforced by the simulator or the
    webhook fan-out.
-9. **Patient `visits` / `last_visit` are not maintained** by
+8. **Patient `visits` / `last_visit` are not maintained** by
    appointment completion (the dashboard registry only read them for
    recall); `POST /api/appointments` does not upsert a `Patient` row.
-10. **Admin has no way to create an admin.** `is_admin` is a DB flag
+9. **Admin has no way to create an admin.** `is_admin` is a DB flag
     only (set it directly in Supabase / a seed script); registration
     never grants it.

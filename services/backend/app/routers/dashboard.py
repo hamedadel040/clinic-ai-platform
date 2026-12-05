@@ -64,6 +64,9 @@ from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import anyio
+from app.core.mailer import send_password_reset_email
+
 from app.core.audit import AuditLog
 from app.core.config import get_settings
 from app.core.db import SessionLocal
@@ -612,11 +615,13 @@ async def me(auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_se
 async def forgot_password(body: ForgotRequest, session: AsyncSession = Depends(_get_session)):
     """Request a password reset. Always ``{ok: true}`` (no enumeration).
 
-    The reset token is stored as its SHA-256 hash with a 1-hour expiry.
-    There is no mailer wired in this assembly (no SMTP settings), so in
-    ``DEV_MODE`` the token is returned in the response for the dashboard
-    to deliver; in production the response carries no token and the
-    operator must add an email sender — see API-CONTRACT.md §Auth.
+    The reset token is stored as its SHA-256 hash with a 1-hour expiry,
+    and — when the mailer is configured (``SMTP_HOST`` + ``DASHBOARD_URL``,
+    see ``app/core/mailer.py``) — emailed to the user as a link to the
+    dashboard's ``/reset-password?token=<token>`` page. The response is
+    identical for unknown emails, inactive accounts, and mail failures,
+    so nothing leaks whether an account exists. In ``DEV_MODE`` the token
+    is also returned in the response for local dev / tests.
     """
     email = _normalize_email(body.email)
     user = (
@@ -630,6 +635,11 @@ async def forgot_password(body: ForgotRequest, session: AsyncSession = Depends(_
         await session.commit()
         if get_settings().dev_mode:
             result["reset_token"] = token
+        # Sending runs off the event loop; it never raises and never
+        # changes this response — a failed send is logged by the mailer.
+        await anyio.to_thread.run_sync(
+            send_password_reset_email, get_settings(), email, token
+        )
     return result
 
 

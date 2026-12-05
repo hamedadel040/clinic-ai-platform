@@ -144,6 +144,8 @@ See `.env.example` (placeholder names only). The important ones:
 | `STORAGE_LOCAL_ROOT` | `var/media` | Local media directory |
 | `SLA_FIRST_RESPONSE_MINUTES` | `60` | Inbox first-response SLA clock |
 | `WHATSAPP_/MESSENGER_/INSTAGRAM_…_VERIFY_TOKEN`, `…_APP_SECRET`, `META_APP_ID`, `*_WEBHOOK_SECRET` | _(empty)_ | Channel webhook verification (from Meta / providers) |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_USE_TLS` / `SMTP_FROM` | _(empty)_ / `587` / _(empty)_ / _(empty)_ / `true` / _(SMTP_USERNAME)_ | Password-reset mailer (plain SMTP, stdlib only — `app/core/mailer.py`); empty `SMTP_HOST` = mailer disabled, reset links are not sent |
+| `DASHBOARD_URL` | _(empty)_ | Public base URL of the dashboard (no trailing slash); the reset email links to `{DASHBOARD_URL}/reset-password?token=<token>` — empty = mailer disabled |
 | `MEDIA_SCANNER_CONFIGURED` / `MEDIA_SCANNER_HOST` / `MEDIA_SCANNER_PORT` | `false` / `127.0.0.1` / `8080` | External media scanner; off = attachments stay `pending` and the image gate refuses them |
 
 ## Shims — what was faked and what production must replace
