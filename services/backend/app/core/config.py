@@ -1,0 +1,74 @@
+"""Settings — local shim of the platform's ``app.core.config``.
+
+A single pydantic-settings ``Settings`` object. Every attribute the copied
+inbox code reads (``settings.<name>`` / ``get_settings().<name>``) is
+declared here with a safe local default, plus the settings this assembly
+adds (database, LLM client, storage, dev mode). Real secrets come from
+environment variables or a local ``.env`` file (see ``.env.example``);
+nothing secret is bundled.
+"""
+
+from __future__ import annotations
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    # --- this assembly -------------------------------------------------
+    # Empty = local SQLite file ``var/clinic.db`` under the backend root.
+    database_url: str = ""
+    # HMAC secret for the dev auth tokens (stream + webchat visitor tokens).
+    # MUST be set to a long random value outside local dev.
+    auth_secret: str = "dev-only-change-me"
+    # Dev mode enables the /auth/dev-token helper. Never True in production.
+    dev_mode: bool = False
+    # Tenant used when a request carries no X-Tenant-Id header (local dev).
+    default_tenant_id: str = "00000000-0000-0000-0000-000000000001"
+    # Create all tables on startup (SQLite dev convenience; harmless on an
+    # empty Postgres schema, but use real migrations there — see README).
+    auto_create_tables: bool = True
+    # Empty = ``var/media`` under the backend root.
+    storage_local_root: str = ""
+    # First-response SLA clock for the inbox read model (minutes).
+    sla_first_response_minutes: int = 60
+
+    # --- LLM client (clinic agent) --------------------------------------
+    # OpenAI-compatible chat-completions endpoint. Empty = no model client
+    # configured; the agent chat endpoint answers 503 until these are set.
+    llm_base_url: str = ""
+    llm_api_key: str = ""
+    llm_model: str = ""
+    llm_timeout_seconds: float = 45.0
+
+    # --- settings the copied inbox code reads ---------------------------
+    media_scanner_configured: bool = False
+    media_scanner_host: str = "127.0.0.1"
+    media_scanner_port: int = 8080
+    instagram_verify_token: str = ""
+    instagram_app_secret: str = ""
+    messenger_verify_token: str = ""
+    messenger_app_secret: str = ""
+    whatsapp_verify_token: str = ""
+    whatsapp_app_secret: str = ""
+    telegram_webhook_secret: str = ""
+    email_webhook_secret: str = ""
+    meta_app_id: str = ""
+    stt_base_url: str = ""
+    stt_api_key: str = ""
+    tts_base_url: str = ""
+    tts_api_key: str = ""
+    ai_stt_model: str = ""
+    ai_tts_model: str = ""
+    ai_tts_voice: str = ""
+    ai_stt_cost_per_minute: float = 0.0
+    worker_max_attempts: int = 5
+
+
+settings = Settings()
+
+
+def get_settings() -> Settings:
+    """Return the process-wide settings object."""
+    return settings

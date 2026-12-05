@@ -1,0 +1,161 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 40 33% 97%;
+    --foreground: 197 34% 13%;
+    --card: 0 0% 100%;
+    --card-foreground: 197 34% 13%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 197 34% 13%;
+    --primary: 172 55% 21%;
+    --primary-foreground: 40 40% 98%;
+    --secondary: 170 22% 94%;
+    --secondary-foreground: 172 45% 18%;
+    --muted: 40 22% 94%;
+    --muted-foreground: 197 12% 44%;
+    --accent: 168 26% 93%;
+    --accent-foreground: 172 45% 18%;
+    --destructive: 0 64% 48%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 190 16% 88%;
+    --input: 190 16% 88%;
+    --ring: 172 55% 30%;
+    --chart-1: 172 55% 30%;
+    --chart-2: 36 62% 52%;
+    --chart-3: 197 40% 40%;
+    --chart-4: 160 35% 55%;
+    --chart-5: 12 70% 60%;
+    --radius: 1rem;
+    --font-heading: "Alexandria", ui-sans-serif, system-ui, sans-serif;
+    --font-body: "IBM Plex Sans Arabic", ui-sans-serif, system-ui, sans-serif;
+    --font-display: "Alexandria", ui-sans-serif, system-ui, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    --sidebar-background: 40 33% 98%;
+    --sidebar-foreground: 197 34% 20%;
+    --sidebar-primary: 172 55% 21%;
+    --sidebar-primary-foreground: 40 40% 98%;
+    --sidebar-accent: 168 26% 93%;
+    --sidebar-accent-foreground: 172 45% 18%;
+    --sidebar-border: 190 16% 90%;
+    --sidebar-ring: 172 55% 30%;
+  }
+
+  .dark {
+    --background: 197 34% 8%;
+    --foreground: 40 30% 96%;
+    --card: 197 30% 11%;
+    --card-foreground: 40 30% 96%;
+    --popover: 197 30% 11%;
+    --popover-foreground: 40 30% 96%;
+    --primary: 168 45% 60%;
+    --primary-foreground: 197 34% 10%;
+    --secondary: 197 22% 16%;
+    --secondary-foreground: 40 30% 96%;
+    --muted: 197 22% 16%;
+    --muted-foreground: 197 12% 65%;
+    --accent: 197 22% 18%;
+    --accent-foreground: 40 30% 96%;
+    --destructive: 0 60% 45%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 197 20% 20%;
+    --input: 197 20% 20%;
+    --ring: 168 45% 55%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  html {
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    @apply bg-background text-foreground font-body antialiased;
+  }
+
+  h1, h2, h3, h4, h5 {
+    @apply font-heading;
+    letter-spacing: -0.01em;
+  }
+
+  ::selection {
+    background: hsl(172 55% 21% / 0.14);
+  }
+}
+
+@layer utilities {
+  .bg-grid {
+    background-image:
+      linear-gradient(to right, hsl(197 20% 80% / 0.35) 1px, transparent 1px),
+      linear-gradient(to bottom, hsl(197 20% 80% / 0.35) 1px, transparent 1px);
+    background-size: 58px 58px;
+  }
+
+  .text-balance {
+    text-wrap: balance;
+  }
+
+  .shadow-soft {
+    box-shadow: 0 1px 2px hsl(197 30% 20% / 0.04), 0 18px 48px -20px hsl(197 30% 20% / 0.18);
+  }
+
+  .shadow-lift {
+    box-shadow: 0 1px 1px hsl(197 30% 20% / 0.03), 0 8px 24px -10px hsl(197 30% 20% / 0.14);
+  }
+
+  .hairline {
+    @apply border border-black/5;
+  }
+
+  .animate-rise {
+    animation: rise 0.7s cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+
+  .animate-rise-slow {
+    animation: rise 1s cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+
+  .animate-float {
+    animation: float 7s ease-in-out infinite;
+  }
+
+  .animate-blink {
+    animation: blink 1.6s ease-in-out infinite;
+  }
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes float {
+  0%, 100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-10px);
+  }
+}
+
+@keyframes blink {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.25;
+  }
+}

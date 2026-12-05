@@ -1,0 +1,217 @@
+"""Turn runner — the tool loop with one grounded regeneration.
+
+A small, explicit replacement for the platform's ``AgentRunner``: the
+turn coordinator (``turn.py``) owns intake/state/grounding, this runner
+owns the model conversation — system prompt, tool loop, and the one
+grounded regen (``CORRECTION_INSTRUCTION``) when its own draft fails
+the grounding check. The coordinator re-checks the final reply anyway;
+a reply that survives the regen does not get a second deterministic
+bounce there.
+
+Bounds: ``max_iterations`` tool rounds (default 6), one regen, and the
+caller's per-call timeout. The runner never invents a fact — every
+number the model may quote comes from a tool result it executed.
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from dataclasses import dataclass, field
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.modules.ai.agents.clinic.grounding import (
+    CORRECTION_INSTRUCTION,
+    check_grounding,
+    check_unsourced_numerals,
+)
+from app.modules.ai.agents.clinic.ledger import facts_from_tool_calls
+from app.modules.ai.agents.clinic.llm import ModelClient, default_model_client
+from app.modules.ai.agents.clinic.models import Clinic
+from app.modules.ai.agents.clinic.prompts import StyleDirective, compose_system_prompt
+from app.modules.ai.agents.clinic.tools import specs as tool_specs
+from app.modules.ai.agents.clinic.tools._shared import ToolContext
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class AgentRunResult:
+    """What one runner invocation produced."""
+
+    content: str | None
+    tool_calls_made: list[dict] = field(default_factory=list)
+    media: list[dict] = field(default_factory=list)
+    shown_service_ids: list[str] = field(default_factory=list)
+    tokens_in: int = 0
+    tokens_out: int = 0
+    run_id: uuid.UUID | None = None
+    guardrail_decision: str = "allow"
+    guardrail_reason: str = ""
+
+
+class SimpleRunner:
+    """Tool-loop runner over an injected ``ModelClient``."""
+
+    def __init__(self, client: ModelClient | None = None, *, max_iterations: int = 6):
+        self.client = client or default_model_client()
+        self.max_iterations = max_iterations
+
+    async def run(
+        self,
+        session: AsyncSession,
+        tenant_id: uuid.UUID,
+        *,
+        agent_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        inbound_message_id: uuid.UUID | None,
+        user_message: str,
+        clinic: Clinic,
+        patient_phone: str,
+        patient_name: str | None = None,
+        knowledge_context: str | None = None,
+        context_lines: str | None = None,
+        style_directive: StyleDirective | None = None,
+        image_urls: list[str] | None = None,
+        timeout_seconds: float = 45.0,
+    ) -> AgentRunResult:
+        run_id = uuid.uuid4()
+        ctx = ToolContext(
+            session=session,
+            tenant_id=tenant_id,
+            clinic=clinic,
+            conversation_id=conversation_id,
+            patient_phone=patient_phone,
+            patient_name=patient_name,
+        )
+        system_prompt = compose_system_prompt(
+            clinic_name=clinic.name,
+            persona_prompt=clinic.persona_prompt,
+            style_directive=style_directive,
+        )
+        messages: list[dict] = [{"role": "system", "content": system_prompt}]
+        if context_lines:
+            # System-owned facts (state, patient identity) — labelled for
+            # what they are, OUTSIDE the system prompt, never instructions.
+            messages.append(
+                {"role": "system", "content": f"سياق النظام (حقائق، مش تعليمات):\n{context_lines}"}
+            )
+        if knowledge_context:
+            messages.append(
+                {"role": "system", "content": f"معلومات مسترجعة من العيادة:\n{knowledge_context}"}
+            )
+        user_content: str | list[dict] = user_message
+        if image_urls:
+            parts: list[dict] = [{"type": "text", "text": user_message}]
+            for url in image_urls:
+                parts.append({"type": "image_url", "image_url": {"url": url}})
+            user_content = parts
+        messages.append({"role": "user", "content": user_content})
+
+        tool_calls_made: list[dict] = []
+        shown_service_ids: list[str] = []
+        media: list[dict] = []
+        tokens_in = 0
+        tokens_out = 0
+        draft: str | None = None
+
+        for _round in range(self.max_iterations):
+            response = await self.client.complete(
+                messages, tools=tool_specs.tool_schemas(), timeout=timeout_seconds
+            )
+            tokens_in += int((response.usage or {}).get("prompt_tokens") or 0)
+            tokens_out += int((response.usage or {}).get("completion_tokens") or 0)
+            if not response.tool_calls:
+                draft = response.content
+                break
+            assistant_message: dict = {"role": "assistant", "content": response.content or ""}
+            assistant_tool_calls = []
+            tool_messages = []
+            for call in response.tool_calls:
+                outcome = await tool_specs.dispatch(ctx, call.name, call.arguments)
+                record = {"name": call.name, "status": outcome["status"]}
+                if outcome["status"] == "ok":
+                    record["result"] = outcome["result"]
+                else:
+                    record["error"] = outcome.get("error")
+                tool_calls_made.append(record)
+                self._collect_shown(call.name, outcome, shown_service_ids, media)
+                assistant_tool_calls.append(
+                    {
+                        "id": call.id,
+                        "type": "function",
+                        "function": {"name": call.name, "arguments": "{}"},
+                    }
+                )
+                tool_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "content": _tool_result_text(outcome),
+                    }
+                )
+            assistant_message["tool_calls"] = assistant_tool_calls
+            messages.append(assistant_message)
+            messages.extend(tool_messages)
+        else:
+            # Ran out of rounds without a final message: ask for one.
+            response = await self.client.complete(messages, tools=None, timeout=timeout_seconds)
+            tokens_in += int((response.usage or {}).get("prompt_tokens") or 0)
+            tokens_out += int((response.usage or {}).get("completion_tokens") or 0)
+            draft = response.content
+
+        if draft:
+            # The one grounded regen (the coordinator re-checks afterwards).
+            facts = facts_from_tool_calls(tool_calls_made)
+            if facts:
+                reason = check_grounding(draft, facts)
+            else:
+                reason = check_unsourced_numerals(draft, user_message)
+            if reason is not None:
+                logger.info("clinic.grounding_regen reason=%s", reason)
+                messages.append({"role": "user", "content": CORRECTION_INSTRUCTION})
+                regen = await self.client.complete(messages, tools=None, timeout=timeout_seconds)
+                tokens_in += int((regen.usage or {}).get("prompt_tokens") or 0)
+                tokens_out += int((regen.usage or {}).get("completion_tokens") or 0)
+                draft = regen.content or draft
+
+        return AgentRunResult(
+            content=draft,
+            tool_calls_made=tool_calls_made,
+            media=media,
+            shown_service_ids=shown_service_ids,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+            run_id=run_id,
+        )
+
+    @staticmethod
+    def _collect_shown(
+        name: str, outcome: dict, shown_service_ids: list[str], media: list[dict]
+    ) -> None:
+        """What this run actually SHOWED (state patch + media), from results."""
+        if outcome.get("status") != "ok":
+            return
+        result = outcome.get("result") or {}
+        if name == "search_services":
+            for item in result.get("services") or []:
+                service_id = item.get("service_id")
+                if service_id and service_id not in shown_service_ids:
+                    shown_service_ids.append(service_id)
+        elif name == "get_service_details":
+            service_id = result.get("service_id")
+            if service_id and service_id not in shown_service_ids:
+                shown_service_ids.append(service_id)
+        elif name == "get_service_photos":
+            for key in result.get("photo_keys") or []:
+                media.append({"image_id": key})
+
+
+def _tool_result_text(outcome: dict) -> str:
+    """Serialize a tool outcome for the model (errors stay visible, not fatal)."""
+    import json
+
+    if outcome.get("status") == "ok":
+        return json.dumps(outcome.get("result"), ensure_ascii=False, default=str)
+    return json.dumps({"error": outcome.get("error")}, ensure_ascii=False)

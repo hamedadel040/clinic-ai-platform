@@ -1,0 +1,60 @@
+"""Identity models — local shim of the platform's ``app.modules.identity.models``.
+
+Minimal tables the copied inbox code reads: ``tenants`` (lifecycle
+state, checked by the SSE stream auth), ``users`` (active flag +
+``auth_version``, checked by the same), and ``tenant_users``
+(membership, checked by stream auth and the assign route).
+
+DEV AUTH WARNING: this assembly has no real login flow. ``deps.py``
+builds a ``TenantContext`` from request headers; these tables are only
+consulted by the stream auth path and the membership check in the
+assign route. Production must restore the platform's identity service.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+
+from sqlalchemy import Boolean, DateTime, Integer, String, UniqueConstraint
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.db import Base
+from app.core.model_kit import TimestampMixin
+
+
+class Tenant(TimestampMixin, Base):
+    """A workspace/tenant. ``lifecycle_state`` gates API use (see ``deps``)."""
+
+    __tablename__ = "tenants"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    lifecycle_state: Mapped[str] = mapped_column(String(31), nullable=False, default="active")
+
+
+class User(TimestampMixin, Base):
+    """A staff user (global, not tenant-scoped)."""
+
+    __tablename__ = "users"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    email: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    auth_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class TenantUser(Base):
+    """Membership of a user in a tenant."""
+
+    __tablename__ = "tenant_users"
+    __table_args__ = (UniqueConstraint("tenant_id", "user_id", name="uq_tenant_users_tenant_user"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
+    role_code: Mapped[str | None] = mapped_column(String(63), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )

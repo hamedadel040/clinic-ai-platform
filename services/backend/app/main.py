@@ -1,0 +1,302 @@
+"""Clinic platform backend — FastAPI app.
+
+Hosts two things:
+
+1. The unified inbox module (``app.modules.conversations`` — verbatim
+   copy from repo ``7ari9aa-bot/system-sales``), mounted at the root:
+   staff inbox + SSE stream + social + pages + WhatsApp flows, channel
+   webhooks, public webchat, and message templates.
+2. The clinic agent (kind ``clinic`` — ``app.modules.ai.agents.clinic``):
+   one-turn chat endpoint ``POST /agent/clinic/chat``.
+
+Auth here is DEV-ONLY (headers, see ``app/modules/identity/deps.py``).
+Do not expose this service publicly as-is.
+"""
+
+from __future__ import annotations
+
+import uuid
+from pathlib import Path
+
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+from app.core.config import get_settings
+from app.core.errors import (
+    ConflictError,
+    DomainError,
+    ExternalProviderError,
+    InvalidCursorError,
+    NotFoundError,
+    PermissionDeniedError,
+    StorageUnavailableError,
+    ValidationError,
+)
+
+# Import every model module so Base.metadata knows all tables before
+# init_db() runs. (Importing the inbox router also pulls most of these
+# in; the explicit list is what create_all depends on.)
+import app.core.audit  # noqa: F401
+import app.core.events.writer  # noqa: F401
+import app.modules.ai.agents.clinic.models  # noqa: F401
+import app.modules.ai.handover  # noqa: F401
+import app.modules.conversations.models  # noqa: F401
+import app.modules.customers.models  # noqa: F401
+import app.modules.identity.models  # noqa: F401
+import app.modules.operations.models  # noqa: F401
+import app.modules.platform.models  # noqa: F401
+
+from app.core.db import SessionLocal, init_db
+from app.modules.conversations.router import (
+    public_router,
+    router as inbox_router,
+    templates_router,
+    webhook_router,
+)
+
+app = FastAPI(title="Clinic Platform Backend", version="0.1.0")
+
+
+# ---------------------------------------------------------------- errors
+
+
+def _domain_status(exc: DomainError) -> int:
+    if isinstance(exc, NotFoundError):
+        return 404
+    if isinstance(exc, PermissionDeniedError):
+        return 403
+    if isinstance(exc, ConflictError):
+        return 409
+    if isinstance(exc, (ValidationError, InvalidCursorError)):
+        return 422
+    if isinstance(exc, ExternalProviderError):
+        return 502
+    if isinstance(exc, StorageUnavailableError):
+        return 503
+    return 400
+
+
+@app.exception_handler(DomainError)
+async def _domain_error_handler(request: Request, exc: DomainError):
+    return JSONResponse(
+        status_code=_domain_status(exc),
+        content={"detail": exc.message, "code": exc.code, "details": exc.details},
+    )
+
+
+# ---------------------------------------------------------------- startup
+
+
+@app.on_event("startup")
+async def _startup() -> None:
+    if get_settings().auto_create_tables:
+        await init_db()
+
+
+# ---------------------------------------------------------------- inbox
+
+
+app.include_router(inbox_router)
+app.include_router(webhook_router)
+app.include_router(public_router)
+app.include_router(templates_router)
+
+
+@app.get("/health")
+async def health() -> dict:
+    """Liveness probe. (Readiness — DB + provider credentials — is not checked.)"""
+    return {"status": "ok"}
+
+
+@app.get("/files/{key:path}")
+async def serve_file(key: str):
+    """Serve a locally stored media object (dev replacement for signed URLs)."""
+    from app.core.storage import get_storage
+
+    storage = get_storage()
+    try:
+        path = storage._path_for(key)
+    except StorageUnavailableError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if not path.exists() or not path.is_file():
+        raise HTTPException(status_code=404, detail="file not found")
+    return FileResponse(path)
+
+
+# ---------------------------------------------------------------- clinic agent
+
+
+class ChatAttachment(BaseModel):
+    mime_type: str | None = None
+    storage_key: str | None = None
+
+
+class ChatRequest(BaseModel):
+    """One clinic-agent turn. Runs the turn; does NOT persist messages.
+
+    Message persistence (inbound + reply rows in the inbox) is the
+    webhook/hook's job — this endpoint only runs the agent turn and
+    returns what it decided, so a caller can test the agent without a
+    channel attached.
+    """
+
+    tenant_id: str | None = None
+    conversation_id: str | None = None
+    patient_phone: str = Field(min_length=3, max_length=31)
+    patient_name: str | None = None
+    channel: str = "whatsapp"
+    text: str | None = None
+    content_type: str | None = None
+    attachments: list[ChatAttachment] = Field(default_factory=list)
+    transcript: str | None = None
+    image_urls: dict[str, str] = Field(default_factory=dict)
+
+
+class ChatResponse(BaseModel):
+    reply: str | None
+    media: list[dict] = Field(default_factory=list)
+    grounding: str = "skipped_no_facts"
+    blocked_reason: str | None = None
+    handed_over: bool = False
+    handover_reason: str | None = None
+    state_version: int = 0
+    tool_calls: list[dict] = Field(default_factory=list)
+    tokens_in: int = 0
+    tokens_out: int = 0
+
+
+@app.get("/agent/clinic/tools")
+async def clinic_tools() -> dict:
+    """The clinic agent's closed tool vocabulary (names only)."""
+    from app.modules.ai.agents.clinic.definition import CLINIC_TOOLS
+
+    return {"tools": list(CLINIC_TOOLS)}
+
+
+@app.post("/agent/clinic/chat", response_model=ChatResponse)
+async def clinic_chat(
+    body: ChatRequest,
+    x_tenant_id: str | None = Header(default=None),
+) -> ChatResponse:
+    """Run one clinic-agent turn for a patient message."""
+    from app.modules.ai.agents.clinic.models import Clinic
+    from app.modules.ai.agents.clinic.turn import TurnInput, run_clinic_turn
+    from app.modules.ai.handover import request_human_takeover
+    from app.modules.conversations.service import ConversationService
+    from app.modules.customers.service import CustomerService
+    from sqlalchemy import select
+
+    tenant_id = uuid.UUID(body.tenant_id or x_tenant_id or get_settings().default_tenant_id)
+    conversation_id = uuid.UUID(body.conversation_id) if body.conversation_id else uuid.uuid4()
+
+    async with SessionLocal() as session:
+        clinic = (
+            await session.execute(select(Clinic).where(Clinic.tenant_id == tenant_id))
+        ).scalar_one_or_none()
+        if clinic is None:
+            raise HTTPException(
+                status_code=404,
+                detail="no clinic configured for this tenant — seed one first (see README)",
+            )
+
+        # The conversation row the agent state is keyed by (created on
+        # first contact; the patient identity is the phone, server-bound).
+        customer = await CustomerService.get_or_create_by_identity(
+            session,
+            tenant_id,
+            channel=body.channel,
+            external_id=body.patient_phone,
+            name=body.patient_name,
+        )
+        conversation = await ConversationService.get_or_create(
+            session, tenant_id, customer_id=customer.id, channel=body.channel
+        )
+        conversation_id = conversation.id
+
+        agent_id = uuid.uuid5(uuid.NAMESPACE_DNS, f"clinic-agent:{tenant_id}")
+        outcome = await run_clinic_turn(
+            session,
+            TurnInput(
+                tenant_id=tenant_id,
+                conversation_id=conversation_id,
+                agent_id=agent_id,
+                patient_phone=body.patient_phone,
+                patient_name=body.patient_name,
+                body=body.text,
+                content_type=body.content_type,
+                attachments=[(a.mime_type or "", a.storage_key) for a in body.attachments],
+                transcript=body.transcript,
+                image_urls=dict(body.image_urls),
+                channel=body.channel,
+                clinic_timezone=clinic.timezone,
+            ),
+        )
+
+        handed_over = False
+        handover_reason = None
+        if outcome.blocked_reason == "model_not_configured":
+            await session.rollback()
+            raise HTTPException(
+                status_code=503,
+                detail="no LLM model client configured — set LLM_BASE_URL, LLM_API_KEY and LLM_MODEL",
+            )
+        if outcome.handover_reason is not None:
+            # Policy-level exits (sensitive/clinical image, grounding
+            # failure): the patient hears the fixed ack (or nothing, on
+            # grounding failure) and a human takes the thread.
+            reason = outcome.handover_reason
+            if reason == "policy":
+                reason = "complex_problem"
+            await request_human_takeover(
+                session,
+                tenant_id,
+                conversation_id=conversation_id,
+                reason=reason,
+                note=outcome.handover_note,
+            )
+            handed_over = True
+            handover_reason = reason
+        await session.commit()
+
+        return ChatResponse(
+            reply=outcome.reply,
+            media=outcome.media,
+            grounding=outcome.grounding,
+            blocked_reason=outcome.blocked_reason,
+            handed_over=handed_over,
+            handover_reason=handover_reason,
+            state_version=outcome.state_version,
+            tool_calls=[
+                {"name": call.get("name"), "status": call.get("status")}
+                for call in outcome.tool_calls_made
+            ],
+            tokens_in=outcome.tokens_in,
+            tokens_out=outcome.tokens_out,
+        )
+
+
+# ---------------------------------------------------------------- dev helpers
+
+
+class DevTokenRequest(BaseModel):
+    user_id: str | None = None
+    tenant_id: str | None = None
+    role: str | None = "owner"
+
+
+@app.post("/auth/dev-token")
+async def dev_token(body: DevTokenRequest) -> dict:
+    """Mint a staff access token. DEV ONLY — 404 unless DEV_MODE=true."""
+    if not get_settings().dev_mode:
+        raise HTTPException(status_code=404, detail="not found")
+    from app.core.security import create_access_token
+
+    user_id = uuid.UUID(body.user_id) if body.user_id else uuid.uuid4()
+    tenant_id = uuid.UUID(body.tenant_id or get_settings().default_tenant_id)
+    return {
+        "access_token": create_access_token(user_id, tenant_id, role=body.role),
+        "token_type": "bearer",
+        "user_id": str(user_id),
+        "tenant_id": str(tenant_id),
+    }

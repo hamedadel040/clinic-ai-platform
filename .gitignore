@@ -1,0 +1,20 @@
+# Dependencies and build output
+node_modules/
+dist/
+.tanstack/
+.wrangler/
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Local env and data (never commit)
+.env
+.env.*
+!.env.example
+services/backend/var/
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/

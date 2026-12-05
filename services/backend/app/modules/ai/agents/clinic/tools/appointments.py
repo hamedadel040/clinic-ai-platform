@@ -1,0 +1,753 @@
+"""Appointment tools: slots, booking, cancel, reschedule, requests, waitlist.
+
+The clinic agent's mutations (AGENT-CLINIC-PLAN.md §2): booking is the
+one mutation this agent is allowed, unlike the store agent. Every other
+rule from the store discipline still applies — the server computes the
+facts, the model only repeats them:
+
+* Slot availability is computed SERVER-SIDE from working hours +
+  per-doctor hours/days off + existing appointments. Status vocabulary:
+  متاح / محجوز / أقرب بديل. The model never derives scarcity itself.
+* ``book_appointment`` uses the service's ``duration_minutes`` (never a
+  hard-coded 30).
+* Dates/times reach the model as ready-phrased labels with Western
+  digits (``_slot_label``) — ISO dates are not quotable facts.
+* Cancel/reschedule look the appointment up BY PHONE (the conversation's
+  identity). The patient is never asked for an appointment number.
+* A booking REQUEST (no live slots) is never presented as a confirmed
+  appointment.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+from pydantic import Field
+from sqlalchemy import select
+
+from app.core.errors import DomainError, NotFoundError
+from app.modules.ai.agents.clinic.models import (
+    Appointment,
+    ClinicService,
+    Doctor,
+    WaitlistEntry,
+)
+from app.modules.ai.agents.clinic.tools._shared import (
+    _StrictArgs,
+    _money,
+    ToolContext,
+    as_utc_aware,
+    format_date_label,
+    format_datetime_label,
+)
+
+_ARABIC_RELATIVE_DAYS = {
+    "today": 0,
+    "tomorrow": 1,
+    "النهارده": 0,
+    "اليوم": 0,
+    "بكره": 1,
+    "بكرة": 1,
+    "غدا": 1,
+    "غداً": 1,
+}
+
+# Slot vocabulary the model quotes (server-computed, never model-derived).
+SLOT_AVAILABLE = "متاح"
+
+
+def _clinic_now(ctx: ToolContext) -> datetime:
+    """Now in the clinic's timezone (weekday/slots are the clinic's, not UTC's)."""
+    try:
+        tz = ZoneInfo(ctx.clinic.timezone or "Asia/Riyadh")
+    except Exception:
+        tz = ZoneInfo("Asia/Riyadh")
+    return datetime.now(tz)
+
+
+def _parse_day(value: str, *, now: datetime) -> date:
+    """Parse a day: ISO date, or a relative word (today/tomorrow/بكره...)."""
+    raw = (value or "").strip().lower()
+    if raw in _ARABIC_RELATIVE_DAYS:
+        return (now + timedelta(days=_ARABIC_RELATIVE_DAYS[raw])).date()
+    try:
+        return date.fromisoformat(raw)
+    except ValueError as exc:
+        raise DomainError(f"date not understood: {value!r} (use YYYY-MM-DD)") from exc
+
+
+def _parse_starts_at(value: str, *, now: datetime) -> datetime:
+    """Parse an ISO datetime (with timezone) into an aware datetime."""
+    raw = (value or "").strip()
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise DomainError(f"starts_at not understood: {value!r} (use ISO datetime)") from exc
+    if parsed.tzinfo is None:
+        try:
+            tz = ZoneInfo(now.tzinfo.key if hasattr(now.tzinfo, "key") else "Asia/Riyadh")
+        except Exception:
+            tz = ZoneInfo("Asia/Riyadh")
+        parsed = parsed.replace(tzinfo=tz)
+    return parsed
+
+
+def _hours_for_day(hours: list, day: date) -> tuple[time, time] | None:
+    """(open, close) for a weekday from a working-hours list, or None if closed."""
+    for entry in hours or []:
+        if int(entry.get("weekday", -1)) == day.weekday():
+            try:
+                open_at = time.fromisoformat(str(entry["open"]))
+                close_at = time.fromisoformat(str(entry["close"]))
+            except (KeyError, ValueError):
+                return None
+            return open_at, close_at
+    return None
+
+
+async def _load_doctors(ctx: ToolContext) -> list[Doctor]:
+    rows = (
+        await ctx.session.execute(
+            select(Doctor).where(
+                Doctor.tenant_id == ctx.tenant_id,
+                Doctor.clinic_id == ctx.clinic.id,
+                Doctor.is_active.is_(True),
+            )
+        )
+    ).scalars().all()
+    return list(rows)
+
+
+async def _busy_intervals(
+    ctx: ToolContext, *, day: date, doctor_id: uuid.UUID | None
+) -> list[tuple[datetime, datetime]]:
+    """Confirmed/requested appointments occupying ``day`` (optionally one doctor)."""
+    day_start = datetime.combine(day, time.min, tzinfo=UTC)
+    day_end = datetime.combine(day, time.max, tzinfo=UTC)
+    query = select(Appointment).where(
+        Appointment.tenant_id == ctx.tenant_id,
+        Appointment.clinic_id == ctx.clinic.id,
+        Appointment.status.in_(("confirmed", "requested")),
+        Appointment.starts_at.is_not(None),
+        Appointment.starts_at >= day_start,
+        Appointment.starts_at <= day_end,
+    )
+    if doctor_id is not None:
+        query = query.where(Appointment.doctor_id == doctor_id)
+    rows = (await ctx.session.execute(query)).scalars().all()
+    return [
+        (as_utc_aware(r.starts_at), as_utc_aware(r.ends_at))
+        for r in rows
+        if r.starts_at and r.ends_at
+    ]
+
+
+def _slot_free(starts: datetime, ends: datetime, busy: list[tuple[datetime, datetime]]) -> bool:
+    return all(not (starts < busy_end and ends > busy_start) for busy_start, busy_end in busy)
+
+
+async def _free_slots_for_day(
+    ctx: ToolContext,
+    *,
+    day: date,
+    duration_minutes: int,
+    doctor: Doctor | None,
+    doctors: list[Doctor],
+    limit: int = 8,
+) -> list[dict]:
+    """Free slots for one day, earliest first (labels ready to quote)."""
+    now = _clinic_now(ctx)
+    tz = now.tzinfo
+    slots: list[dict] = []
+    candidates = [doctor] if doctor is not None else doctors
+    for candidate in candidates:
+        if day.isoformat() in (candidate.days_off or []):
+            continue
+        hours = _hours_for_day(candidate.working_hours or [], day) or _hours_for_day(
+            ctx.clinic.working_hours or [], day
+        )
+        if hours is None:
+            continue
+        open_at, close_at = hours
+        busy = await _busy_intervals(ctx, day=day, doctor_id=candidate.id)
+        cursor = datetime.combine(day, open_at, tzinfo=tz)
+        close = datetime.combine(day, close_at, tzinfo=tz)
+        step = timedelta(minutes=duration_minutes)
+        while cursor + step <= close and len(slots) < limit:
+            ends = cursor + step
+            if ends > now and _slot_free(cursor, ends, busy):
+                slots.append(
+                    {
+                        "starts_at": cursor.astimezone(UTC).isoformat(),
+                        "label": format_datetime_label(cursor),
+                        "doctor_id": str(candidate.id),
+                        "doctor_name": candidate.name,
+                        "status": SLOT_AVAILABLE,
+                    }
+                )
+            cursor += step
+        if len(slots) >= limit:
+            break
+    slots.sort(key=lambda s: s["starts_at"])
+    return slots[:limit]
+
+
+def _appointment_view(ctx: ToolContext, appt: Appointment) -> dict:
+    """One appointment as tool facts (labels, never raw ISO, for the model)."""
+    starts_at = as_utc_aware(appt.starts_at)
+    view: dict = {
+        "appointment_id": str(appt.id),
+        "service_name": appt.service_name,
+        "doctor_name": appt.doctor_name,
+        "status": appt.status,
+    }
+    if starts_at is not None:
+        view["starts_at"] = starts_at.isoformat()
+        view["label"] = format_datetime_label(starts_at)
+    elif appt.preferred_time:
+        view["preferred_time"] = appt.preferred_time
+    if ctx.show_prices and appt.price is not None:
+        view["price"] = _money(appt.price)
+        view["currency"] = ctx.clinic.currency
+    return view
+
+
+# ---------------------------------------------------------------- slots
+
+
+class GetFreeSlotsArgs(_StrictArgs):
+    """Free slots for a day (or the next days with slots)."""
+
+    date: str | None = Field(default=None, description="YYYY-MM-DD, today, tomorrow, بكره...")
+    doctor_id: str | None = Field(default=None)
+    service_id: str | None = Field(default=None, description="Duration comes from the service")
+    days: int = Field(default=1, ge=1, le=3)
+
+
+async def _get_free_slots(
+    ctx: ToolContext,
+    *,
+    date: str | None = None,
+    doctor_id: str | None = None,
+    service_id: str | None = None,
+    days: int = 1,
+) -> dict:
+    """Real free slots for a day, or the next days that have slots."""
+    now = _clinic_now(ctx)
+    start_day = _parse_day(date, now=now) if date else now.date()
+    duration = 30
+    service_name = None
+    if service_id:
+        try:
+            service = (
+                await ctx.session.execute(
+                    select(ClinicService).where(
+                        ClinicService.tenant_id == ctx.tenant_id,
+                        ClinicService.id == uuid.UUID(service_id),
+                    )
+                )
+            ).scalar_one_or_none()
+        except ValueError as exc:
+            raise DomainError("service_id is not a valid uuid") from exc
+        if service is not None:
+            duration = service.duration_minutes
+            service_name = service.name
+    doctor = None
+    doctors = await _load_doctors(ctx)
+    if doctor_id:
+        try:
+            doctor_uuid = uuid.UUID(doctor_id)
+        except ValueError as exc:
+            raise DomainError("doctor_id is not a valid uuid") from exc
+        doctor = next((d for d in doctors if d.id == doctor_uuid), None)
+        if doctor is None:
+            raise NotFoundError("doctor not found")
+
+    days_out: list[dict] = []
+    for offset in range(days):
+        day = start_day + timedelta(days=offset)
+        slots = await _free_slots_for_day(
+            ctx, day=day, duration_minutes=duration, doctor=doctor, doctors=doctors
+        )
+        if slots:
+            days_out.append(
+                {
+                    "date": day.isoformat(),
+                    "label": format_date_label(day),
+                    "slots": slots,
+                }
+            )
+    result: dict = {"days": days_out}
+    if service_name:
+        result["service_name"] = service_name
+    if not days_out:
+        result["note"] = "مفيش مواعيد متاحة في الأيام دي — اعرض طلب حجز أو قائمة الانتظار."
+    return result
+
+
+# ---------------------------------------------------------------- booking
+
+
+class BookAppointmentArgs(_StrictArgs):
+    """Book a confirmed appointment. Collect name+service+time first."""
+
+    patient_name: str = Field(min_length=1, max_length=255)
+    service_id: str = Field(min_length=1, max_length=64)
+    starts_at: str = Field(min_length=1, description="ISO datetime of the slot")
+    doctor_id: str | None = Field(default=None)
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+async def _slot_taken(
+    ctx: ToolContext,
+    starts: datetime,
+    ends: datetime,
+    service: ClinicService,
+    doctor: Doctor | None,
+    doctors: list[Doctor],
+) -> dict:
+    """Slot-taken outcome with the alternatives the tool computed (never invented)."""
+    alternatives = await _free_slots_for_day(
+        ctx, day=starts.date(), duration_minutes=service.duration_minutes, doctor=doctor, doctors=doctors
+    )
+    if not alternatives:
+        next_days = await _get_free_slots(
+            ctx, date=starts.date().isoformat(), service_id=str(service.id), days=3
+        )
+        alternatives = [s for d in next_days["days"] for s in d["slots"]][:8]
+    return {
+        "status": "slot_taken",
+        "reason": "taken",
+        "alternatives": alternatives,
+        "note": "الوقت ده محجوز — البدائل المتاحة هي دي بس.",
+    }
+
+
+async def _book_appointment(
+    ctx: ToolContext,
+    *,
+    patient_name: str,
+    service_id: str,
+    starts_at: str,
+    doctor_id: str | None = None,
+    notes: str | None = None,
+) -> dict:
+    """Book after an availability check; alternatives when the slot is taken."""
+    from app.modules.ai.agents.clinic.jobs import enqueue_booking_confirmation
+    from app.modules.ai.agents.clinic.state import set_last_appointment, set_pending_booking
+
+    try:
+        service_uuid = uuid.UUID(service_id)
+    except ValueError as exc:
+        raise DomainError("service_id is not a valid uuid") from exc
+    service = (
+        await ctx.session.execute(
+            select(ClinicService).where(
+                ClinicService.tenant_id == ctx.tenant_id,
+                ClinicService.clinic_id == ctx.clinic.id,
+                ClinicService.id == service_uuid,
+            )
+        )
+    ).scalar_one_or_none()
+    if service is None or not service.is_active:
+        raise NotFoundError("service not found")
+
+    now = _clinic_now(ctx)
+    starts = _parse_starts_at(starts_at, now=now)
+    ends = starts + timedelta(minutes=service.duration_minutes)
+    if starts <= now:
+        return {"status": "slot_taken", "reason": "past", "note": "الوقت ده عدى — اختار وقت تاني."}
+
+    doctors = await _load_doctors(ctx)
+    doctor = None
+    if doctor_id:
+        try:
+            doctor_uuid = uuid.UUID(doctor_id)
+        except ValueError as exc:
+            raise DomainError("doctor_id is not a valid uuid") from exc
+        doctor = next((d for d in doctors if d.id == doctor_uuid), None)
+        if doctor is None:
+            raise NotFoundError("doctor not found")
+        busy = await _busy_intervals(ctx, day=starts.date(), doctor_id=doctor.id)
+        if not _slot_free(starts, ends, busy):
+            return await _slot_taken(ctx, starts, ends, service, doctor, doctors)
+        chosen = doctor
+    else:
+        # No doctor requested: take the first doctor actually free then.
+        chosen = None
+        for candidate in doctors:
+            candidate_busy = await _busy_intervals(ctx, day=starts.date(), doctor_id=candidate.id)
+            if _slot_free(starts, ends, candidate_busy):
+                chosen = candidate
+                break
+        if chosen is None:
+            return await _slot_taken(ctx, starts, ends, service, None, doctors)
+
+    appt = Appointment(
+        tenant_id=ctx.tenant_id,
+        clinic_id=ctx.clinic.id,
+        patient_phone=ctx.patient_phone,
+        patient_name=patient_name,
+        doctor_id=chosen.id,
+        doctor_name=chosen.name,
+        service_id=service.id,
+        service_name=service.name,
+        price=service.price if ctx.show_prices else None,
+        starts_at=starts,
+        ends_at=ends,
+        status="confirmed",
+        source="agent",
+        notes=notes,
+        conversation_id=ctx.conversation_id,
+    )
+    ctx.session.add(appt)
+    await ctx.session.flush()
+    await set_last_appointment(ctx.session, ctx.tenant_id, ctx.conversation_id, appt.id)
+    await set_pending_booking(ctx.session, ctx.tenant_id, ctx.conversation_id, None)
+    await enqueue_booking_confirmation(ctx.session, ctx, appt)
+
+    view = _appointment_view(ctx, appt)
+    view["status"] = "confirmed"
+    return view
+
+
+# ---------------------------------------------------------------- my appointments
+
+
+class GetMyAppointmentsArgs(_StrictArgs):
+    """The patient's appointments, by the phone bound to the conversation."""
+
+    upcoming_only: bool = Field(default=False)
+
+
+async def _get_my_appointments(ctx: ToolContext, *, upcoming_only: bool = False) -> dict:
+    """Upcoming + past appointments for this phone — never anyone else's."""
+    now = datetime.now(UTC)
+    rows = (
+        await ctx.session.execute(
+            select(Appointment)
+            .where(
+                Appointment.tenant_id == ctx.tenant_id,
+                Appointment.clinic_id == ctx.clinic.id,
+                Appointment.patient_phone == ctx.patient_phone,
+            )
+            .order_by(Appointment.starts_at.asc().nullslast())
+        )
+    ).scalars().all()
+    upcoming = [
+        _appointment_view(ctx, a)
+        for a in rows
+        if a.status in ("confirmed", "requested")
+        and (a.starts_at is None or as_utc_aware(a.starts_at) >= now)
+    ]
+    past = [
+        _appointment_view(ctx, a)
+        for a in rows
+        if a.status in ("completed", "cancelled", "no_show")
+        or (a.starts_at is not None and as_utc_aware(a.starts_at) < now and a.status == "confirmed")
+    ][:5]
+    result: dict = {"upcoming": upcoming, "total_upcoming": len(upcoming)}
+    if not upcoming_only:
+        result["past"] = past
+    if not upcoming:
+        result["note"] = "مفيش مواعيد جاية على الرقم ده."
+    return result
+
+
+async def _resolve_appointment(
+    ctx: ToolContext, appointment_id: str | None
+) -> Appointment | dict:
+    """Resolve one appointment by id, last-in-focus, or the only upcoming one.
+
+    Returns the row, or a dict asking the patient which appointment (the
+    model then asks one clarification question — never guesses).
+    """
+    target_id: uuid.UUID | None = None
+    if appointment_id:
+        try:
+            target_id = uuid.UUID(appointment_id)
+        except ValueError as exc:
+            raise DomainError("appointment_id is not a valid uuid") from exc
+    if target_id is None:
+        from app.modules.ai.agents.clinic.state import load_state
+
+        state = await load_state(ctx.session, ctx.tenant_id, ctx.conversation_id)
+        if state is not None and state.last_appointment_id is not None:
+            target_id = state.last_appointment_id
+    if target_id is not None:
+        row = (
+            await ctx.session.execute(
+                select(Appointment).where(
+                    Appointment.tenant_id == ctx.tenant_id,
+                    Appointment.id == target_id,
+                    Appointment.patient_phone == ctx.patient_phone,
+                )
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            raise NotFoundError("appointment not found")
+        return row
+    mine = await _get_my_appointments(ctx, upcoming_only=True)
+    upcoming = mine["upcoming"]
+    if len(upcoming) == 1:
+        row = (
+            await ctx.session.execute(
+                select(Appointment).where(
+                    Appointment.tenant_id == ctx.tenant_id,
+                    Appointment.id == uuid.UUID(upcoming[0]["appointment_id"]),
+                )
+            )
+        ).scalar_one_or_none()
+        return row  # type: ignore[return-value]
+    return {
+        "status": "needs_choice",
+        "upcoming": upcoming,
+        "note": "فيه أكتر من معاد — اسأل المريض أنهو واحد.",
+    }
+
+
+# ---------------------------------------------------------------- cancel / reschedule
+
+
+class CancelAppointmentArgs(_StrictArgs):
+    """Cancel the patient's appointment (looked up by phone)."""
+
+    appointment_id: str | None = Field(default=None)
+
+
+async def _cancel_appointment(ctx: ToolContext, *, appointment_id: str | None = None) -> dict:
+    """Cancel, free the slot, and surface the first waiting patient."""
+    from app.modules.ai.agents.clinic.state import set_last_appointment
+
+    resolved = await _resolve_appointment(ctx, appointment_id)
+    if isinstance(resolved, dict):
+        return resolved
+    if resolved.status == "cancelled":
+        return {"status": "already_cancelled", **_appointment_view(ctx, resolved)}
+    if resolved.status not in ("confirmed", "requested"):
+        return {
+            "status": "cannot_cancel",
+            "reason": resolved.status,
+            **_appointment_view(ctx, resolved),
+        }
+    resolved.status = "cancelled"
+    await set_last_appointment(ctx.session, ctx.tenant_id, ctx.conversation_id, resolved.id)
+    # Waitlist: the freed slot goes to the first waiting patient for the
+    # same service/doctor. This tool only surfaces them — offering the slot
+    # is a worker's job (see jobs.py).
+    waiting = (
+        await ctx.session.execute(
+            select(WaitlistEntry)
+            .where(
+                WaitlistEntry.tenant_id == ctx.tenant_id,
+                WaitlistEntry.clinic_id == ctx.clinic.id,
+                WaitlistEntry.status == "waiting",
+                WaitlistEntry.service_id == resolved.service_id,
+            )
+            .order_by(WaitlistEntry.created_at.asc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    view = _appointment_view(ctx, resolved)
+    view["status"] = "cancelled"
+    if waiting is not None:
+        view["waitlist_next"] = {
+            "patient_phone": waiting.patient_phone,
+            "patient_name": waiting.patient_name,
+        }
+    return view
+
+
+class RescheduleAppointmentArgs(_StrictArgs):
+    """Move the patient's appointment to a new free slot."""
+
+    new_starts_at: str = Field(min_length=1, description="ISO datetime of the new slot")
+    appointment_id: str | None = Field(default=None)
+
+
+async def _reschedule_appointment(
+    ctx: ToolContext, *, new_starts_at: str, appointment_id: str | None = None
+) -> dict:
+    """Reschedule after checking the new slot is free first."""
+    from app.modules.ai.agents.clinic.state import set_last_appointment
+
+    resolved = await _resolve_appointment(ctx, appointment_id)
+    if isinstance(resolved, dict):
+        return resolved
+    if resolved.status not in ("confirmed", "requested"):
+        return {
+            "status": "cannot_reschedule",
+            "reason": resolved.status,
+            **_appointment_view(ctx, resolved),
+        }
+    now = _clinic_now(ctx)
+    new_start = _parse_starts_at(new_starts_at, now=now)
+    duration = 30
+    if resolved.service_id is not None:
+        service = (
+            await ctx.session.execute(
+                select(ClinicService).where(ClinicService.id == resolved.service_id)
+            )
+        ).scalar_one_or_none()
+        if service is not None:
+            duration = service.duration_minutes
+    new_end = new_start + timedelta(minutes=duration)
+    if new_start <= now:
+        return {"status": "slot_taken", "reason": "past", "note": "الوقت ده عدى — اختار وقت تاني."}
+    busy = await _busy_intervals(ctx, day=new_start.date(), doctor_id=resolved.doctor_id)
+    # The appointment itself occupies its old slot — exclude it.
+    old_start = as_utc_aware(resolved.starts_at)
+    busy = [(s, e) for s, e in busy if not (old_start and s == old_start)]
+    if not _slot_free(new_start, new_end, busy):
+        doctors = await _load_doctors(ctx)
+        doctor = next((d for d in doctors if d.id == resolved.doctor_id), None)
+        alternatives = await _free_slots_for_day(
+            ctx, day=new_start.date(), duration_minutes=duration, doctor=doctor, doctors=doctors
+        )
+        return {
+            "status": "slot_taken",
+            "reason": "taken",
+            "alternatives": alternatives,
+            "note": "الوقت ده محجوز — البدائل المتاحة هي دي بس.",
+        }
+    resolved.starts_at = new_start
+    resolved.ends_at = new_end
+    resolved.status = "confirmed"
+    await set_last_appointment(ctx.session, ctx.tenant_id, ctx.conversation_id, resolved.id)
+    view = _appointment_view(ctx, resolved)
+    view["status"] = "rescheduled"
+    return view
+
+
+# ---------------------------------------------------------------- request / waitlist
+
+
+class SubmitBookingRequestArgs(_StrictArgs):
+    """Record a booking REQUEST (no live slots) — the team confirms it."""
+
+    patient_name: str = Field(min_length=1, max_length=255)
+    service_id: str = Field(min_length=1, max_length=64)
+    preferred_time: str | None = Field(default=None, max_length=500)
+    doctor_id: str | None = Field(default=None)
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+async def _submit_booking_request(
+    ctx: ToolContext,
+    *,
+    patient_name: str,
+    service_id: str,
+    preferred_time: str | None = None,
+    doctor_id: str | None = None,
+    notes: str | None = None,
+) -> dict:
+    """A request, not a confirmed appointment — the prompt must say so."""
+    try:
+        service_uuid = uuid.UUID(service_id)
+    except ValueError as exc:
+        raise DomainError("service_id is not a valid uuid") from exc
+    service = (
+        await ctx.session.execute(
+            select(ClinicService).where(
+                ClinicService.tenant_id == ctx.tenant_id,
+                ClinicService.clinic_id == ctx.clinic.id,
+                ClinicService.id == service_uuid,
+            )
+        )
+    ).scalar_one_or_none()
+    if service is None or not service.is_active:
+        raise NotFoundError("service not found")
+    doctor_name = None
+    if doctor_id:
+        try:
+            doctor = (
+                await ctx.session.execute(
+                    select(Doctor).where(
+                        Doctor.tenant_id == ctx.tenant_id, Doctor.id == uuid.UUID(doctor_id)
+                    )
+                )
+            ).scalar_one_or_none()
+        except ValueError as exc:
+            raise DomainError("doctor_id is not a valid uuid") from exc
+        doctor_name = doctor.name if doctor else None
+    appt = Appointment(
+        tenant_id=ctx.tenant_id,
+        clinic_id=ctx.clinic.id,
+        patient_phone=ctx.patient_phone,
+        patient_name=patient_name,
+        doctor_id=uuid.UUID(doctor_id) if doctor_id else None,
+        doctor_name=doctor_name,
+        service_id=service.id,
+        service_name=service.name,
+        price=service.price if ctx.show_prices else None,
+        starts_at=None,
+        ends_at=None,
+        status="requested",
+        source="agent",
+        notes=notes,
+        conversation_id=ctx.conversation_id,
+        preferred_time=preferred_time,
+    )
+    ctx.session.add(appt)
+    await ctx.session.flush()
+    view = _appointment_view(ctx, appt)
+    view["status"] = "requested"
+    view["note"] = "ده طلب حجز مش معاد مؤكد — الفريق هيأكد المعاد."
+    return view
+
+
+class JoinWaitlistArgs(_StrictArgs):
+    """Register the patient on the waitlist for a service/doctor."""
+
+    service_id: str | None = Field(default=None)
+    doctor_id: str | None = Field(default=None)
+    preferred_date: str | None = Field(default=None, description="YYYY-MM-DD")
+    patient_name: str | None = Field(default=None, max_length=255)
+
+
+async def _join_waitlist(
+    ctx: ToolContext,
+    *,
+    service_id: str | None = None,
+    doctor_id: str | None = None,
+    preferred_date: str | None = None,
+    patient_name: str | None = None,
+) -> dict:
+    """Register on the waitlist; ``slot.freed`` offers the slot on."""
+    preferred = None
+    if preferred_date:
+        try:
+            preferred = date.fromisoformat(preferred_date.strip())
+        except ValueError as exc:
+            raise DomainError("preferred_date must be YYYY-MM-DD") from exc
+    entry = WaitlistEntry(
+        tenant_id=ctx.tenant_id,
+        clinic_id=ctx.clinic.id,
+        patient_phone=ctx.patient_phone,
+        patient_name=patient_name or ctx.patient_name,
+        service_id=uuid.UUID(service_id) if service_id else None,
+        doctor_id=uuid.UUID(doctor_id) if doctor_id else None,
+        preferred_date=preferred,
+        status="waiting",
+    )
+    ctx.session.add(entry)
+    await ctx.session.flush()
+    ahead = (
+        await ctx.session.execute(
+            select(WaitlistEntry).where(
+                WaitlistEntry.tenant_id == ctx.tenant_id,
+                WaitlistEntry.clinic_id == ctx.clinic.id,
+                WaitlistEntry.status == "waiting",
+                WaitlistEntry.service_id == entry.service_id,
+                WaitlistEntry.created_at < entry.created_at,
+            )
+        )
+    ).scalars().all()
+    return {
+        "status": "waitlisted",
+        "waitlist_id": str(entry.id),
+        "position": len(ahead) + 1,
+        "note": "هنبلغك أول ما يفضى معاد مناسب.",
+    }

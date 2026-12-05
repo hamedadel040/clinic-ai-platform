@@ -1,0 +1,183 @@
+"""Helpers every clinic tool shares.
+
+Split of the store agent's ``tools/_shared.py`` (strict args, money,
+bound ids) plus the Arabic text machinery the store agent proved out
+(hamza folding, clitic stripping, word arms) and the date labels that
+keep ISO dates out of quotable facts.
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.errors import DomainError
+from app.modules.ai.agents.clinic.models import Clinic
+
+
+def _parse_bound_id(raw: object) -> uuid.UUID | None:
+    """Parse a server-side id from the context; malformed is a tool error."""
+    if not raw:
+        return None
+    try:
+        return uuid.UUID(str(raw))
+    except (TypeError, ValueError) as exc:
+        raise DomainError("bound id is not a valid uuid") from exc
+
+
+def _money(value) -> str | None:
+    """Money is Decimal(Numeric(14,2)) — serialized exactly, never as float."""
+    return None if value is None else str(value)
+
+
+def as_utc_aware(moment):
+    """Treat a naive datetime read back from SQLite as UTC.
+
+    SQLite has no timezone-aware storage: ``DateTime(timezone=True)``
+    values come back naive. This assembly always writes UTC, so a naive
+    value read back IS UTC — normalize it at the boundary instead of
+    comparing naive with aware (which raises ``TypeError``).
+    """
+    from datetime import UTC
+
+    if moment is None:
+        return None
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=UTC)
+    return moment
+
+
+class _StrictArgs(BaseModel):
+    """Base of every clinic tool's arguments.
+
+    An argument the tool does not declare is an error, not something to drop:
+    the model cannot slip an id past a handler that never asked for it, and
+    the generated JSON schema carries ``additionalProperties: false`` without
+    depending on a provider's ``strict`` mode.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+
+@dataclass
+class ToolContext:
+    """Server-bound context every tool call runs in.
+
+    The patient identity (phone) and the clinic come from the server, never
+    from the model — a tool never trusts a phone number or tenant id the
+    model invented.
+    """
+
+    session: AsyncSession
+    tenant_id: uuid.UUID
+    clinic: Clinic
+    conversation_id: uuid.UUID
+    patient_phone: str
+    patient_name: str | None = None
+
+    @property
+    def show_prices(self) -> bool:
+        return bool(self.clinic.show_prices)
+
+    @property
+    def handoff_enabled(self) -> bool:
+        return bool(self.clinic.handoff_enabled)
+
+
+def _fold_arabic(text_: str) -> str:
+    """Fold the spellings Egyptian patients vary freely, on BOTH sides.
+
+    Hamza forms (أ إ آ) -> ا, ى -> ي, ة -> ه, and diacritics dropped, so
+    "فينير" / "الفينير" / "فينيرز" compare equal. Applied to the patient's
+    words and to the stored text, so the two sides always agree.
+    """
+    table = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ى": "ي", "ة": "ه"})
+    return "".join(ch for ch in text_.translate(table) if not ("\u064b" <= ch <= "\u0652"))
+
+
+def _strip_clitic(word: str) -> str:
+    """Drop a conjunction/preposition glued to the front of a word.
+
+    Egyptian writing glues them on ("والحشو", "بالليزر"), so the bare word
+    never matches the stored one. Deliberately CONSERVATIVE: only the
+    unambiguous forms go (وال / بال / فال / كال / لل / و), and only when a
+    real stem of 3+ letters remains.
+    """
+    for prefix in ("وبال", "وال", "بال", "فال", "كال", "لل", "و"):
+        if word.startswith(prefix) and len(word) - len(prefix) >= 3:
+            return word[len(prefix) :]
+    return word
+
+
+def _word_arms(word: str) -> list[str]:
+    """Match forms for one (already folded) word.
+
+    The raw word; without a leading definite article ("الحشو" -> "حشو");
+    without a trailing possessive/plural ("حشوتي" / "حشوات" -> "حشو"); and
+    both together. A stem under three letters is dropped.
+    """
+    forms = {word}
+    if word.startswith("ال") and len(word) > 4:
+        forms.add(word[2:])
+    for form in list(forms):
+        for suffix in ("ي", "ك", "ه", "ها", "هم", "نا", "ات", "ين", "ون"):
+            if form.endswith(suffix) and len(form) - len(suffix) >= 3:
+                forms.add(form[: -len(suffix)])
+    return [f for f in dict.fromkeys(forms) if len(f) >= 3 or f == word]
+
+
+#: Western digits ON PURPOSE: grounding folds Arabic-Indic digits in the
+#: REPLY, but matches FACT strings verbatim — an Arabic-Indic label would
+#: never ground the numeral the model writes.
+_ARABIC_MONTHS = {
+    1: "يناير",
+    2: "فبراير",
+    3: "مارس",
+    4: "أبريل",
+    5: "مايو",
+    6: "يونيو",
+    7: "يوليو",
+    8: "أغسطس",
+    9: "سبتمبر",
+    10: "أكتوبر",
+    11: "نوفمبر",
+    12: "ديسمبر",
+}
+
+_ARABIC_WEEKDAYS = {
+    0: "الاثنين",
+    1: "الثلاثاء",
+    2: "الاربعاء",
+    3: "الخميس",
+    4: "الجمعة",
+    5: "السبت",
+    6: "الاحد",
+}
+
+
+def format_date_label(moment) -> str:
+    """Ready-to-say date label with Western digits ("السبت 6 ديسمبر 2026").
+
+    ISO dates are NOT quotable facts (the ledger excludes them), so tools
+    phrase dates themselves and the model only repeats the label.
+    """
+    return (
+        f"{_ARABIC_WEEKDAYS[moment.weekday()]} "
+        f"{moment.day} {_ARABIC_MONTHS[moment.month]} {moment.year}"
+    )
+
+
+def format_time_label(moment) -> str:
+    """Ready-to-say time label ("5:00 م")."""
+    hour = moment.hour
+    suffix = "ص" if hour < 12 else "م"
+    hour12 = hour % 12 or 12
+    return f"{hour12}:{moment.minute:02d} {suffix}"
+
+
+def format_datetime_label(moment) -> str:
+    """Ready-to-say date+time label ("السبت 6 ديسمبر 2026، الساعة 5:00 م")."""
+    return f"{format_date_label(moment)}، الساعة {format_time_label(moment)}"

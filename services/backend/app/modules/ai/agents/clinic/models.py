@@ -1,0 +1,291 @@
+"""Clinic agent domain models.
+
+These are the clinic's own tables (one clinic per tenant in v1), shaped
+after the dashboard's Base44 entities (``Clinic`` / ``Appointment`` /
+``Patient`` / ``Conversation`` / ``Message``):
+
+* ``Clinic`` — one row per tenant: identity, specialty, timezone,
+  currency, dialect, persona, toggles (``show_prices``,
+  ``handoff_enabled``), deposit policy, working hours, branches,
+  insurance / payment methods, policy texts.
+* ``ClinicService`` / ``Doctor`` — what the clinic offers and who
+  offers it. ``duration_minutes`` is per service (the dashboard's
+  booking tool hard-coded 30 — this table is the fix).
+* ``Patient`` — keyed by phone (the conversation's identity).
+* ``Appointment`` — the booking itself (confirmed / requested /
+  cancelled / completed / no_show).
+* ``ClinicPlaybook`` / ``ClinicKnowledgeItem`` — the clinic's written
+  answers and published facts the agent quotes.
+* ``ConversationAgentState`` — per-conversation agent state (see
+  ``state.py`` for the closed patch vocabulary).
+* ``ClinicAgentJob`` — scheduled follow-up work (reminders, no-show
+  follow-up, post-visit) waiting for a worker to send.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, date, datetime
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Date,
+    DateTime,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.db import Base
+from app.core.model_kit import AppendOnlyCreatedAtMixin, TenantMixin, TimestampMixin
+
+
+class Clinic(TenantMixin, TimestampMixin, Base):
+    """One clinic per tenant (singleton-per-tenant provisioning)."""
+
+    __tablename__ = "clinics"
+    __table_args__ = (UniqueConstraint("tenant_id", name="uq_clinics_tenant"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    specialty: Mapped[str] = mapped_column(String(31), nullable=False, default="dental")
+    timezone: Mapped[str] = mapped_column(String(63), nullable=False, default="Asia/Riyadh")
+    currency: Mapped[str] = mapped_column(String(7), nullable=False, default="SAR")
+    # Dialect of the agent's replies: "gulf" (default, polite) or "egyptian".
+    dialect: Mapped[str] = mapped_column(String(15), nullable=False, default="gulf")
+    # Response language: "ar" | "en" | "auto" (patient's language).
+    response_language: Mapped[str] = mapped_column(String(7), nullable=False, default="ar")
+    greeting: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # Merchant-owned voice (tone, dialect, clinic name) — rides AFTER the
+    # base rules in the composed system prompt. Never holds rules.
+    persona_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    show_prices: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    handoff_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # Booking-deposit rule, same authority semantics as the store's
+    # deposit_policy: null = unpublished (not zero); only type "none" is an
+    # explicit no-deposit decision. Shape: {"deposit_type","deposit_value",
+    # "currency","calculation_base","minimum_deposit","maximum_deposit"}.
+    deposit_policy: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # Working hours: [{"weekday": 0-6 (Mon=0), "open": "09:00", "close": "17:00"}].
+    working_hours: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    # Branches: [{"name","address","phone","parking"}].
+    branches: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    insurance: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    payment_methods: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    # Policy texts: {"cancellation": "...", "no_show": "...", ...}.
+    policies: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(15), nullable=False, default="active")
+
+
+class ClinicService(TenantMixin, TimestampMixin, Base):
+    """One bookable service (flat price — no tiers, no stock)."""
+
+    __tablename__ = "clinic_services"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    clinic_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("clinics.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    price: Mapped[float | None] = mapped_column(Numeric(14, 2), nullable=True)
+    duration_minutes: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
+    prep_instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
+    aftercare: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Doctors who offer this service (UUID strings). Empty = every active
+    # doctor of the clinic. Keeps get_service_details honest about who
+    # actually performs the service.
+    doctor_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    photo_keys: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+
+
+class Doctor(TenantMixin, TimestampMixin, Base):
+    """One doctor of the clinic, with their own hours and days off."""
+
+    __tablename__ = "doctors"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    clinic_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("clinics.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    title: Mapped[str | None] = mapped_column(String(127), nullable=True)
+    specialty: Mapped[str | None] = mapped_column(String(127), nullable=True)
+    # Per-doctor hours, same shape as Clinic.working_hours; empty = clinic hours.
+    working_hours: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    # Days off as ISO dates: ["2026-12-25", ...].
+    days_off: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+class Patient(TenantMixin, TimestampMixin, Base):
+    """A patient, identified by the phone bound to the conversation."""
+
+    __tablename__ = "patients"
+    __table_args__ = (UniqueConstraint("tenant_id", "phone", name="uq_patients_tenant_phone"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    clinic_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("clinics.id", ondelete="SET NULL"), nullable=True
+    )
+    phone: Mapped[str] = mapped_column(String(31), nullable=False)
+    name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    visits: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_visit: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class Appointment(TenantMixin, TimestampMixin, Base):
+    """One appointment.
+
+    Status vocabulary: requested (booking request, no confirmed slot) |
+    confirmed | cancelled | completed | no_show | rescheduled.
+    """
+
+    __tablename__ = "appointments"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    clinic_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("clinics.id", ondelete="CASCADE"), nullable=False
+    )
+    patient_phone: Mapped[str] = mapped_column(String(31), nullable=False)
+    patient_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    doctor_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("doctors.id", ondelete="SET NULL"), nullable=True
+    )
+    doctor_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    service_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("clinic_services.id", ondelete="SET NULL"), nullable=True
+    )
+    service_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    price: Mapped[float | None] = mapped_column(Numeric(14, 2), nullable=True)
+    # NULL for a booking REQUEST (no confirmed slot yet — see
+    # submit_booking_request); set for every confirmed appointment.
+    starts_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(31), nullable=False, default="confirmed")
+    source: Mapped[str] = mapped_column(String(31), nullable=False, default="agent")
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    conversation_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    preferred_time: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
+class WaitlistEntry(TenantMixin, TimestampMixin, Base):
+    """A patient waiting for a freed slot (``slot.freed`` offers it on)."""
+
+    __tablename__ = "waitlist_entries"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    clinic_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("clinics.id", ondelete="CASCADE"), nullable=False
+    )
+    patient_phone: Mapped[str] = mapped_column(String(31), nullable=False)
+    patient_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    service_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("clinic_services.id", ondelete="SET NULL"), nullable=True
+    )
+    doctor_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("doctors.id", ondelete="SET NULL"), nullable=True
+    )
+    preferred_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    status: Mapped[str] = mapped_column(String(31), nullable=False, default="waiting")
+
+
+class ClinicPlaybook(TenantMixin, TimestampMixin, Base):
+    """The clinic's written answer for a recurring patient problem.
+
+    NEVER medical content (see ``tools/playbook.py``): a playbook answers
+    practical problems (prep, what to bring, appointment confusion).
+    Medical questions hand over instead.
+    """
+
+    __tablename__ = "clinic_playbooks"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    clinic_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("clinics.id", ondelete="CASCADE"), nullable=True
+    )
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    problem: Mapped[str] = mapped_column(Text, nullable=False)
+    steps: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    escalate_when: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+class ClinicKnowledgeItem(TenantMixin, TimestampMixin, Base):
+    """One published clinic fact (FAQ / policy), quotable by the agent.
+
+    ``source_type``: "policy" | "faq" | "info". ``source_ref`` is the
+    policy topic for policies (``hours`` / ``location`` / ``doctors`` /
+    ``services`` / ``prices`` / ``booking`` / ``cancellation`` /
+    ``deposit`` / ``insurance`` / ``preparation``). Only
+    ``visibility="customer_facing"`` rows ever reach the model.
+    """
+
+    __tablename__ = "clinic_knowledge_items"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    clinic_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("clinics.id", ondelete="CASCADE"), nullable=True
+    )
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    source_type: Mapped[str] = mapped_column(String(31), nullable=False, default="info")
+    source_ref: Mapped[str | None] = mapped_column(String(63), nullable=True)
+    visibility: Mapped[str] = mapped_column(String(31), nullable=False, default="customer_facing")
+
+
+class ConversationAgentState(TenantMixin, TimestampMixin, Base):
+    """Per-conversation agent state (see ``state.py``).
+
+    ``shown_services`` / ``sent_media`` are append-only lists the model
+    patch may extend. ``pending_booking`` (the booking being collected)
+    and ``last_appointment_id`` (the appointment in focus) are set
+    server-side only — never by a model patch.
+    """
+
+    __tablename__ = "conversation_agent_states"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "conversation_id", name="uq_agent_state_tenant_conversation"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    state: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    shown_services: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    sent_media: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    pending_booking: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    last_appointment_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    state_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class ClinicAgentJob(AppendOnlyCreatedAtMixin, TenantMixin, Base):
+    """Scheduled follow-up work for one appointment (reminder / follow-up).
+
+    Kinds: ``booking_confirmation`` (right after booking) |
+    ``reminder_24h`` | ``reminder_2h`` | ``no_show_followup`` |
+    ``post_visit`` | ``review_request``. A worker drains ``pending`` rows
+    whose ``run_at`` passed; this assembly ships the enqueue side only.
+    """
+
+    __tablename__ = "clinic_agent_jobs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    clinic_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("clinics.id", ondelete="CASCADE"), nullable=False
+    )
+    kind: Mapped[str] = mapped_column(String(31), nullable=False)
+    appointment_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("appointments.id", ondelete="CASCADE"), nullable=True
+    )
+    patient_phone: Mapped[str] = mapped_column(String(31), nullable=False)
+    run_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    status: Mapped[str] = mapped_column(String(31), nullable=False, default="pending")
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)

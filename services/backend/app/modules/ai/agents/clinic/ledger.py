@@ -1,0 +1,108 @@
+"""Fact ledger — the numbers a reply may honestly use (grounding §12).
+
+Ported from the store customer agent's ``ledger.py`` (same logic,
+re-skinned comments). Facts come ONLY from tool results the run
+actually executed. Anything else the model writes is unsourced and the
+grounding controller will bounce it.
+
+ISO dates are EXCLUDED on purpose: a raw ``2026-12-25`` would leave the
+model's "25 ديسمبر" ungrounded. Tools that carry dates (slot labels,
+appointment confirmations) return a ready-phrased label with Western
+digits instead — see ``_slot_label`` in ``tools/appointments.py``.
+"""
+
+from __future__ import annotations
+
+import re
+from decimal import Decimal
+
+_IGNORE_KEY_SUFFIXES = ("_id", "_at", "_url", "_token", "_hash")
+_IGNORE_KEYS = frozenset(
+    {
+        "id",
+        "uuid",
+        "code",
+        "barcode",
+        "tracking_number",
+        "phone",
+        "email",
+        "url",
+        "image",
+        "media_url",
+        "image_url",
+        # Instructions TO the model, not facts ABOUT the business. A guidance
+        # sentence is not quotable data: counted as a fact it would also turn an
+        # empty result ("nothing to ground on") into one that grounds strictly.
+        "note",
+        "hint",
+    }
+)
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+
+def _should_ignore_key(key: str) -> bool:
+    k = key.lower()
+    if k in _IGNORE_KEYS:
+        return True
+    return any(k.endswith(suffix) for suffix in _IGNORE_KEY_SUFFIXES)
+
+
+def _is_id_or_date_string(s: str) -> bool:
+    s_clean = s.strip()
+    if _UUID_RE.match(s_clean):
+        return True
+    if _ISO_DATE_RE.match(s_clean):
+        return True
+    return False
+
+
+def _walk_scalars(value, out: list[str]) -> None:
+    """Collect non-bool scalar leaves representing actual business facts.
+    Excludes UUIDs, ISO dates, URLs, and entity ID columns."""
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if _should_ignore_key(str(key)):
+                continue
+            _walk_scalars(child, out)
+    elif isinstance(value, list):
+        for child in value:
+            _walk_scalars(child, out)
+    elif isinstance(value, bool) or value is None:
+        return
+    elif isinstance(value, (int, float, Decimal)):
+        out.append(str(value))
+    elif isinstance(value, str):
+        if not _is_id_or_date_string(value):
+            out.append(value)
+
+
+def facts_from_tool_calls(
+    tool_calls_made: list[dict],
+    *,
+    policy_facts: list[str] | None = None,
+) -> list[str]:
+    """String facts from every OK tool result of this run.
+
+    Failed or denied tool calls contribute nothing — their error text must
+    never become quotable "data". Money stays the exact Decimal string the
+    tools serialized, which is what makes substring matching reliable
+    for prices.
+
+    Policy numbers are NOT pre-approved: a policy number is a fact only when
+    a tool actually returned it (clinic info over the tenant's own policy)
+    or a caller passes that tenant's verified policy numbers in explicitly.
+    """
+    facts: list[str] = []
+    if policy_facts:
+        facts.extend(policy_facts)
+
+    for call in tool_calls_made:
+        if call.get("status") != "ok":
+            continue
+        result = call.get("result")
+        if isinstance(result, dict):
+            _walk_scalars(result, facts)
+    return facts
