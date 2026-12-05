@@ -7,6 +7,7 @@ import {
   CalendarDays,
   MessageSquareCode,
   BarChart3,
+  Brain,
   Building2,
   LogOut,
   Loader2,
@@ -41,6 +42,7 @@ const NAV_MAIN = [
 ];
 const NAV_TOOLS = [
   { to: "/simulator", key: "nav.simulator", icon: MessageSquareCode },
+  { to: "/traces", key: "nav.traces", icon: Brain },
   { to: "/reports", key: "nav.reports", icon: BarChart3 },
 ];
 

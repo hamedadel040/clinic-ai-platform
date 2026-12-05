@@ -81,6 +81,7 @@ from app.core.security import (
     verify_password,
 )
 from app.modules.ai.agents.clinic.models import (
+    AgentTrace,
     Appointment,
     Clinic,
     ClinicAgentJob,
@@ -92,6 +93,7 @@ from app.modules.ai.agents.clinic.models import (
     Patient,
     WaitlistEntry,
 )
+from app.modules.ai.agents.clinic.trace import mask_phone
 from app.modules.ai.agents.clinic.models import record_sync_deletion
 from app.modules.conversations.models import Conversation, Message
 from app.modules.conversations.policy import OutboundBlockedError
@@ -3231,6 +3233,115 @@ async def list_llm_usage(
          "cost_usd": _s(r.cost_usd), "created_at": _s(r.created_at)}
         for r in rows
     ]}
+
+
+# ------------------------------------------------------- agent traces (viewer)
+# Staff-only, tenant-scoped: traces hold patient messages and phone
+# numbers, so they are never public. ``get_current_auth`` requires a
+# dashboard Bearer <redacted> (anonymous → 401); every query filters on the
+# caller's tenant, and a foreign trace id answers 404 (never 403 —
+# the existence of another clinic's trace must not leak). The list
+# masks the patient phone (last 4 digits); the full phone is returned
+# only on the single-trace read, where staff need it to match the
+# conversation. Traces are append-only: there is no update or delete
+# endpoint (retention purge is a scheduled job, see trace.py).
+
+def _trace_list_out(row: AgentTrace) -> dict:
+    decisions = row.decisions or {}
+    return {
+        "id": str(row.id),
+        "conversation_id": str(row.conversation_id) if row.conversation_id else None,
+        "patient_phone": mask_phone(row.patient_phone),
+        "patient_name": row.patient_name,
+        "channel": row.channel,
+        "model": row.model,
+        "tokens_in": row.tokens_in,
+        "tokens_out": row.tokens_out,
+        "outcome": row.outcome,
+        "grounding": decisions.get("grounding"),
+        "verifier": decisions.get("verifier"),
+        "handover": (decisions.get("handover") or {}).get("reason"),
+        "blocked_reason": decisions.get("blocked_reason"),
+        "tool_call_count": len(row.tool_calls or []),
+        "duration_s": (row.timings or {}).get("total_s"),
+        "created_at": _s(row.created_at),
+    }
+
+
+def _trace_detail_out(row: AgentTrace) -> dict:
+    out = _trace_list_out(row)
+    out["patient_phone"] = row.patient_phone
+    out["transcript"] = row.transcript or []
+    out["tool_calls"] = row.tool_calls or []
+    out["decisions"] = row.decisions or {}
+    out["timings"] = row.timings or {}
+    out["reply"] = row.reply
+    return out
+
+
+@router.get("/agent/traces")
+async def list_agent_traces(
+    limit: int = 25, offset: int = 0, conversation_id: str | None = None,
+    outcome: str | None = None, clinic_id: str | None = None,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    """Agent-thinking viewer: newest traces for this clinic, paginated.
+
+    ``limit`` is clamped to 1–50, ``offset`` to ≥ 0. Filter by
+    ``conversation_id`` (one thread's turns) or ``outcome``
+    (replied / withheld / handed_over / empty / no_model). The list
+    carries no transcript — fetch one trace for the full record.
+    """
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    stmt = select(AgentTrace).where(
+        AgentTrace.tenant_id == clinic.tenant_id,
+        AgentTrace.clinic_id == clinic.id,
+    ).order_by(AgentTrace.created_at.desc(), AgentTrace.id.desc())
+    if conversation_id:
+        wanted = _parse_uuid(conversation_id)
+        if wanted is None:
+            raise HTTPException(status_code=422, detail="conversation_id must be a UUID")
+        stmt = stmt.where(AgentTrace.conversation_id == wanted)
+    if outcome:
+        if outcome not in ("replied", "withheld", "handed_over", "empty", "no_model"):
+            raise HTTPException(status_code=422, detail="unknown outcome")
+        stmt = stmt.where(AgentTrace.outcome == outcome)
+    total = (await session.execute(
+        select(func.count()).select_from(stmt.subquery())
+    )).scalar_one()
+    rows = (await session.execute(
+        stmt.offset(max(offset, 0)).limit(min(max(limit, 1), 50))
+    )).scalars().all()
+    return {"traces": [_trace_list_out(r) for r in rows],
+            "total": total, "limit": min(max(limit, 1), 50),
+            "offset": max(offset, 0)}
+
+
+@router.get("/agent/traces/{trace_id}")
+async def get_agent_trace(
+    trace_id: str, clinic_id: str | None = None,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    """One turn's full trace: transcript, tool calls, decisions, timings.
+
+    404 when the id is not a UUID, when there is no such trace, and
+    when the trace belongs to another tenant — all three look the
+    same from outside.
+    """
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    wanted = _parse_uuid(trace_id)
+    if wanted is None:
+        raise HTTPException(status_code=404, detail="trace not found")
+    row = (await session.execute(
+        select(AgentTrace).where(
+            AgentTrace.id == wanted,
+            AgentTrace.tenant_id == clinic.tenant_id,
+            AgentTrace.clinic_id == clinic.id,
+        )
+    )).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="trace not found")
+    return {"trace": _trace_detail_out(row)}
 
 
 # ---------------------------------------------------------------------- jobs

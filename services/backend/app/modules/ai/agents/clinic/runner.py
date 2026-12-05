@@ -42,6 +42,7 @@ from app.modules.ai.agents.clinic.prefetch import run_prefetch
 from app.modules.ai.agents.clinic.prompts import StyleDirective, compose_system_prompt
 from app.modules.ai.agents.clinic.tools import specs as tool_specs
 from app.modules.ai.agents.clinic.tools._shared import ToolContext
+from app.modules.ai.agents.clinic.trace import sanitize_transcript
 from app.core.errors import DomainError
 
 logger = logging.getLogger(__name__)
@@ -91,6 +92,13 @@ class AgentRunResult:
     # ``reask_s`` are the grounded-regen and empty-reply re-ask calls,
     # ``prefetch_s`` is the deterministic pre-fetch before round 1.
     timings: dict = field(default_factory=dict)
+    # The EXACT messages sent to the model (system prompt first, then
+    # context lines, history, the patient message, tool calls + tool
+    # results) — sanitized (image URLs redacted) for the agent trace.
+    # The last model call's input: after a tool round the transcript
+    # grows by the assistant + tool messages, so this lags by at most
+    # one round when the run stops on the deadline mid-loop.
+    transcript: list = field(default_factory=list)
 
 
 class SimpleRunner:
@@ -118,6 +126,11 @@ class SimpleRunner:
         # with zero model calls). Adopted from the latency-probe branch
         # (commit c568d39c).
         self.last_model_calls: list[dict] = []
+        # Last run's transcript (sanitized), kept on the instance for
+        # the same reason as last_model_calls: a run that raises has no
+        # AgentRunResult, but the turn still wants to trace what the
+        # model was sent. Refreshed on every model call (see _complete).
+        self.last_transcript: list = []
 
     async def _complete(
         self,
@@ -136,6 +149,10 @@ class SimpleRunner:
         the seconds spent and re-raises, so the caller can still see
         where the time went.
         """
+        # The trace hook: what the model is about to be sent, sanitized
+        # (image URLs redacted). Refreshed on every call, so a run that
+        # dies mid-loop still leaves its last input behind.
+        self.last_transcript = sanitize_transcript(messages)
         started = time.monotonic()
         entry: dict = {
             "round": round_no,
@@ -323,7 +340,15 @@ class SimpleRunner:
                         "prefetched": True,
                     }
                 )
-                _record = {"name": _item["name"], "status": _outcome["status"]}
+                _record = {
+                    "name": _item["name"],
+                    "arguments": _item["arguments"],
+                    "status": _outcome["status"],
+                    # Provenance for the trace viewer: this call ran
+                    # BEFORE the first model call (deterministic
+                    # pre-fetch), not because the model asked for it.
+                    "prefetched": True,
+                }
                 if _outcome["status"] == "ok":
                     _record["result"] = _outcome["result"]
                 else:
@@ -394,11 +419,13 @@ class SimpleRunner:
                 )
 
             _outcomes: dict[int, dict] = {}
+            _cached_idx: set[int] = set()
             _sequential: list = []
             _parallel: list = []
             for _idx, _call in enumerate(response.tool_calls):
                 if _cache_key(_call) in tool_cache:
                     _outcomes[_idx] = tool_cache[_cache_key(_call)]
+                    _cached_idx.add(_idx)
                     tool_call_timings.append(
                         {"name": _call.name, "seconds": 0.0, "cached": True}
                     )
@@ -464,7 +491,16 @@ class SimpleRunner:
             # call order (dispatch order never leaks into the transcript).
             for _idx, call in enumerate(response.tool_calls):
                 outcome = _outcomes[_idx]
-                record = {"name": call.name, "status": outcome["status"]}
+                record = {
+                    "name": call.name,
+                    "arguments": dict(call.arguments or {}),
+                    "status": outcome["status"],
+                }
+                if _idx in _cached_idx:
+                    # Provenance for the trace viewer: the model asked
+                    # for a result it already had, so this step ran no
+                    # fresh lookup — it replays the earlier result.
+                    record["cached"] = True
                 if outcome["status"] == "ok":
                     record["result"] = outcome["result"]
                 else:
@@ -586,6 +622,7 @@ class SimpleRunner:
             run_id=run_id,
             handover_reason=handover_reason,
             timings=_build_timings(),
+            transcript=list(self.last_transcript),
         )
 
     @staticmethod

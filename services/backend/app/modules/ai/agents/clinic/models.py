@@ -557,3 +557,75 @@ class LlmUsage(TenantMixin, AppendOnlyCreatedAtMixin, Base):
     tokens_in: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     tokens_out: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     cost_usd: Mapped[float] = mapped_column(Numeric(14, 6), nullable=False, default=0)
+
+
+class AgentTrace(TenantMixin, AppendOnlyCreatedAtMixin, Base):
+    """One stored patient-agent turn trace (agent-thinking viewer).
+
+    A full record of what the agent was told, what it checked, what it
+    decided and why — written by ``run_clinic_turn`` for EVERY turn
+    (see ``trace.py``), read back by ``GET /api/agent/traces``.
+
+    PII: ``transcript`` holds the patient's own words and
+    ``patient_phone`` holds their number, and ``tool_calls`` may hold
+    other patients' names/phones only when a tool returned them (the
+    agent never prints another patient's details — the verifier
+    enforces that on the reply, but a tool RESULT can still name
+    someone, e.g. a doctor). So traces are:
+
+    * staff-only — the read API requires a dashboard Bearer <redacted>
+      (``get_current_auth``) and is tenant-scoped (a row is returned
+      only when ``tenant_id`` matches the caller's tenant; a foreign
+      id answers 404, never 403-with-existence);
+    * never public — no unauthenticated route, no public link, and the
+      list serializer masks the phone (last 4 digits only); the full
+      phone appears only on the single-trace detail read;
+    * retained only as long as the clinic keeps data — see
+      ``purge_old_traces`` in ``trace.py`` (default: the clinic's
+      ``retention_days``, 30 days); image URLs are redacted to
+      ``[image]`` before storage, so no signed provider URL is kept.
+    """
+
+    __tablename__ = "agent_traces"
+    __table_args__ = (
+        Index("ix_agent_traces_tenant_created", "tenant_id", "created_at"),
+        Index("ix_agent_traces_conversation", "tenant_id", "conversation_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    clinic_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("clinics.id", ondelete="CASCADE"), nullable=True
+    )
+    conversation_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True
+    )
+    run_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    inbound_message_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True
+    )
+    patient_phone: Mapped[str | None] = mapped_column(String(31), nullable=True)
+    patient_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    channel: Mapped[str | None] = mapped_column(String(31), nullable=True)
+    # The model that served the turn (clinic's own choice, else platform
+    # default); None when the turn never reached a model call.
+    model: Mapped[str | None] = mapped_column(String(127), nullable=True)
+    tokens_in: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    tokens_out: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # The exact messages sent to the model (system prompt first, then
+    # system context lines, history, the patient message, tool calls +
+    # tool results), image URLs redacted. JSON list of {role, content,
+    # tool_calls?}.
+    transcript: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    # Every tool call: {name, arguments, status, result?, error?}.
+    tool_calls: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    # Every gate/verdict: {medical_gate?, image_gate?, grounding,
+    # verifier, guardrail?, handover?, blocked_reason?, draft_commit?}.
+    decisions: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    # Per-stage timings (turn stages + runner model_calls/tools), as
+    # recorded on the TurnOutcome.
+    timings: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    # The reply the patient got (None when withheld / handed over).
+    reply: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Outcome summary for the list view: "replied" | "withheld" |
+    # "handed_over" | "no_model" | "empty".
+    outcome: Mapped[str] = mapped_column(String(31), nullable=False, default="replied")
