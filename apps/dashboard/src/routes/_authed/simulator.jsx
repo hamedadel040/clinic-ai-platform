@@ -1,11 +1,12 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
 import { Send, Loader2, RefreshCw, AlertTriangle } from "lucide-react";
 import PageHeader from "@/components/app/PageHeader";
 import { useClinic } from "@/components/app/ClinicContext";
-import { simulateMessage } from "@/lib/api";
+import { simulateMessage } from "@/lib/server/agent";
 import { MODULE_MAP } from "@/lib/catalog";
 
 export const Route = createFileRoute("/_authed/simulator")({
@@ -14,7 +15,7 @@ export const Route = createFileRoute("/_authed/simulator")({
 
 function SimulatorPage() {
   const { clinic } = useClinic();
-  const send = simulateMessage;
+  const send = useServerFn(simulateMessage);
   const qc = useQueryClient();
   const [phone, setPhone] = useState("+966555000111");
   const [text, setText] = useState("");
@@ -156,7 +157,7 @@ function SimulatorPage() {
               <ul className="mt-2 space-y-1.5">
                 {meta.toolCalls.map((t, i) => (
                   <li key={i} className="rounded-lg bg-black/[0.03] px-2 py-1.5 font-mono text-[10.5px]">
-                    {t.name} → {t.status || "ok"}
+                    {t.name} → {t.error ? `error: ${t.error}` : t.result?.ok === false ? `refused: ${t.result.reason}` : "ok"}
                   </li>
                 ))}
               </ul>

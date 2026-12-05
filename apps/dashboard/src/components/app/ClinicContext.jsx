@@ -1,11 +1,12 @@
 import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { getSessionContext } from "@/lib/api";
+import { useServerFn } from "@tanstack/react-start";
+import { getSessionContext } from "@/lib/server/clinic";
 
 const ClinicContext = createContext(null);
 
 export function ClinicProvider({ children }) {
-  const fetchSession = getSessionContext;
+  const fetchSession = useServerFn(getSessionContext);
   const { data, isLoading, refetch } = useQuery({
     queryKey: ["session"],
     queryFn: () => fetchSession({ data: {} }),

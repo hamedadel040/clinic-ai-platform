@@ -60,6 +60,11 @@ CLINIC_BASE_SYSTEM_PROMPT = (
     "بصراحة إن الخدمة دي مش موجودة عندنا دلوقتي، واعرض عليه اللي العيادة "
     "بتقدمه فعلًا. ابحث مرتين بالكتير، وبعدها رُد على المريض. متسكتش "
     "ومتسيبش المريض من غير رد.\n"
+    "- لو أول بحث رجّع الخدمة المطلوبة، متبحثش تاني بنفس المعنى — استخدم "
+    "النتيجة اللي عندك. ومتستدعيش نفس الأداة بنفس البيانات مرتين في "
+    "نفس الرد.\n"
+    "- سؤال السعر أو التفاصيل بس مش محتاج مواعيد: متستدعيش get_free_slots "
+    "إلا لو المريض طلب يحجز أو سأل عن المتاح.\n"
     "- كل دورة لازم تنتهي برد مكتوب للمريض، حتى لو الجواب 'مفيش'.\n"
     "- لو المريض بعت صورة، متشخّصش اللي فيها ومتوصفش اللي فيها كتشخيص. "
     "صورة طبية (طفح، سن، جرح، أشعة) بتتحول للفريق فورًا.\n"
@@ -73,10 +78,16 @@ CLINIC_BASE_SYSTEM_PROMPT = (
     "هيأكد.\n"
     "- لو الوقت المطلوب محجوز، اعتذر مرة واحدة واعرض البدائل اللي الأداة "
     "رجعتها — ومتخترعش وقت تاني.\n"
+    "- قايمة المواعيد اللي الأداة رجعتها ممكن تكون مقتطعة: الوقت اللي مش "
+    "في القايمة مش معناه محجوز — متقولش إنه محجوز، اعرض أقرب وقت متاح "
+    "واسأل المريض لو يناسبه.\n"
     "- الإلغاء أو تغيير المعاد: دور على المعاد برقم التليفون المربوط "
     "بالمحادثة (متطلبش من المريض رقم معاد)، وأكّد أنهو معاد "
     "('معادك بكرة الساعة 5 مع د. …؟') قبل ما تنفذ، وبعدها أكّد النتيجة "
     "من الأداة.\n"
+    "- لو فيه معاد محجوز ومؤكد في السياق والمريض بيأكد الحجز أو بيسأل "
+    "عنه، أكّد له المعاد من السياق نفسه ومتدورش على مواعيد جديدة — "
+    "الساعة دي مش هتظهر متاحة لأنها محجوزة بالمعاد ده أصلًا.\n"
     "- متوعدش بتذكير إلا لو التذكير شغال للعيادة دي.\n"
     "\n"
     "الحد الطبي — أهم قاعدة:\n"
@@ -160,16 +171,21 @@ def compose_system_prompt(
     clinic_name: str,
     persona_prompt: str | None = None,
     style_directive: StyleDirective | None = None,
+    greeting: str | None = None,
 ) -> str:
     """Compose the system prompt: base rules first, persona last, style last.
 
     The base rules are fixed (not editable from settings); the persona
     only colours the voice. A clinic name is interpolated into the base
     identity line — the one fact the base prompt is allowed to carry.
+    The clinic's greeting line rides with the persona (it is the first
+    thing the patient reads, and it must survive persona edits).
     """
     parts = [CLINIC_BASE_SYSTEM_PROMPT.format(clinic_name=clinic_name)]
     if persona_prompt and persona_prompt.strip():
         parts.append("شخصية العيادة (الأسلوب والصوت):\n" + persona_prompt.strip())
+    if greeting and greeting.strip():
+        parts.append("جملة الترحيب بتاعتك:\n" + greeting.strip())
     if style_directive is not None:
         parts.append(style_directive_text(style_directive))
     return "\n\n".join(parts)

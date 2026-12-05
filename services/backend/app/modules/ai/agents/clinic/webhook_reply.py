@@ -106,12 +106,30 @@ async def _run(
         return "stored_media"
     phone = str(message.customer_ref or "")
     agent_id = uuid.uuid5(uuid.NAMESPACE_DNS, f"clinic-agent:{tenant_id}")
+    # The stored inbound row's id, so history excludes the message this
+    # turn is answering (ingest stored it before fanning out).
+    inbound_id = None
+    if message.channel_message_id:
+        from app.modules.conversations.models import Message
+
+        stored = (
+            await session.execute(
+                select(Message).where(
+                    Message.tenant_id == tenant_id,
+                    Message.conversation_id == conversation.id,
+                    Message.channel_message_id == message.channel_message_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if stored is not None:
+            inbound_id = stored.id
     outcome = await run_clinic_turn(
         session,
         TurnInput(
             tenant_id=tenant_id, conversation_id=conversation.id,
             agent_id=agent_id, patient_phone=phone,
             patient_name=message.customer_name,
+            inbound_message_id=inbound_id,
             body=message.body, content_type=message.content_type,
             channel=channel, clinic_timezone=clinic.timezone,
         ),

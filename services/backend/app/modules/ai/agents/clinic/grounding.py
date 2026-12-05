@@ -77,14 +77,48 @@ def _numeral_matches_fact(numeral: str, fact: str) -> bool:
     return False
 
 
-def check_grounding(reply: str, facts: list[str]) -> str | None:
+def _patient_numerals(patient_messages: str | list[str] | None) -> set:
+    """Numerals the patient themselves stated (current + earlier turns).
+
+    An echo is not a claim: "عايز أحجز الساعة 5" -> "تمام، الساعة 5" repeats
+    the patient's own number, and blocking it silences an innocent
+    confirmation. Same normalisation as ``check_unsourced_numerals``
+    (Arabic-Indic digits fold first), compared numerically.
+    """
+    if isinstance(patient_messages, str):
+        patient_messages = [patient_messages]
+    echoed: set = set()
+    for message in patient_messages or []:
+        for numeral in extract_numerals(message or ""):
+            try:
+                echoed.add(Decimal(numeral))
+            except InvalidOperation:
+                continue
+    return echoed
+
+
+def check_grounding(
+    reply: str, facts: list[str], patient_messages: str | list[str] | None = None
+) -> str | None:
     """A failure reason when some numeral matches no fact, else None.
 
     Strict whole-number and Decimal equivalence: the fact "25.50"
     grounds "25.5" or "25.50", and fact "3" grounds "3 جلسات", but
     numeral "3" will never match inside a UUID or inside "135".
+
+    Numerals the patient stated (this turn's message and earlier turns')
+    are grounded too — echoing the patient's own hour/number is not
+    inventing a fact. A numeral that is neither a tool fact nor a patient
+    echo is ungrounded.
     """
+    echoed = _patient_numerals(patient_messages)
     for numeral in extract_numerals(reply):
+        try:
+            value = Decimal(numeral)
+        except InvalidOperation:
+            return f"ungrounded numeral: {numeral}"
+        if value in echoed:
+            continue
         if not any(_numeral_matches_fact(numeral, fact) for fact in facts):
             return f"ungrounded numeral: {numeral}"
     return None
@@ -105,12 +139,7 @@ def check_unsourced_numerals(reply: str, patient_message: str | None) -> str | N
     Arabic decimal separator fold first), compared numerically, so "١٤"
     in the patient's message covers a reply that says "14".
     """
-    echoed: list[Decimal] = []
-    for numeral in extract_numerals(patient_message or ""):
-        try:
-            echoed.append(Decimal(numeral))
-        except InvalidOperation:
-            continue
+    echoed = _patient_numerals(patient_message)
     for numeral in extract_numerals(reply):
         try:
             value = Decimal(numeral)

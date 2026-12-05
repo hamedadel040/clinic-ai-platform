@@ -1,103 +1,105 @@
-# P0 Fixes — 2026-12-05 audit, and where they live now
+# P0 Fixes — applied to this copy (dashboard audit 2026-12-05)
 
-Historical record. The seven P0 fixes below were applied to the old
-platform-hosted dashboard copy during the 2026-12-05 audit. That code is
-gone — the dashboard was decoupled from the platform in Phase 1 and its
-data layer reconciled against the real backend API in Phase 2
-(2026-12-05). The protections did not go away with the old code: each fix
-now lives in the backend (`services/backend`, contract in
-`services/backend/API-CONTRACT.md`). This file maps them so the audit
-history stays checkable.
+Copy of `~/workspace/dashboard-review/dashboard` at `~/workspace/dashboard-review/assembly/apps/dashboard`.
+Original untouched. P0 only — no P1/P2 items were changed. No deploy, no clinic contacted.
 
-Verification at the time (old copy): `npm ci` exit 0, `npm run build`
-exit 0, `npm run lint` exit 0.
+## Verification
 
-## P0-1 — Appointment status changes: tenancy + manager-only
+- `npm ci` → exit 0 (638 packages)
+- `npm run build` → exit 0, ✓ built in 4.17s. Only warning is the pre-existing
+  `vite:css-post [SOURCEMAP_BROKEN]` warning, identical to the audit baseline.
+- `npm run lint` → exit 0 (script is `eslint . --quiet`).
 
-- **Then:** `setAppointmentStatus` loaded the appointment, threw if it
-  belonged to another clinic, validated the status enum, and required a
-  manager role before any write; every change wrote an audit row.
-- **Now:** `PATCH /api/appointments/{id}` in
-  `services/backend/app/routers/dashboard.py` — tenant-checked (404 across
-  tenants), manager+ only, audit row `appointment.<status>` on every change.
-  The dashboard page (`src/routes/_authed/appointments.jsx`) sends only
-  `{status}`; the backend enforces the rest.
+## P0-1 — `setAppointmentStatus` cross-tenant IDOR (fixed)
 
-## P0-2 — Webhook dropped batched messages; statuses never persisted
+- `src/lib/server/agent.js` (`setAppointmentStatus`): loads the appointment with
+  `Appointment.get`, throws if missing, throws if `appointment.clinic_id !== clinic.id`,
+  validates `status` against the enum `requested | confirmed | cancelled | completed | no_show`,
+  and requires manager role (`isAdmin` or `staffRoleOf(...) === "manager"`) before any write.
+  Audit log and `appointment.completed/cancelled` + `slot.freed` events now use the validated status.
 
-- **Then:** the dashboard webhook iterated all `entry → changes →
-  messages` and `statuses`, and mapped Meta `sent/delivered/read/failed`
-  onto outbound messages by `wa_message_id`.
-- **Now:** the backend webhook (`POST /webhooks/whatsapp`,
-  `app/modules/conversations/routers/webhooks.py` + `gateway/`) does all of
-  that and more — batched entries, `split_by_account` per phone number,
-  whole-delivery digest dedupe, signature verification. See the contract
-  §"WhatsApp webhook — verification". The dashboard has no webhook code
-  anymore; settings only shows the backend webhook URL.
+## P0-2 — Webhook dropped batched messages; statuses never persisted (fixed)
 
-## P0-3 — No job runner
+- `src/routes/api/whatsapp/webhook.js`: POST now iterates **all** `entry → changes → messages`
+  and `statuses`. Per-message results are counted and returned
+  (`{ ok, processed, duplicate, statuses, ignored, errors, handoff, paused }`).
+- `handleStatuses` maps Meta `sent/delivered/read/failed` onto the matching outbound
+  `Message` (matched by `wa_message_id`, outbound only) and updates its `status`.
+- Supporting changes: `src/lib/core/channel.server.js` now captures the Meta message id
+  from the Graph API response and stores it as `wa_message_id` on the outbound `Message`
+  (without this, status updates could never be matched); `base44/entities/Message.jsonc`
+  status enum gained `delivered` and `read`.
 
-- **Then:** a shared per-clinic runner with retry backoff (5 min → 30 min
-  → 2 h, failed only after 3 attempts), plus a secret-signed
-  `POST /api/jobs/run` route for the external scheduler.
-- **Now:** `POST /api/jobs/run-now?clinic_id=` (manual, Bearer — the
-  dashboard's "تشغيل المهام" button) and `POST /api/jobs/run`
-  (`x-jobs-secret`, no Bearer — the external scheduler, every 5 min).
-  Same runner semantics, same backoff. Contract §Jobs.
+## P0-3 — No job runner (fixed)
 
-## P0-4 — Bot message cap counted all-time
+- New `src/lib/server/jobs.server.js`: `runDueJobsForClinic({ base44, clinic })` — the shared
+  per-clinic runner, extracted from the old `runDueJobs` body. A failed job is **retried**,
+  not failed forever: it stays `pending` with `run_at` pushed out by backoff (5 min, then
+  30 min, then 2 h) and is only marked `failed` after 3 attempts. Return shape adds `retried`
+  (existing `total/done/failed/skipped` unchanged, so the dashboard button/toast still work).
+- `src/lib/server/agent.js` (`runDueJobs`): now delegates to `runDueJobsForClinic` — the
+  manual dashboard button keeps working.
+- New `src/routes/api/jobs/run.js`: `POST /api/jobs/run`, signed with a shared secret —
+  header `x-jobs-secret` must equal Base44 secret `JOBS_RUN_SECRET` (constant-time compare;
+  503 if the secret is unset, 401 if wrong). Runs due jobs for all clinics (limit 100 per
+  call), or one clinic if the JSON body has `clinic_id`. File header documents scheduling.
 
-- **Then:** the daily `max_bot_msgs_per_conversation_per_day` guard
-  filtered message counts to the current day.
-- **Now:** the limit is stored in the clinic's `limits` and shown on the
-  dashboard, but **not enforced** by the backend simulator or webhook
-  fan-out (contract §Gaps 8). Re-adding enforcement is a backend job, not
-  a dashboard one.
+## P0-4 — Bot message cap counted all-time (fixed)
 
-## P0-5 — Thread returned the first 100 messages
+- `src/lib/core/orchestrator.server.js`: the `Message.count` for the
+  `max_bot_msgs_per_conversation_per_day` guard now filters
+  `created_date: { $gte: dateStr() }` — same `dateStr()` as the daily LLM-budget guard —
+  so the cap resets every day instead of permanently handing off after 40 total messages.
 
-- **Then:** the thread fetch took the newest 100 and reversed them so the
-  UI got the last 100 in chronological order.
-- **Now:** `GET /api/conversations/{id}/messages?limit=100` returns the
-  last 100, oldest first. Same UI behavior, no client-side reversal needed.
+## P0-5 — Thread returned the first 100 messages (fixed)
 
-## P0-6 — WhatsApp token leaked to the browser
+- `src/lib/server/inbox.js` (`getThread`): fetches `sort: "-created_date", limit: 100`,
+  then `.reverse()` so the UI still receives the **last** 100 messages in chronological order.
 
-- **Then:** clinics were projected through an explicit allow-list that
-  never included `whatsapp_token`; the settings page generated a
-  `secrets set` command instead of accepting a token.
-- **Now:** the rule survives, the store changed — the token is a Railway
-  env var on the backend, read server-side only. The backend's clinic
-  shape never contains a token, and `PATCH /api/clinics/{id}` with
-  `whatsapp_token` in the patch is **422**. The dashboard settings page
-  has no token field at all. **Open item from the audit:** the token is
-  one global secret for all clinics until a per-clinic secret store
-  exists; old `whatsapp_token` values on Clinic records (if any) should
-  be cleared — the field is not read anywhere anymore.
+## P0-6 — WhatsApp token leaked to the browser (fixed)
 
-## P0-7 — Interactive/media misclassified as voice handoff
+- `src/lib/server/clinic.js` (`getSessionContext`): clinics are now projected through an
+  explicit allowlist (`PUBLIC_CLINIC_FIELDS`); `whatsapp_token` is never returned. The same
+  file's `updateClinic` allowlist no longer contains `whatsapp_token`, so it can no longer
+  be written to the Clinic entity.
+- `src/lib/core/channel.server.js`: the sender reads the token from Base44 secrets —
+  `secrets.get("WHATSAPP_ACCESS_TOKEN")` — instead of `clinic.whatsapp_token`.
+- `src/routes/_authed/settings/whatsapp.jsx`: the token input is gone. In its place a
+  "set token" flow: a local-only password field (never sent to the server) that generates
+  and copies the command `base44 secrets set WHATSAPP_ACCESS_TOKEN <token>` to run in the
+  terminal, or the secret can be set from Base44 Dashboard → Settings → Secrets. The
+  secrets note now lists all three required secrets.
+- `base44/entities/Clinic.jsonc`: `whatsapp_token` is marked deprecated in its description;
+  the field is kept only so old records don't break.
 
-- **Then:** the webhook parsed interactive button/list replies and
-  media captions into text; only `audio` triggered the `voice_or_media`
-  handoff, and other non-text messages were stored with a correct label
-  without running the bot turn.
-- **Now:** the backend webhook (`gateway/ingest.py` + `webhook_reply.py`)
-  does the same — text → one agent turn, voice note → handoff only,
-  media/location/contact/reaction without text → stored only, no agent run,
-  no handover. Contract §"WhatsApp webhook — verification".
+## P0-7 — Interactive/media misclassified as voice handoff (fixed)
 
-## Follow-ups still open (from the audit)
+- `src/routes/api/whatsapp/webhook.js`: `extractText()` parses
+  `interactive.button_reply.title` / `list_reply.title` into text, and uses image/video/
+  document captions when present. `mediaLabel()` labels `image/video/document/sticker/
+  location/contacts/reaction` correctly instead of "[رسالة صوتية]". Only `type === "audio"`
+  (voice note) triggers the `voice_or_media` handoff. Other non-text messages are stored
+  with their correct label, update `last_preview`, and do not run the bot turn or force a
+  handoff (staff see them in the inbox and reply themselves).
 
-1. **P0-3 needs an external scheduler:** `POST /api/jobs/run` is only an
-   endpoint. Set `JOBS_RUN_SECRET` on the backend and point an external
-   cron at it every 5–10 minutes. The dashboard's manual button is the
-   fallback, not the scheduler.
-2. **P0-2 status updates only match messages sent after the fix:**
-   outbound messages sent before the fix have no `wa_message_id` stored,
-   so their delivery/read receipts cannot be matched.
-3. **P0-7 media is stored, not ingested:** photos/documents/locations are
-   saved as labeled rows; there is still no media download, voice
-   transcription, or attachment UI.
-4. **P0-1 role check:** reception staff cannot change appointment status
-   — only managers (and platform admins). If reception needs this, the
-   role rule must be revisited deliberately.
+## Behavior changes / follow-ups still needed
+
+1. **P0-6 is app-level, not per-clinic:** Base44 secrets are global to the app, so
+   `WHATSAPP_ACCESS_TOKEN` is one token for all clinics. Clinics that previously each had
+   their own `whatsapp_token` will now share one number/token until a per-clinic secret
+   store exists. **Before going live, set the secret** (`base44 secrets set
+   WHATSAPP_ACCESS_TOKEN …`) and clear any old `whatsapp_token` values stored on Clinic
+   records — the field is deprecated but old values still sit in the database.
+2. **P0-3 needs an external scheduler:** `POST /api/jobs/run` is only an endpoint. Set
+   `JOBS_RUN_SECRET` and point an external cron at it every 5–10 minutes (see the file
+   header); no Base44 cron API was invented or verified. The dashboard's manual
+   "تشغيل المهام" button still works as a fallback.
+3. **P0-2 status updates only match messages sent after this fix:** outbound messages sent
+   before the fix have no `wa_message_id` stored, so their delivery/read receipts cannot
+   be matched and are skipped.
+4. **P0-7 media is stored, not ingested:** photos/documents/locations are saved as labeled
+   text rows; there is still no media download, voice transcription, or attachment UI
+   (that is P1 scope in the audit).
+5. **P0-1 role check:** reception staff can no longer change appointment status at all —
+   only managers (and platform admins). If reception needs this, the role rule must be
+   revisited deliberately.

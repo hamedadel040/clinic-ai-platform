@@ -1,144 +1,143 @@
-# AGENTS.md — clinic-ai-dashboard
+# AGENTS.md
 
-Plain Vite + React 19 static SPA (JavaScript, no TypeScript) that talks to
-our own FastAPI backend. Decoupled from the old platform in Phase 1
-(2026-12-05); data layer reconciled against the real backend contract in
-Phase 2. Full removal inventory: `BASE44-REMOVAL.md`. The backend API
-contract is the source of truth for every endpoint:
-`../../services/backend/API-CONTRACT.md`.
+## Project Context
 
-## Stack
+This is a Base44 app repository built with **TanStack Start** (React 19, plain JavaScript — no TypeScript): file-based routes, server functions and server routes, server-side rendering by default. Treat it as user-owned application code, keep changes focused on the user's request, and preserve the conventions below.
 
-- **This app**: Vite + `@vitejs/plugin-react`, client-side routing only
-  (`@tanstack/react-router`), TanStack Query for server state. `vite build`
-  emits static `dist/` — no SSR, no Worker, no server code in this repo.
-- **Backend**: FastAPI on Railway, `https://backend-production-b97c4a17.up.railway.app`
-  (override with `VITE_API_URL`). All data goes through it; this app never
-  touches Supabase or an LLM directly.
-- **Database**: Supabase Postgres, owned by the backend.
+Start with `README.md` for local setup and the publish workflow.
 
-## Run locally
+## Base44 References
+
+- CLI overview: https://docs.base44.com/developers/references/cli/get-started/overview.md
+- Agent skills: https://docs.base44.com/developers/backend/overview/skills.md
+
+If your agent supports Agent Skills, install or update Base44 skills before Base44-specific work:
 
 ```bash
-npm ci
-cp .env.example .env   # optional; VITE_API_URL defaults to the live Railway backend
-npm run dev            # Vite dev server, http://localhost:5173
-npm run build          # static output in dist/
-npm run lint           # eslint . --quiet — run before finishing code changes
+npx skills add base44/skills
 ```
 
-`VITE_API_URL` is public config (the backend origin), not a secret — it is
-compiled into the bundle. Never put a secret under `VITE_*`. No `.env` file
-is committed (`.gitignore` covers `.env*`).
+## Key Files
 
-## Deploy
+- `src/routes/__root.jsx`: the HTML document (`<html>`, `<head>` via `HeadContent`, `<Scripts />`) and the providers. There is **no `index.html`**.
+- `src/routes/*.jsx`: one page per file (`index.jsx` → `/`, `posts.$id.jsx` → `/posts/$id`). `src/routes/api/*.js`: server routes (raw HTTP endpoints). `src/routeTree.gen.ts` is generated on every dev/build run — never edit or commit it (it is the one TypeScript file, owned by the router plugin).
+- `src/lib/server-fns.js`: where server functions (`createServerFn`), the data layer pages call, go. The starter has none yet: create the file with the first one.
+- `src/start.js`: the Start instance; it applies `src/lib/auth-middleware.js` — `authMiddleware` to every server function and `base44RequestMiddleware` to every request — so each server function and server route handler gets `context.getBase44()` (returns a server-side SDK client acting as the visitor, created on first call) without opting in. Only call it when the handler needs Base44 — it requires the platform headers, and a handler that never calls it must still answer without them.
+- `src/server.js`, `src/lib/error-capture.js` and `src/lib/error-capture.server.js`: Base44 managed files that report the app's server errors to Base44, so its owner sees them as alerts. Each carries a version marker and Base44 replaces it with newer versions: never edit, move or delete them, keep `src/server.js` as `main` in `wrangler.jsonc`, and keep the two error-capture middlewares first in `src/start.js`. They change nothing a visitor gets back.
+- `src/lib/auth-middleware.js`: the server-side SDK client, built from the platform headers with `createClientFromRequest` and handed to every server function and server route as `context.getBase44()`. `src/api/base44Client.js`: the browser SDK client, same as the Base44 SPA template — leave it at that path, the builder tooling probes it.
+- `src/lib/AuthContext.jsx`: client-side session (`useAuth()`: `user`, `isAuthenticated`, `isLoadingAuth`, `authError`, `refresh`, `logout`, `navigateToLogin`), resolved after hydration as `authQuery` in the router's QueryClient (one `/me` call per page load when an access token is present, none for anonymous visitors; shared with the login gate, which reads it from the router context).
+- `src/components/auth/`: auth boilerplate — the auth pages and a login gate. Nothing imports it until you wire it in; see **Adding Authentication**.
+- `__root.jsx` renders `<Base44Scripts />` (from `base44:document`, a virtual module the Base44 Vite plugin serves) in `<body>` right before `<Scripts />`: the builder and analytics hooks an `index.html` app gets injected. Keep it there — never in `head()`, and not after `<Scripts />` (module scripts run in document order, so the error handlers must come before the app entry). Keep `data-react-root` on `<body>` too; the builder's preview bridge reads it.
+- App chrome: the starter has none. A shared header or nav is a component the app writes, rendered around `<Outlet />` by a layout route, so the auth pages stay outside it: `__root.jsx` while the app has no auth routes; `_authed.jsx` once it has them, with gated pages under `_authed/`; and if it also keeps public pages, a pathless `_site.jsx` rendering the same component, with those pages under `_site/`. The home page (`/`) is one file — `index.jsx`, `_authed/index.jsx` or `_site/index.jsx`: move it there, never copy it.
+- `src/components/ui/`: shadcn/ui kit (JSX, shared with the Base44 SPA template). `src/index.css` + `tailwind.config.js`: design tokens.
+- `vite.config.js`: `base44()` (sandbox/platform wiring), `cloudflare({ viteEnvironment: { name: "ssr" } })`, `tanstackStart()`, `react()`. The Cloudflare plugin runs the server in `workerd` and emits the build Base44's publish reads. Do not remove or reorder any of them. Keep `PREBUNDLE`: Vite bundles every runtime dependency in `package.json` at startup, for the browser and the server, so a package first imported mid-session can't make the server render load a second React. A new dependency joins it automatically.
+- `wrangler.jsonc`: the Worker's entry (`src/server.js`), compatibility date and `nodejs_compat`. Keep `main` and `nodejs_compat`. Bindings and `vars` in it are not deployed: secrets come from the Base44 dashboard / `base44 secrets set`.
 
-Vercel project `clinic-ai-platform`, root directory `apps/dashboard`,
-framework preset Vite. It runs `npm ci && npm run build` and serves `dist/`
-statically. Set `VITE_API_URL` in the Vercel project if the dashboard should
-point at anything other than the default Railway URL. Nothing in this app
-needs a serverless function.
+## Adding Authentication
 
-## Key files
+The starter ships no sign-in UI and no auth routes. `AuthProvider` resolves the visitor and `useAuth()` exposes it; everything else is boilerplate in `src/components/auth/` that renders nothing until a route or the header uses it. Wire in only what the app needs, and keep the components' flows, SDK calls and `returnTo` handling when you restyle them.
 
-- `index.html` — the document (Arabic, RTL, fonts). `src/main.jsx` mounts
-  the router; `src/router.jsx` builds it from the hand-maintained
-  `src/routeTree.js` (no generated route tree — update it by hand when a
-  route file is added, renamed or moved).
-- `src/routes/*.jsx` — one page per file. Gated pages live under
-  `src/routes/_authed/`; the gate is `src/components/auth/AuthGate.jsx`
-  (redirects anonymous visitors to `/login?returnTo=…`).
-- `src/lib/api.js` — the whole data layer: `apiFetch` (Bearer token from
-  `localStorage`, JSON error bodies → `ApiError` with `.status`) plus one
-  export per former server function, same names and same `({ data })` call
-  shape. Every endpoint is reconciled against the backend contract; the
-  file header notes the contract shapes (snake_case on the wire, camelCase
-  `data` fields from the pages). Do not invent endpoints here — if a
-  dashboard feature has no backend endpoint, note it in
-  `BASE44-REMOVAL.md` §9 instead.
-- `src/lib/auth.jsx` — `AuthProvider` / `useAuth()` (`user`,
-  `isAuthenticated`, `isLoadingAuth`, `authError`, `refresh`, `logout`,
-  `navigateToLogin`). Session resolves via `GET /api/auth/me` once per page
-  load, cached in the QueryClient. Token storage key: `clinic_auth_token`.
-  Logout also calls `POST /api/auth/logout` (best-effort) to revoke
-  server-side.
-- `src/components/app/ClinicContext.jsx` — `useClinic()` (`clinic`,
-  `clinics`, `isAdmin`, `canManage`, `setClinicId`, `refetch`), backed by
-  `GET /api/session`. The selected clinic id persists in `localStorage`
-  (`clinic_id`).
-- `src/lib/catalog.js` — module/package/adapter catalog (pure data). The
-  only storage adapter is `embedded`; Google Sheets was removed as a choice
-  in Phase 2 (the backend has no Sheets endpoint — see the removal doc §5).
-- `src/lib/core/time.js` — pure date helpers. `DAY_NAMES` is JS-indexed
-  (Sunday = 0); the backend agent's working hours use Python `weekday`
-  (Monday = 0) — `src/routes/_authed/settings/booking.jsx` converts at the
-  boundary, keep that conversion if the hours editor moves.
+- **Sign-in entry point**: a Sign in button calls `useAuth().navigateToLogin()`, which sends the visitor to `/login` and back to the current page; Sign out calls `useAuth().logout()`. On an app with its own auth pages `/login` is the app's route below; otherwise the platform serves it.
+- **Gated pages**: create the login gate once, then put every page that requires a session under `src/routes/_authed/` (`_authed/dashboard.jsx` → `/dashboard`). The gate resolves the session before any child loader runs, sends a signed-out visitor to `/login?returnTo=…` and shows the not-registered screen to a Base44 user who is not a user of this app; children read the visitor with `Route.useRouteContext().user`. Never re-implement the gate in a page.
 
-## Auth & roles (backend-enforced)
+```jsx
+// src/routes/_authed.jsx
+import { createFileRoute } from "@tanstack/react-router";
+import { AuthGateError, requireSignedIn } from "@/components/auth/AuthGate";
 
-- Sign-in: `POST /api/auth/login {email, password}` →
-  `{access_token, token_type, user, tenant_id}`. Register:
-  `POST /api/auth/register` → same shape, signed in immediately. There is
-  no MFA, no Google/social sign-in, no email OTP — the backend has no
-  endpoints for them, so don't re-add the UI.
-- Password reset: `POST /api/auth/forgot-password {email}` always answers
-  `{ok: true}`; `POST /api/auth/reset-password {token, new_password}`.
-  **No mailer is wired on the backend yet** — in production the reset token
-  cannot reach the user (contract §Gaps 1). The reset page reads `?token=`.
-- Roles: `admin` (platform) · `owner` · `manager` · `reception`. Appointment
-  status changes, clinic/agent settings and service/doctor edits require
-  `canManage` (admin/owner/manager); staff assignment is admin-only. The
-  backend enforces all of this — the UI's role checks are display-only.
-- The WhatsApp token never appears in this app: no token field, no token
-  value fetched or displayed. It lives as a Railway env var on the backend.
-  `PATCH /api/clinics/{id}` with `whatsapp_token` in the patch is 422.
-  The WhatsApp webhook URL shown in settings is
-  `${VITE_API_URL}/webhooks/whatsapp`.
+export const Route = createFileRoute("/_authed")({ ssr: false, beforeLoad: requireSignedIn, errorComponent: AuthGateError });
+```
 
-## Data shapes worth knowing
+- **The app's own auth pages** (an app with custom auth, which serves `/login` itself instead of the platform): create all five routes together, even when only one was asked for — each page links to the others, the reset email targets `/reset-password` and a Google or SSO sign-in that needs MFA comes back to `/mfa`. Each route file only wires a page component from `src/components/auth/`:
 
-- `GET /api/session` → `{user, isAdmin, canManage, clinics}`.
-- `GET /api/reports?clinic_id=` → `{totals, byStatus, bySource,
-  bookingsByDay, jobs, modules}`; `totals` carries `spendToday` (an
-  **estimate**, tokens × 6e-7) and `budget` — the budget is advisory, the
-  backend does not enforce it.
-- `GET /api/appointments?date=&clinic_id=` → `{date, appointments,
-  requests}`; `requests` are `status=requested` rows with no confirmed slot.
-- `GET /api/conversations?clinic_id=` → `{conversations}`; the contract has
-  **no `last_preview`** — the inbox list shows "—" for the preview until the
-  backend adds one.
-- `GET /api/conversations/{id}/messages` → `{messages}` (last 100, oldest
-  first). `POST …/messages {body}` is the staff reply: it pauses the bot on
-  the thread, and outside the 24 h customer-service window a plain-text
-  reply is refused with 403 (template required).
-- `POST /api/agent/simulate {phone, name, text, clinic_id}` →
-  `{paused, conversationId, reply, handoff, handoff_reason, grounding,
-  toolCalls: [{name, status}], tokens_in, tokens_out, messages}`. No LLM
-  configured → 503, never a fake reply.
-- `POST /api/jobs/run-now?clinic_id=` → `{total, done, failed, skipped,
-  retried}` — the manual "run jobs" button. The cron endpoint
-  `POST /api/jobs/run` takes a shared secret (`x-jobs-secret`), not a
-  Bearer token, so the dashboard never calls it.
-- `POST /api/clinics/{id}/modules {modules, storage_adapter?, plan?}` →
-  `{ok: true, clinic}` or `{ok: false, refused: [{module, missing}]}`.
-  `POST /api/clinics` takes only `{name, specialty, timezone?, currency?}` —
-  size/group_name/plan are applied afterwards (see
-  `src/routes/_authed/platform.jsx`).
-- `PATCH /api/clinics/{id}` takes `{patch: {...}}` — the patch must be
-  wrapped. `services`/`doctors`/`faq` lists in the patch **replace** the
-  clinic's rows; a service/doctor row without a name 422s the whole save
-  (the booking settings page drops blank rows first).
+| Route file | Path | Component |
+| --- | --- | --- |
+| `src/routes/login.jsx` | `/login` | `LoginPage` |
+| `src/routes/register.jsx` | `/register` | `RegisterPage` (register → email code → `verifyOtp` → `setToken`; never sign in right after `register`, the account is unverified) |
+| `src/routes/forgot-password.jsx` | `/forgot-password` | `ForgotPasswordPage` |
+| `src/routes/reset-password.jsx` | `/reset-password` | `ResetPasswordPage` (reads `?token=`) |
+| `src/routes/mfa.jsx` | `/mfa` | `MfaPage` (finishes a sign-in that needs MFA; opened directly, the two-factor authentication settings) |
 
-## Conventions
+```jsx
+// src/routes/login.jsx — the other three follow the same shape
+import { createFileRoute } from "@tanstack/react-router";
+import { LoginPage } from "@/components/auth/LoginPage";
 
-- JavaScript/JSX only — no `.ts`/`.tsx` files and no type annotations.
-- Data flows through the router + TanStack Query: `useQuery` for reads,
-  `useMutation` + `queryClient.invalidateQueries` for writes. Read
-  `window`/`document`/browser storage only in effects and handlers, never
-  in render or a `useState` initializer.
-- Pages are Arabic-first (RTL); the auth pages and simulator copy are
-  bilingual where noted. Keep user-facing strings in the page/i18n files,
-  not in `src/lib/api.js`.
-- Secret scan before finishing: `grep -rniE "token|secret|api[_-]?key|password"
-  src` should show only auth form fields and the `clinic_auth_token` key
-  name — no values.
+export const Route = createFileRoute("/login")({ ssr: false, head: () => ({ meta: [{ title: "Sign in" }] }), component: LoginPage });
+```
+
+  These pages render full-screen: keep them outside any layout route that renders app chrome (header, nav). Every page honors a same-origin `returnTo` (and the platform's `from_url`) via `safeReturnTo()` from `src/lib/authReturnTo.js` — keep that, never hardcode `/`. Sign-in goes through `loginWithMfa` (`src/lib/authMfa.js`) and `signInWithProvider` (`src/lib/authMfaFlow.js`). When the app requires MFA, `LoginPage` and `RegisterPage` return `<MfaScreen><MfaFlow … /></MfaScreen>` in place of the whole page (`MfaFlow` and `MfaManage` are card content: never nest them in another card), and `MfaManage` on `/mfa` enables, replaces and disables methods. Link to `/mfa` and add a forget-remembered-devices control (`session.forgetDevices`) only when asked; the link usually belongs on the profile or account page. Restyle or translate those screens, but keep every step and their `session-record-block` wrapper, which keeps codes out of session recordings; never edit the two helpers, call the MFA API directly or build other MFA screens.
+- **MCP consent**: an app with an MCP server needs `src/routes/oauth/consent.jsx` (`/oauth/consent`) rendering `ConsentPage`, with `ssr: false`. It handles the signed-out case itself, so keep it outside `_authed/`.
+
+## Server Security
+
+- Every server function and every server route is a public HTTP endpoint: anyone can call it directly, with any input, without going through your pages. A page's `beforeLoad`, redirect or hidden button protects nothing on the server.
+- `authMiddleware` only forwards the visitor's token; it does not reject anyone. A server function that needs a signed-in caller adds `.middleware([requireUser])` (from `src/lib/auth-middleware.js`) and reads `context.user`. Then check that this user may touch the records it asks for (owner, membership or role) before reading or changing them.
+- Validate input with `.validator(...)` (zod is installed) — never trust ids, emails or roles sent by the caller.
+- `context.getBase44().asServiceRole` bypasses every entity access rule. Use it only after `requireUser` plus an ownership/role check, or in a webhook that verifies its signature — never in a handler an anonymous caller reaches, and never to "fix" a page that renders empty for anonymous visitors.
+- Bound every input of a credit-spending function: `.max()` on strings and arrays, `z.enum` for choices.
+- The app's own code calls the server only through server functions, never by fetching one of its own routes. A server route (`src/routes/api/*`) is for a URL something else requests: a webhook or callback another service calls, a link or image the browser loads by itself (`<a href>`, `<img src>`), a feed or a public API. Those requests carry no visitor token, so such a route is public, verifies a webhook signature, or checks a short-lived signed token a server function issued. A route whose callers do send a Base44 token adds `server: { middleware: [requireUserRoute], handlers }` (from `src/lib/auth-middleware.js`): it answers anonymous callers with 401 and sets `context.user`. Put it only on `src/routes/api/*` files — a route's middleware also runs for every route under it.
+- Never forward, log or return incoming request headers: the platform's request headers carry a service credential for this app.
+- Secrets: set them with `base44 secrets set` and read them in server code only, with `import { secrets } from "base44:runtime"` → `secrets.get("NAME")` (never `process.env`). Anything under `import.meta.env.VITE_*` is compiled into the browser bundle — never put a secret there.
+- A route that opts into shared caching (`Cache-Control: public` / `s-maxage` in `headers()`) must render the same HTML for everyone: no per-user data and no `asServiceRole` reads in its loader.
+
+## AI Features
+
+- TanStack AI is installed (`@tanstack/ai`, `@tanstack/ai-openai`, `@tanstack/ai-react`) and runs on the Base44 AI gateway: no API key, usage billed to the app's AI credits. In server code only, build the adapter with `gatewayModel(context.getBase44())` from `src/lib/ai.server.js`. It calls the gateway as the app (service role), since an owner can restrict the gateway to server-side calls, so authenticate the caller before calling it. Tools keep using `context.getBase44()` and act as the caller. Keep model `"automatic"` unless the task needs a specific one; named models cost more credits.
+- Every AI call spends the app owner's credits, so an AI endpoint follows the Server Security rules above: sign-in required, input validated, and the loop bounded with `agentLoopStrategy: maxIterations(n)`.
+- A chat UI streams from a server function: its handler returns the `chat(...)` stream, and `useChat` reads it through `fetcher`. Tools are ordinary server code and run as the signed-in caller:
+
+```js
+// src/lib/chat.js
+import { chat, maxIterations, toolDefinition } from "@tanstack/ai";
+import { createServerFn } from "@tanstack/react-start";
+import { z } from "zod";
+import { gatewayModel } from "@/lib/ai.server";
+import { requireUser } from "@/lib/auth-middleware";
+
+export const chatWithAssistant = createServerFn({ method: "POST" })
+  .middleware([requireUser])
+  .validator(z.object({ messages: z.array(z.any()).max(40) }))
+  .handler(({ data, context }) => {
+    const base44 = context.getBase44();
+    const listOrders = toolDefinition({
+      name: "listOrders",
+      description: "The caller's recent orders, optionally filtered by status",
+      inputSchema: z.object({ status: z.string().optional() }),
+    }).server(({ status }) => base44.entities.Order.filter(status ? { status } : {}, "-created_date", 20));
+
+    return chat({
+      adapter: gatewayModel(base44),
+      messages: data.messages,
+      systemPrompts: ["You help customers with their orders."],
+      tools: [listOrders],
+      agentLoopStrategy: maxIterations(5),
+    });
+  });
+```
+
+- In the page, `useChat` streams the reply. Messages are `{ id, role, parts }`; render `part.content` for `part.type === "text"`. Give the page `ssr: false`, as for any per-user page.
+
+```jsx
+import { useChat } from "@tanstack/ai-react";
+import { chatWithAssistant } from "@/lib/chat";
+
+const { messages, sendMessage, isLoading } = useChat({
+  // send only the recent history: the server caps it, and a long chat would otherwise fail every turn
+  fetcher: ({ messages }, { signal }) => chatWithAssistant({ data: { messages: messages.slice(-40) }, signal }),
+});
+```
+
+- For AI work without a chat (summaries, classification, background agents), call `chat({ adapter, messages, stream: false })` inside a server function and return its result, or pass `outputSchema` (a zod schema) for typed JSON.
+
+## Working Notes
+
+- `npm run dev` runs the TanStack dev server (Vite); server code runs in `workerd`, exactly as in production.
+- `npm run build` emits `dist/client` (static assets), `dist/server` (the Worker) and `.wrangler/deploy/config.json` (what publish reads). Never commit any of them.
+- Read secrets inside a handler with `secrets.get("NAME")` from `base44:runtime`. Never from client code.
+- Data flows through the router: `loader` + `Route.useLoaderData()` for reads, `useServerFn` + TanStack Query mutations for writes. Every server function and server route already runs as the caller through `context.getBase44()`. The router creates the `QueryClient` per request (`src/router.jsx`); never share one across requests with a module-level client. To read through TanStack Query instead, prefetch in the loader with `context.queryClient.ensureQueryData(options)` and read the same options with `useSuspenseQuery` in the component: `setupRouterSsrQueryIntegration` sends the server-fetched cache to the browser, so it is not fetched twice. That cache is embedded in the HTML, so the shared-cache rule above applies to it.
+- `ssr: false` only on pages that need the signed-in user, so personal data never lands in cacheable HTML, and on the auth pages and `oauth/consent` as wired above; every other page (home, listings, details, tools, pages with only browser state) stays SSR'd and may opt into edge caching via the route's `headers()` (`Cache-Control: public, s-maxage=…`).
+- Server and first client render must match: read `window`, `document` and browser storage only in effects and handlers (never in render or a `useState` initializer), and format dates and numbers with an explicit locale and time zone.
+- `/api/apps/**`, `/api/app-logs/**` and `/ws-user-apps/**` belong to the Base44 platform API — never define routes under them.
+- When working locally, prefer the Base44 CLI (`base44 dev`, `base44 deploy`, `base44 secrets set`) over adding npm scripts for Base44 tasks.
+- Run `npm run lint` before finishing code changes. Write JavaScript/JSX only — no `.ts`/`.tsx` files and no type annotations (the generated `src/routeTree.gen.ts` is the sole exception and is never hand-edited).

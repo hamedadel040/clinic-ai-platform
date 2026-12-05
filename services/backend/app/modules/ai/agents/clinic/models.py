@@ -33,11 +33,13 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
     Text,
     UniqueConstraint,
+    and_,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -197,6 +199,30 @@ class Appointment(TenantMixin, TimestampMixin, Base):
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     conversation_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     preferred_time: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
+#: Double-booking backstop: one confirmed/requested appointment per
+#: (clinic, doctor, start time). The advisory lock in the booking tools
+#: serializes the check+insert; this index is the hard guarantee when
+#: two turns slip through anyway (and the reason the tools catch
+#: IntegrityError and return `slot_taken` with alternatives instead of
+#: crashing). Requests with no slot (starts_at NULL) never collide —
+#: Postgres and SQLite both treat NULLs as distinct here.
+Index(
+    "uq_appointments_doctor_slot",
+    Appointment.clinic_id,
+    Appointment.doctor_id,
+    Appointment.starts_at,
+    unique=True,
+    postgresql_where=and_(
+        Appointment.status.in_(("confirmed", "requested")),
+        Appointment.starts_at.is_not(None),
+    ),
+    sqlite_where=and_(
+        Appointment.status.in_(("confirmed", "requested")),
+        Appointment.starts_at.is_not(None),
+    ),
+)
 
 
 class WaitlistEntry(TenantMixin, TimestampMixin, Base):

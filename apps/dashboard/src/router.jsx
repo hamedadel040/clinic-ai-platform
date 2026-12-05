@@ -1,12 +1,13 @@
 import { createRouter } from "@tanstack/react-router";
-import { routeTree } from "./routeTree";
+import { setupRouterSsrQueryIntegration } from "@tanstack/react-router-ssr-query";
+import { routeTree } from "./routeTree.gen";
 import { DefaultCatchBoundary } from "@/components/DefaultCatchBoundary";
 import { NotFound } from "@/components/NotFound";
+import { createQueryClient } from "@/lib/query-client";
 
-// Client-only router: no SSR, no TanStack Start, no ssr-query integration.
-// The QueryClient is created once in src/main.jsx and passed in as context.
-export function getRouter(queryClient) {
-  return createRouter({
+export function getRouter() {
+  const queryClient = createQueryClient();
+  const router = createRouter({
     routeTree,
     context: { queryClient },
     defaultPreload: "intent",
@@ -15,4 +16,7 @@ export function getRouter(queryClient) {
     defaultNotFoundComponent: () => <NotFound />,
     scrollRestoration: true,
   });
+  // Provides QueryClientProvider and ships queries fetched during SSR to the browser cache.
+  setupRouterSsrQueryIntegration({ router, queryClient });
+  return router;
 }

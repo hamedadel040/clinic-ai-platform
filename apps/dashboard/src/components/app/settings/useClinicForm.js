@@ -1,17 +1,18 @@
 import { useEffect, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
+import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
 import { useClinic } from "@/components/app/ClinicContext";
-import { updateClinic } from "@/lib/api";
+import { updateClinic } from "@/lib/server/clinic";
 
 export default function useClinicForm() {
   const { clinic, canManage, refetch } = useClinic();
-  const saveFn = updateClinic;
+  const saveFn = useServerFn(updateClinic);
   const [form, setForm] = useState(null);
 
   useEffect(() => {
     if (clinic) setForm({ ...clinic });
-  }, [clinic?.id, clinic?.updated_at]);
+  }, [clinic?.id, clinic?.updated_date]);
 
   const mutation = useMutation({
     mutationFn: (patch) => saveFn({ data: { clinicId: clinic.id, patch } }),

@@ -1,0 +1,134 @@
+{
+  "name": "Message",
+  "type": "object",
+  "properties": {
+    "clinic_id": {
+      "type": "string"
+    },
+    "conversation_id": {
+      "type": "string"
+    },
+    "direction": {
+      "type": "string",
+      "enum": [
+        "in",
+        "out"
+      ],
+      "enumColors": [
+        "blue",
+        "green"
+      ]
+    },
+    "sender": {
+      "type": "string",
+      "enum": [
+        "patient",
+        "bot",
+        "staff",
+        "system"
+      ],
+      "enumColors": [
+        "gray",
+        "green",
+        "purple",
+        "yellow"
+      ]
+    },
+    "body": {
+      "type": "string"
+    },
+    "channel": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "received",
+        "sent",
+        "delivered",
+        "read",
+        "simulated",
+        "not_configured",
+        "failed"
+      ],
+      "enumColors": [
+        "blue",
+        "green",
+        "teal",
+        "purple",
+        "gray",
+        "yellow",
+        "red"
+      ]
+    },
+    "wa_message_id": {
+      "type": "string"
+    },
+    "intent": {
+      "type": "string"
+    },
+    "tool_calls": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "error": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "clinic_id",
+    "conversation_id"
+  ],
+  "rls": {
+    "read": {
+      "$or": [
+        {
+          "data.clinic_id": "{{user.data.clinic_id}}"
+        },
+        {
+          "user_condition": {
+            "role": "admin"
+          }
+        }
+      ]
+    },
+    "create": {
+      "$or": [
+        {
+          "data.clinic_id": "{{user.data.clinic_id}}"
+        },
+        {
+          "user_condition": {
+            "role": "admin"
+          }
+        }
+      ]
+    },
+    "update": {
+      "$or": [
+        {
+          "data.clinic_id": "{{user.data.clinic_id}}"
+        },
+        {
+          "user_condition": {
+            "role": "admin"
+          }
+        }
+      ]
+    },
+    "delete": {
+      "$or": [
+        {
+          "data.clinic_id": "{{user.data.clinic_id}}"
+        },
+        {
+          "user_condition": {
+            "role": "admin"
+          }
+        }
+      ]
+    }
+  }
+}

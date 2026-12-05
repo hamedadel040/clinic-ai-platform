@@ -116,6 +116,30 @@ async def schedule_reminders(
     return jobs
 
 
+async def cancel_pending_jobs(
+    session: AsyncSession,
+    appointment_id: uuid.UUID,
+    *,
+    kinds: tuple[str, ...] | None = None,
+) -> int:
+    """Cancel an appointment's still-pending jobs (reschedule re-arms them).
+
+    A rescheduled appointment must not keep the old time's reminders:
+    pending rows for the given kinds are flipped to ``cancelled``.
+    Returns how many rows were cancelled.
+    """
+    query = select(ClinicAgentJob).where(
+        ClinicAgentJob.appointment_id == appointment_id,
+        ClinicAgentJob.status == "pending",
+    )
+    if kinds:
+        query = query.where(ClinicAgentJob.kind.in_(list(kinds)))
+    rows = (await session.execute(query)).scalars().all()
+    for job in rows:
+        job.status = "cancelled"
+    return len(rows)
+
+
 async def schedule_no_show_followup(
     session: AsyncSession, ctx: ToolContext, appointment: Appointment
 ) -> ClinicAgentJob:

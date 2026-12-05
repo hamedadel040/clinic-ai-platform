@@ -11,11 +11,19 @@ bounce there.
 Bounds: ``max_iterations`` tool rounds (default 6), one regen, and the
 caller's per-call timeout. The runner never invents a fact — every
 number the model may quote comes from a tool result it executed.
+
+The runner also owns the turn's time budget: it stops STARTING new
+model calls once ``timeout_seconds`` of wall clock has passed (the old
+code passed the same timeout to every call, so 6 rounds could run
+6×45s). And a model call that returns neither content nor tool calls
+is treated as an empty draft and re-asked once, instead of silently
+returning nothing.
 """
 
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from dataclasses import dataclass, field
 
@@ -49,6 +57,10 @@ class AgentRunResult:
     run_id: uuid.UUID | None = None
     guardrail_decision: str = "allow"
     guardrail_reason: str = ""
+    # The model itself called handover_to_human (the tool already recorded
+    # the handover row — the caller only needs to KNOW, not re-record).
+    # None when the model never escalated.
+    handover_reason: str | None = None
 
 
 class SimpleRunner:
@@ -75,8 +87,10 @@ class SimpleRunner:
         style_directive: StyleDirective | None = None,
         image_urls: list[str] | None = None,
         timeout_seconds: float = 45.0,
+        history: list[dict] | None = None,
     ) -> AgentRunResult:
         run_id = uuid.uuid4()
+        started = time.monotonic()
         ctx = ToolContext(
             session=session,
             tenant_id=tenant_id,
@@ -88,7 +102,16 @@ class SimpleRunner:
         system_prompt = compose_system_prompt(
             clinic_name=clinic.name,
             persona_prompt=clinic.persona_prompt,
-            style_directive=style_directive,
+            # The clinic's own voice settings are the default when the
+            # caller doesn't supply a style directive — dialect /
+            # response_language used to be silently ignored by both
+            # callers, so the agent always ran with no dialect line.
+            style_directive=style_directive
+            or StyleDirective(
+                dialect=clinic.dialect or "gulf",
+                response_language=clinic.response_language or "ar",
+            ),
+            greeting=clinic.greeting,
         )
         messages: list[dict] = [{"role": "system", "content": system_prompt}]
         if context_lines:
@@ -101,6 +124,15 @@ class SimpleRunner:
             messages.append(
                 {"role": "system", "content": f"معلومات مسترجعة من العيادة:\n{knowledge_context}"}
             )
+        if history:
+            # The thread so far, oldest first — this is the agent's
+            # memory. Without it the model sees each turn as the first
+            # one and re-asks for data the patient already gave.
+            messages.extend(
+                {"role": item["role"], "content": item["content"]}
+                for item in history
+                if item.get("role") in ("user", "assistant") and item.get("content")
+            )
         user_content: str | list[dict] = user_message
         if image_urls:
             parts: list[dict] = [{"type": "text", "text": user_message}]
@@ -109,16 +141,31 @@ class SimpleRunner:
             user_content = parts
         messages.append({"role": "user", "content": user_content})
 
+        def _remaining_timeout() -> float:
+            """Time left in the turn budget (never negative)."""
+            return max(0.0, timeout_seconds - (time.monotonic() - started))
+
         tool_calls_made: list[dict] = []
         shown_service_ids: list[str] = []
         media: list[dict] = []
         tokens_in = 0
         tokens_out = 0
         draft: str | None = None
+        handover_reason: str | None = None
+        # Identical tool calls in one turn: the model sometimes re-asks
+        # for a result it already has (a second search for the same
+        # service). Re-dispatching is wasted work and, worse, a second
+        # booking-shaped call could double-apply a side effect — serve
+        # the cached outcome instead.
+        tool_cache: dict[str, dict] = {}
 
         for _round in range(self.max_iterations):
+            if _remaining_timeout() <= 0:
+                # Turn budget spent: stop starting new model calls.
+                logger.info("clinic.runner_deadline run_id=%s", run_id)
+                break
             response = await self.client.complete(
-                messages, tools=tool_specs.tool_schemas(), timeout=timeout_seconds
+                messages, tools=tool_specs.tool_schemas(), timeout=_remaining_timeout()
             )
             tokens_in += int((response.usage or {}).get("prompt_tokens") or 0)
             tokens_out += int((response.usage or {}).get("completion_tokens") or 0)
@@ -129,7 +176,19 @@ class SimpleRunner:
             assistant_tool_calls = []
             tool_messages = []
             for call in response.tool_calls:
-                outcome = await tool_specs.dispatch(ctx, call.name, call.arguments)
+                import json as _json
+
+                cache_key = _json.dumps(
+                    {"name": call.name, "arguments": call.arguments},
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    default=str,
+                )
+                if cache_key in tool_cache:
+                    outcome = tool_cache[cache_key]
+                else:
+                    outcome = await tool_specs.dispatch(ctx, call.name, call.arguments)
+                    tool_cache[cache_key] = outcome
                 record = {"name": call.name, "status": outcome["status"]}
                 if outcome["status"] == "ok":
                     record["result"] = outcome["result"]
@@ -137,6 +196,14 @@ class SimpleRunner:
                     record["error"] = outcome.get("error")
                 tool_calls_made.append(record)
                 self._collect_shown(call.name, outcome, shown_service_ids, media)
+                if (
+                    call.name == "handover_to_human"
+                    and outcome.get("status") == "ok"
+                    and handover_reason is None
+                ):
+                    # The tool already recorded the handover row; the
+                    # caller only needs the reason (see TurnOutcome).
+                    handover_reason = (outcome.get("result") or {}).get("reason")
                 assistant_tool_calls.append(
                     {
                         "id": call.id,
@@ -155,8 +222,28 @@ class SimpleRunner:
             messages.append(assistant_message)
             messages.extend(tool_messages)
         else:
-            # Ran out of rounds without a final message: ask for one.
-            response = await self.client.complete(messages, tools=None, timeout=timeout_seconds)
+            # Ran out of rounds without a final message: ask for one,
+            # if the budget allows.
+            if _remaining_timeout() > 0:
+                response = await self.client.complete(
+                    messages, tools=None, timeout=_remaining_timeout()
+                )
+                tokens_in += int((response.usage or {}).get("prompt_tokens") or 0)
+                tokens_out += int((response.usage or {}).get("completion_tokens") or 0)
+                draft = response.content
+
+        if not draft and _remaining_timeout() > 0:
+            # The model said nothing (no content, no tool calls) — re-ask
+            # once with a nudge instead of returning a silent turn.
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "رد على المريض بجملة قصيرة — متسيبش الرسالة من غير رد.",
+                }
+            )
+            response = await self.client.complete(
+                messages, tools=None, timeout=_remaining_timeout()
+            )
             tokens_in += int((response.usage or {}).get("prompt_tokens") or 0)
             tokens_out += int((response.usage or {}).get("completion_tokens") or 0)
             draft = response.content
@@ -164,14 +251,23 @@ class SimpleRunner:
         if draft:
             # The one grounded regen (the coordinator re-checks afterwards).
             facts = facts_from_tool_calls(tool_calls_made)
+            # Numerals the patient stated (this turn + earlier turns) are
+            # grounded echoes, not invented facts — see grounding.py.
+            patient_messages = [user_message] + [
+                item.get("content") or ""
+                for item in (history or [])
+                if item.get("role") == "user" and item.get("content")
+            ]
             if facts:
-                reason = check_grounding(draft, facts)
+                reason = check_grounding(draft, facts, patient_messages)
             else:
                 reason = check_unsourced_numerals(draft, user_message)
-            if reason is not None:
+            if reason is not None and _remaining_timeout() > 0:
                 logger.info("clinic.grounding_regen reason=%s", reason)
                 messages.append({"role": "user", "content": CORRECTION_INSTRUCTION})
-                regen = await self.client.complete(messages, tools=None, timeout=timeout_seconds)
+                regen = await self.client.complete(
+                    messages, tools=None, timeout=_remaining_timeout()
+                )
                 tokens_in += int((regen.usage or {}).get("prompt_tokens") or 0)
                 tokens_out += int((regen.usage or {}).get("completion_tokens") or 0)
                 draft = regen.content or draft
@@ -184,6 +280,7 @@ class SimpleRunner:
             tokens_in=tokens_in,
             tokens_out=tokens_out,
             run_id=run_id,
+            handover_reason=handover_reason,
         )
 
     @staticmethod

@@ -1,11 +1,12 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
 import { useClinic } from "@/components/app/ClinicContext";
 import ConversationList from "@/components/app/inbox/ConversationList";
 import ChatThread from "@/components/app/inbox/ChatThread";
-import { getThread, listConversations, sendStaffReply, setBotPaused } from "@/lib/api";
+import { getThread, listConversations, sendStaffReply, setBotPaused } from "@/lib/server/inbox";
 
 export const Route = createFileRoute("/_authed/inbox")({
   component: InboxPage,
@@ -17,10 +18,10 @@ const DEFAULT_W = 300;
 
 function InboxPage() {
   const { clinic } = useClinic();
-  const fetchList = listConversations;
-  const fetchThread = getThread;
-  const reply = sendStaffReply;
-  const toggle = setBotPaused;
+  const fetchList = useServerFn(listConversations);
+  const fetchThread = useServerFn(getThread);
+  const reply = useServerFn(sendStaffReply);
+  const toggle = useServerFn(setBotPaused);
   const qc = useQueryClient();
 
   const [activeId, setActiveId] = useState(null);

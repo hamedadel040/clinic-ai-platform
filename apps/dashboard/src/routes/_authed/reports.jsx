@@ -1,12 +1,13 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
 import { Play, Loader2 } from "lucide-react";
 import PageHeader from "@/components/app/PageHeader";
 import StatCard from "@/components/app/StatCard";
 import { useClinic } from "@/components/app/ClinicContext";
-import { getReports } from "@/lib/api";
-import { runDueJobs } from "@/lib/api";
+import { getReports } from "@/lib/server/reports";
+import { runDueJobs } from "@/lib/server/agent";
 import { STATUS_LABELS, APPOINTMENT_SOURCES } from "@/lib/catalog";
 
 export const Route = createFileRoute("/_authed/reports")({
@@ -35,8 +36,8 @@ function pct(value, total) {
 
 function ReportsPage() {
   const { clinic } = useClinic();
-  const fetchReports = getReports;
-  const runJobs = runDueJobs;
+  const fetchReports = useServerFn(getReports);
+  const runJobs = useServerFn(runDueJobs);
   const qc = useQueryClient();
 
   const query = useQuery({
@@ -139,7 +140,7 @@ function ReportsPage() {
             <thead>
               <tr className="text-muted-foreground">
                 <th className="pb-2 font-medium">النوع</th>
-                <th className="pb-2 font-medium">الهاتف</th>
+                <th className="pb-2 font-medium">الموديول</th>
                 <th className="pb-2 font-medium">الوقت</th>
                 <th className="pb-2 font-medium">الحالة</th>
               </tr>
@@ -148,7 +149,7 @@ function ReportsPage() {
               {(data?.jobs || []).slice(0, 10).map((job) => (
                 <tr key={job.id} className="border-t border-black/5">
                   <td className="py-2 font-mono">{job.type}</td>
-                  <td className="py-2 font-mono text-[10.5px]">{job.patient_phone || "—"}</td>
+                  <td className="py-2 text-muted-foreground">{job.module}</td>
                   <td className="py-2 font-mono text-[10.5px]">{String(job.run_at || "").slice(0, 16).replace("T", " ")}</td>
                   <td className="py-2">{job.status}</td>
                 </tr>
