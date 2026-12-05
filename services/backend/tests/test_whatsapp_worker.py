@@ -499,6 +499,92 @@ class WorkerTestCase(unittest.IsolatedAsyncioTestCase):
             "Bearer env-fake-token",
         )
 
+    # -- settings screen <-> worker unification (review-2 item 6) ------
+    # The number saved on the clinic (the settings screen) is the
+    # send number; the token comes from the Integration row / env.
+    async def _set_clinic_number(self, number):
+        self.seed["clinic"].whatsapp_phone_number_id = number
+        await self.session.commit()
+
+    async def test_clinic_number_with_env_token_drives_send(self):
+        # The screen saved the number, the env carries only the token
+        # (no env number at all): the worker still sends, from the
+        # saved number. Before the unification this was a silent
+        # no-send — the worker never looked at the clinic field.
+        await self._set_clinic_number(PHONE_NUMBER_ID)
+        settings.whatsapp_access_token = "env-fake-token"
+        settings.whatsapp_phone_number_id = ""
+        conversation = await self._conversation()
+        message = await self._queue_text(conversation)
+        result = await self._drain()
+        self.assertEqual(result["sent"], 1, result)
+        self.assertEqual(
+            self.fake.requests[0]["path"], f"/v27.0/{PHONE_NUMBER_ID}/messages")
+        stored = await self._message(message.id)
+        self.assertEqual(stored.status, "sent")
+
+    async def test_clinic_number_agrees_with_integration_sends(self):
+        await self._seed_integration()
+        await self._set_clinic_number(PHONE_NUMBER_ID)
+        conversation = await self._conversation()
+        await self._queue_text(conversation)
+        result = await self._drain()
+        self.assertEqual(result["sent"], 1, result)
+        self.assertEqual(
+            self.fake.requests[0]["path"], f"/v27.0/{PHONE_NUMBER_ID}/messages")
+
+    async def test_clinic_number_mismatch_with_integration_skips(self):
+        # Saved number disagrees with the connected credentials: the
+        # channel is a mismatch, the worker sends nothing (and burns
+        # no retries), and the drain says why.
+        await self._seed_integration()
+        await self._set_clinic_number("999999999999999")
+        conversation = await self._conversation()
+        message = await self._queue_text(conversation)
+        result = await self._drain()
+        self.assertTrue(result["skipped_no_credentials"])
+        self.assertEqual(result.get("connection_reason"), "number_mismatch")
+        self.assertEqual(result["sent"], 0)
+        self.assertEqual(len(self.fake.requests), 0)
+        stored = await self._message(message.id)
+        self.assertEqual(stored.status, "queued")
+        self.assertEqual(stored.send_attempts, 0)
+
+    async def test_clinic_number_without_token_skips(self):
+        await self._set_clinic_number(PHONE_NUMBER_ID)
+        conversation = await self._conversation()
+        message = await self._queue_text(conversation)
+        result = await self._drain()
+        self.assertTrue(result["skipped_no_credentials"])
+        self.assertEqual(result.get("connection_reason"), "no_token")
+        self.assertEqual(result["sent"], 0)
+        stored = await self._message(message.id)
+        self.assertEqual(stored.status, "queued")
+
+    async def test_connection_status_reasons(self):
+        from app.modules.conversations.worker import whatsapp_connection_status
+
+        # Nothing anywhere: no_number, and no token value in the dict.
+        status = await whatsapp_connection_status(self.session, TENANT_ID)
+        self.assertFalse(status["connected"])
+        self.assertEqual(status["reason"], "no_number")
+        self.assertIsNone(status["phone_number_id"])
+        self.assertNotIn("access_token", json.dumps(status))
+        # Number saved, no token: no_token.
+        await self._set_clinic_number(PHONE_NUMBER_ID)
+        status = await whatsapp_connection_status(self.session, TENANT_ID)
+        self.assertEqual(status["reason"], "no_token")
+        self.assertEqual(status["phone_number_id"], PHONE_NUMBER_ID)
+        self.assertEqual(status["number_source"], "clinic")
+        self.assertIsNone(status["token_source"])
+        # Matching Integration: connected, token source named, never valued.
+        await self._seed_integration()
+        status = await whatsapp_connection_status(self.session, TENANT_ID)
+        self.assertTrue(status["connected"])
+        self.assertEqual(status["reason"], "connected")
+        self.assertEqual(status["token_source"], "integration")
+        self.assertNotIn(FAKE_TOKEN, json.dumps(status))
+
     # -- webhook ingest drain ---------------------------------------------
 
     async def test_webhook_drain_stores_inbound_and_applies_status(self):

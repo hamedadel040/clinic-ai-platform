@@ -115,7 +115,10 @@ class TestLlmKeyAndReschedule(unittest.TestCase):
 
         async def _cleanup():
             async with SessionLocal() as session:
+                from app.modules.platform.models import Integration
+
                 tenants = [cls.tenant_c, cls.tenant_d]
+                await session.execute(delete(Integration).where(Integration.tenant_id.in_(tenants)))
                 await session.execute(delete(ClinicAgentJob).where(ClinicAgentJob.tenant_id.in_(tenants)))
                 await session.execute(delete(Appointment).where(Appointment.tenant_id.in_(tenants)))
                 await session.execute(delete(ClinicLlmKey).where(ClinicLlmKey.tenant_id.in_(tenants)))
@@ -457,93 +460,77 @@ class TestLlmKeyAndReschedule(unittest.TestCase):
         self.assertEqual(bad_doc.status_code, 422)
 
 
-    # ------------------------------------------------------------ PATCH move
-    # PATCH /api/appointments/{id} used to apply starts_at/ends_at/
-    # doctor_id raw, with no validation at all — the last hole of the
-    # §3e class. It now goes through the same shared rulebook
-    # (booking_validation) as the agent, the manual booking path and
-    # the reschedule endpoint.
-    def test_patch_move_to_taken_slot_rejected(self):
+    # ------------------------------------------------------------ PATCH slot forbid
+    # Review-2 P1-4 (STRICTER than the finish-sale-ready validate-on-
+    # PATCH rule): PATCH /api/appointments/{id} must not change a slot
+    # at all. Any starts_at / ends_at / doctor_id / service_id key is
+    # a 422 pointing at POST .../reschedule — even a valid move, even
+    # a value equal to the current one. PATCH owns status transitions
+    # and non-slot fields only.
+    def test_patch_slot_fields_forbidden(self):
         starts_a = _future_weekday_at(10, 0, days_ahead=7)
         starts_b = _future_weekday_at(12, 0, days_ahead=7)
         a = self._make_appointment(starts_a, phone="+966500000201", doctor_id=self.doctor_c_id)
         b = self._make_appointment(starts_b, phone="+966500000202", doctor_id=self.doctor_c_id)
-        # B onto A's slot via PATCH: 409, and B did not move.
-        clash = self.client.patch(
-            f"/api/appointments/{b['id']}", headers=self._owner_c,
-            json={"starts_at": starts_a.isoformat()})
-        self.assertEqual(clash.status_code, 409, clash.text)
+        # A move that would be perfectly valid via reschedule is still
+        # refused here — including onto a free slot, and including a
+        # value equal to the appointment's own current time.
+        for payload in (
+            {"starts_at": _future_weekday_at(13, 0, days_ahead=7).isoformat()},
+            {"starts_at": starts_b.isoformat()},
+            {"ends_at": (starts_b + timedelta(minutes=45)).isoformat()},
+            {"doctor_id": str(self.doctor2_c_id)},
+            {"service_id": str(uuid.uuid4())},
+            {"starts_at": starts_a.isoformat(), "doctor_id": str(self.doctor_c_id)},
+        ):
+            resp = self.client.patch(
+                f"/api/appointments/{b['id']}", headers=self._owner_c, json=payload)
+            self.assertEqual(resp.status_code, 422, f"{payload}: {resp.text}")
+            self.assertIn("reschedule", resp.json()["detail"])
+        # Nothing moved: B is exactly where it was.
         still = self.client.get(f"/api/appointments/{b['id']}", headers=self._owner_c)
         got = datetime.fromisoformat(still.json()["starts_at"].replace("Z", "+00:00"))
         self.assertEqual(got, starts_b.astimezone(UTC))
+        self.assertEqual(still.json()["doctor_id"], str(self.doctor_c_id))
+        # The same move via the reschedule endpoint still works.
+        moved = self.client.post(
+            f"/api/appointments/{b['id']}/reschedule", headers=self._owner_c,
+            json={"starts_at": _future_weekday_at(13, 0, days_ahead=7).isoformat()})
+        self.assertEqual(moved.status_code, 200, moved.text)
 
-    def test_patch_move_to_past_and_outside_hours_rejected(self):
+    def test_patch_slot_forbidden_even_when_status_mixed_in(self):
+        # A body mixing a status change with a slot change applies
+        # neither half: the 422 comes before any mutation.
         starts = _future_weekday_at(10, 0, days_ahead=8)
         appt = self._make_appointment(starts, phone="+966500000203", doctor_id=self.doctor_c_id)
-        past = self.client.patch(
+        resp = self.client.patch(
             f"/api/appointments/{appt['id']}", headers=self._owner_c,
-            json={"starts_at": (datetime.now(UTC) - timedelta(days=2)).isoformat()})
-        self.assertEqual(past.status_code, 422, past.text)
-        late = _future_weekday_at(19, 0, days_ahead=8)
-        outside = self.client.patch(
+            json={"status": "completed",
+                  "starts_at": _future_weekday_at(11, 0, days_ahead=8).isoformat()})
+        self.assertEqual(resp.status_code, 422, resp.text)
+        self.assertIn("reschedule", resp.json()["detail"])
+        still = self.client.get(f"/api/appointments/{appt['id']}", headers=self._owner_c)
+        self.assertEqual(still.json()["status"], "confirmed")
+        got = datetime.fromisoformat(still.json()["starts_at"].replace("Z", "+00:00"))
+        self.assertEqual(got, starts.astimezone(UTC))
+
+    def test_patch_status_transitions_still_work(self):
+        # 15:00, not 10:00: days_ahead=8 lands on a Sunday, so
+        # _future_weekday_at skips it to Monday 10:00 — the slot the
+        # mixed test above already holds.
+        starts = _future_weekday_at(15, 0, days_ahead=9)
+        appt = self._make_appointment(starts, phone="+966500000204", doctor_id=self.doctor_c_id)
+        ok = self.client.patch(
             f"/api/appointments/{appt['id']}", headers=self._owner_c,
-            json={"starts_at": late.isoformat()})
-        self.assertEqual(outside.status_code, 409, outside.text)
+            json={"status": "completed"})
+        self.assertEqual(ok.status_code, 200, ok.text)
+        self.assertEqual(ok.json()["status"], "completed")
+        # Unknown status is still 422 (not the slot error).
         bad = self.client.patch(
             f"/api/appointments/{appt['id']}", headers=self._owner_c,
-            json={"starts_at": "not-a-time"})
+            json={"status": "nope"})
         self.assertEqual(bad.status_code, 422, bad.text)
-
-    def test_patch_move_happy_path_and_cancelled_rejected(self):
-        starts = _future_weekday_at(10, 0, days_ahead=9)
-        appt = self._make_appointment(starts, phone="+966500000204", doctor_id=self.doctor_c_id)
-        new_starts = _future_weekday_at(11, 0, days_ahead=9)
-        moved = self.client.patch(
-            f"/api/appointments/{appt['id']}", headers=self._owner_c,
-            json={"starts_at": new_starts.isoformat()})
-        self.assertEqual(moved.status_code, 200, moved.text)
-        body = moved.json()
-        self.assertEqual(body["status"], "confirmed")
-        got_start = datetime.fromisoformat(body["starts_at"].replace("Z", "+00:00"))
-        got_end = datetime.fromisoformat(body["ends_at"].replace("Z", "+00:00"))
-        self.assertEqual(got_start, new_starts.astimezone(UTC))
-        self.assertEqual(got_end, (new_starts + timedelta(minutes=30)).astimezone(UTC))
-        # A fresh confirmation job is armed for the new time.
-        jobs = self.client.get("/api/jobs", headers=self._owner_c).json()["jobs"]
-        self.assertTrue(any(
-            j["type"] == "booking_confirmation" and j.get("appointment_id") == appt["id"]
-            and j["status"] == "pending" for j in jobs))
-
-        # Moving a cancelled appointment is 409, same as reschedule.
-        appt2 = self._make_appointment(_future_weekday_at(10, 0, days_ahead=10),
-                                       phone="+966500000205", doctor_id=self.doctor_c_id)
-        cancelled = self.client.post(
-            f"/api/appointments/{appt2['id']}/cancel", headers=self._owner_c)
-        self.assertEqual(cancelled.status_code, 200)
-        rejected = self.client.patch(
-            f"/api/appointments/{appt2['id']}", headers=self._owner_c,
-            json={"starts_at": _future_weekday_at(15, 0, days_ahead=10).isoformat()})
-        self.assertEqual(rejected.status_code, 409, rejected.text)
-
-    def test_patch_doctor_change_revalidates_slot(self):
-        # A with doctor 1 at 10:00, B with doctor 2 at the same time:
-        # different doctors, no clash.
-        starts = _future_weekday_at(10, 0, days_ahead=11)
-        a = self._make_appointment(starts, phone="+966500000206", doctor_id=self.doctor_c_id)
-        b = self._make_appointment(starts, phone="+966500000207", doctor_id=self.doctor2_c_id)
-        # Moving B to doctor 1 at the same time overlaps A: 409.
-        clash = self.client.patch(
-            f"/api/appointments/{b['id']}", headers=self._owner_c,
-            json={"doctor_id": str(self.doctor_c_id)})
-        self.assertEqual(clash.status_code, 409, clash.text)
-        # Moving B to doctor 1 at a free time works.
-        moved = self.client.patch(
-            f"/api/appointments/{b['id']}", headers=self._owner_c,
-            json={"doctor_id": str(self.doctor_c_id),
-                  "starts_at": _future_weekday_at(11, 0, days_ahead=11).isoformat()})
-        self.assertEqual(moved.status_code, 200, moved.text)
-        self.assertEqual(moved.json()["doctor_id"], str(self.doctor_c_id))
-        self.assertEqual(moved.json()["doctor_name"], "د. سارة")
+        self.assertNotIn("reschedule", bad.json()["detail"])
 
     def test_patch_notes_only_still_works(self):
         starts = _future_weekday_at(10, 0, days_ahead=12)
@@ -555,6 +542,113 @@ class TestLlmKeyAndReschedule(unittest.TestCase):
         self.assertEqual(ok.json()["notes"], "prefers morning")
         got = datetime.fromisoformat(ok.json()["starts_at"].replace("Z", "+00:00"))
         self.assertEqual(got, starts.astimezone(UTC))
+
+
+    # ------------------------------------------------------------ WhatsApp status
+    # Review-2 item 6: the settings screen and the worker share ONE
+    # connection answer. The endpoint below is the screen's view of
+    # exactly what the worker will do — it can never say "connected"
+    # while the worker skips for no credentials.
+    def test_whatsapp_status_endpoint_unified(self):
+        from app.modules.platform.models import Integration
+
+        settings = self._settings
+        old_token, old_number = settings.whatsapp_access_token, settings.whatsapp_phone_number_id
+        settings.whatsapp_access_token = ""
+        settings.whatsapp_phone_number_id = ""
+        url = f"/api/clinics/{self.clinic_c_id}/whatsapp/status"
+        try:
+            # Auth: anon 401, another clinic's owner 403.
+            self.assertEqual(self.client.get(url).status_code, 401)
+            self.assertEqual(
+                self.client.get(url, headers=self._owner_d).status_code, 403)
+
+            async def _set_clinic_number(number):
+                async with SessionLocal() as session:
+                    clinic = (await session.execute(
+                        select(Clinic).where(Clinic.id == self.clinic_c_id)
+                    )).scalar_one()
+                    clinic.whatsapp_phone_number_id = number
+                    await session.commit()
+
+            async def _seed_integration(number):
+                async with SessionLocal() as session:
+                    await session.execute(delete(Integration).where(
+                        Integration.tenant_id == self.tenant_c))
+                    if number is not None:
+                        session.add(Integration(
+                            tenant_id=self.tenant_c, provider="whatsapp",
+                            kind="channel", status="active",
+                            credentials={"phone_number_id": number,
+                                         "access_token": "tok-test-1234"},
+                            config={}))
+                    await session.commit()
+
+            # Baseline: no number saved anywhere, no token.
+            _run(_set_clinic_number(None))
+            _run(_seed_integration(None))
+            base = self.client.get(url, headers=self._owner_c)
+            self.assertEqual(base.status_code, 200, base.text)
+            self.assertFalse(base.json()["connected"])
+            self.assertEqual(base.json()["reason"], "no_number")
+            # Reception may read the status (it is display-only).
+            self.assertEqual(
+                self.client.get(url, headers=self._reception_c).status_code, 200)
+
+            # Number saved on the clinic, still no token anywhere:
+            # not connected — the screen must say so plainly.
+            _run(_set_clinic_number("111111111111111"))
+            saved = self.client.get(url, headers=self._owner_c)
+            self.assertFalse(saved.json()["connected"])
+            self.assertEqual(saved.json()["reason"], "no_token")
+            self.assertEqual(saved.json()["saved_phone_number_id"], "111111111111111")
+            self.assertIsNone(saved.json()["credential_phone_number_id"])
+
+            # Integration token for the SAME number: connected, and the
+            # number the worker will send from is the saved one.
+            _run(_seed_integration("111111111111111"))
+            connected = self.client.get(url, headers=self._owner_c)
+            body = connected.json()
+            self.assertTrue(body["connected"], body)
+            self.assertEqual(body["reason"], "connected")
+            self.assertEqual(body["phone_number_id"], "111111111111111")
+            self.assertEqual(body["number_source"], "clinic")
+            self.assertEqual(body["token_source"], "integration")
+            # No token value anywhere in the response, masked or not.
+            self.assertNotIn("tok-test-1234", connected.text)
+
+            # Integration carrying a DIFFERENT number: mismatch, not
+            # connected — the worker sends nothing until they agree.
+            _run(_seed_integration("999999999999999"))
+            mismatch = self.client.get(url, headers=self._owner_c)
+            self.assertFalse(mismatch.json()["connected"])
+            self.assertEqual(mismatch.json()["reason"], "number_mismatch")
+            self.assertEqual(mismatch.json()["saved_phone_number_id"], "111111111111111")
+            self.assertEqual(
+                mismatch.json()["credential_phone_number_id"], "999999999999999")
+
+            # No number saved on the clinic: the Integration number is
+            # the fallback (legacy setups keep working).
+            _run(_set_clinic_number(None))
+            fallback = self.client.get(url, headers=self._owner_c)
+            self.assertTrue(fallback.json()["connected"], fallback.text)
+            self.assertEqual(fallback.json()["phone_number_id"], "999999999999999")
+            self.assertEqual(fallback.json()["number_source"], "integration")
+        finally:
+            settings.whatsapp_access_token = old_token
+            settings.whatsapp_phone_number_id = old_number
+
+            async def _cleanup_wa():
+                async with SessionLocal() as session:
+                    await session.execute(delete(Integration).where(
+                        Integration.tenant_id == self.tenant_c))
+                    clinic = (await session.execute(
+                        select(Clinic).where(Clinic.id == self.clinic_c_id)
+                    )).scalar_one()
+                    clinic.whatsapp_phone_number_id = None
+                    await session.commit()
+
+            _run(_cleanup_wa())
 
 
 if __name__ == "__main__":

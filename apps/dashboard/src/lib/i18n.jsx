@@ -294,6 +294,16 @@ const DICT = {
     "set.wa_account_title": "بيانات الحساب",
     "set.wa_phone_id": "Phone Number ID",
     "set.wa_display_name": "اسم العرض",
+    "set.wa_status_title": "حالة الاتصال",
+    "set.wa_connected": "متصل — تُرسَل الرسائل من هذا الرقم.",
+    "set.wa_no_number": "غير متصل — لم يُحفَظ رقم واتساب بعد. احفظ Phone Number ID أولًا.",
+    "set.wa_no_token":
+      "غير متصل — الرقم محفوظ، لكن رمز الوصول غير مضبوط على الخادم بعد. لن تُرسَل أي رسالة حتى يُضبَط.",
+    "set.wa_mismatch":
+      "تعارض في الرقم — الرقم المحفوظ هنا يختلف عن الرقم المتصل على الخادم، لذلك لا تُرسَل أي رسالة. صحّح الرقم المحفوظ ليطابق الرقم المتصل.",
+    "set.wa_sending_from": "الرقم الذي تُرسَل منه الرسائل:",
+    "set.wa_saved_number": "الرقم المحفوظ:",
+    "set.wa_connected_number": "الرقم المتصل:",
     "set.wa_token_note":
       "رمز الوصول (Access Token) لا يظهر هنا أبدًا ولا يُحفَظ في المتصفح ولا على سجل العيادة — مكانه متغير بيئة على خادم الواجهة الخلفية باسم WHATSAPP_ACCESS_TOKEN، ويُقرأ في الخادم فقط.",
     "set.wa_webhook_title": "الويبهوك",
@@ -711,6 +721,16 @@ const DICT = {
     "set.wa_account_title": "Account details",
     "set.wa_phone_id": "Phone Number ID",
     "set.wa_display_name": "Display name",
+    "set.wa_status_title": "Connection status",
+    "set.wa_connected": "Connected — messages are sent from this number.",
+    "set.wa_no_number": "Not connected — no WhatsApp number saved yet. Save a Phone Number ID first.",
+    "set.wa_no_token":
+      "Not connected — the number is saved, but the access token is not set on the server yet. No message will be sent until it is set.",
+    "set.wa_mismatch":
+      "Number mismatch — the number saved here differs from the number connected on the server, so no message is sent. Correct the saved number to match the connected one.",
+    "set.wa_sending_from": "Messages are sent from:",
+    "set.wa_saved_number": "Saved number:",
+    "set.wa_connected_number": "Connected number:",
     "set.wa_token_note":
       "The access token never appears here and is never saved in the browser or on the clinic record — it lives as an environment variable on the backend server named WHATSAPP_ACCESS_TOKEN, and is read on the server only.",
     "set.wa_webhook_title": "Webhook",
