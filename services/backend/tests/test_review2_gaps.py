@@ -309,13 +309,17 @@ class TestReview2Gaps(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome.reply, "تنظيف الأسنان بـ 200 ريال")
         self.assertIsNone(outcome.handover_reason)
 
-    async def test_at_budget_turn_blocked_no_model_call_and_recorded(self):
+    async def test_at_budget_turn_blocked_with_technical_ack_and_recorded(self):
         await self._seed_usage(3.00)
         state = await llm_budget_state(self.session, self.clinic)
         self.assertTrue(state["exceeded"])
         runner = FakeRunner()
         outcome = await run_clinic_turn(self.session, _turn_input(), runner=runner)
-        self.assertEqual(runner.calls, 0)
+        # P1-1: the block attempts a technical ack (draft + retry = 2
+        # calls); the FakeRunner's canned reply never verifies, so the
+        # patient hears nothing — but the turn is no longer silent by
+        # design, and the block is still recorded.
+        self.assertEqual(runner.calls, 2)
         self.assertIsNone(outcome.reply)
         self.assertEqual(outcome.handover_reason, "llm_daily_budget_exceeded")
         self.assertEqual(outcome.blocked_reason, "llm_daily_budget_exceeded")
@@ -335,7 +339,8 @@ class TestReview2Gaps(unittest.IsolatedAsyncioTestCase):
         await self._seed_usage(5.25)
         runner = FakeRunner()
         outcome = await run_clinic_turn(self.session, _turn_input(), runner=runner)
-        self.assertEqual(runner.calls, 0)
+        # P1-1 technical ack attempt (see the at-budget test above).
+        self.assertEqual(runner.calls, 2)
         self.assertIsNone(outcome.reply)
         self.assertEqual(outcome.handover_reason, "llm_daily_budget_exceeded")
 
@@ -345,7 +350,8 @@ class TestReview2Gaps(unittest.IsolatedAsyncioTestCase):
         await self._seed_usage(0.60)
         runner = FakeRunner()
         outcome = await run_clinic_turn(self.session, _turn_input(), runner=runner)
-        self.assertEqual(runner.calls, 0)
+        # P1-1 technical ack attempt (see the at-budget test above).
+        self.assertEqual(runner.calls, 2)
         self.assertEqual(outcome.handover_reason, "llm_daily_budget_exceeded")
 
     # -- (c) daily bot-message cap --------------------------------------

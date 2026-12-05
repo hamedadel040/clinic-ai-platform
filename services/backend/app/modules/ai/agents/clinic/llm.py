@@ -414,13 +414,19 @@ def _anthropic_response_to_model(data: dict) -> ModelResponse:
                 )
             )
     usage = data.get("usage") or {}
+    model_usage = {
+        "prompt_tokens": usage.get("input_tokens") or 0,
+        "completion_tokens": usage.get("output_tokens") or 0,
+    }
+    # Prompt-cache hit rate (P1-12): visible in trace timings when the
+    # provider reports a cache read; omitted (not zero) when there was
+    # none, so the usage shape stays stable.
+    if usage.get("cache_read_input_tokens"):
+        model_usage["cache_read_tokens"] = usage["cache_read_input_tokens"]
     return ModelResponse(
         content="\n".join(text_parts) or None,
         tool_calls=tool_calls,
-        usage={
-            "prompt_tokens": usage.get("input_tokens") or 0,
-            "completion_tokens": usage.get("output_tokens") or 0,
-        },
+        usage=model_usage,
     )
 
 
@@ -632,7 +638,16 @@ class AnthropicModelClient(_PooledHttpClient, ModelClient):
             "messages": anthropic_messages,
         }
         if system:
-            payload["system"] = system
+            # Prompt caching (P2-3): the (stable) system prompt is
+            # cached by Anthropic across turns — the ~5k-token prompt
+            # is not re-billed in full every round.
+            payload["system"] = [
+                {
+                    "type": "text",
+                    "text": system,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
         anthropic_tools = _openai_tools_to_anthropic(tools)
         if anthropic_tools:
             payload["tools"] = anthropic_tools
@@ -675,6 +690,20 @@ def model_client_for(
             return client
     env_client = EnvModelClient(api_key=gateway_api_key, model=effective_model)
     return env_client if env_client.configured else NullModelClient()
+
+
+def cheap_model_client() -> ModelClient | None:
+    """Cheap-model client for FAQ turns (P1-12), or None.
+
+    ``LLM_CHEAP_MODEL`` (env) names the small model FAQs route to
+    (single call, no tool loop). Unset = no cheap model configured;
+    FAQ turns then use the normal client with a 2-round cap.
+    """
+    settings = get_settings()
+    cheap = (getattr(settings, "llm_cheap_model", "") or "").strip()
+    if not cheap:
+        return None
+    return model_client_for(cheap, gateway_api_key=None)
 
 
 def default_model_client() -> ModelClient:

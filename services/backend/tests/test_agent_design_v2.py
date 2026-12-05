@@ -116,9 +116,7 @@ class TestMedicalTiers(unittest.TestCase):
 class TestToolRiskRatings(unittest.TestCase):
     def test_read_tools_are_low_risk(self):
         for name in (
-            "search_services",
-            "get_service_details",
-            "get_service_photos",
+            "lookup_service",
             "get_clinic_info",
             "get_my_appointments",
             "find_clinic_playbook",
@@ -128,10 +126,7 @@ class TestToolRiskRatings(unittest.TestCase):
 
     def test_propose_tools_are_medium_risk(self):
         for name in (
-            "propose_booking",
-            "propose_cancellation",
-            "propose_reschedule",
-            "submit_booking_request",
+            "propose_change",
             "join_waitlist",
             "handover_to_human",
         ):
@@ -146,7 +141,7 @@ class TestToolRiskRatings(unittest.TestCase):
         self.assertNotIn("book_appointment", names)
         self.assertNotIn("cancel_appointment", names)
         self.assertNotIn("reschedule_appointment", names)
-        self.assertIn("propose_booking", names)
+        self.assertIn("propose_change", names)
 
     def test_no_high_risk_tool_is_model_callable(self):
         for spec in TOOLS.values():

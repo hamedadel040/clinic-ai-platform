@@ -31,9 +31,9 @@ from dataclasses import dataclass, field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.ai.agents.clinic.grounding import (
-    CORRECTION_INSTRUCTION,
     check_grounding,
     check_unsourced_numerals,
+    correction_instruction,
 )
 from app.modules.ai.agents.clinic.ledger import facts_from_tool_calls
 from app.modules.ai.agents.clinic.llm import ModelClient, default_model_client
@@ -47,6 +47,27 @@ from app.core.errors import DomainError
 
 logger = logging.getLogger(__name__)
 
+#: Per-call timeout (P1-12): one model call gets at most ~15 s inside
+#: the hard 45 s turn wall — a slow call cannot eat the whole turn.
+PER_CALL_TIMEOUT_SECONDS = 15.0
+
+#: FAQ words (P1-12): a plain hours/price/location question with no
+#: booking words is answered in a single cheap call, not a 6-round loop.
+_FAQ_WORDS = (
+    "مواعيد", "ساعات", "بتفتح", "بتقفل", "عنوان", "فين", "مكان",
+    "سعر", "بكام", "تكلفة", "hours", "open", "close", "address",
+    "location", "price", "cost", "where",
+)
+_BOOKING_WORDS_RUNNER = ("احجز", "حجز", "موعد", "معاد", "ميعاد", "book")
+
+
+def is_faq_turn(user_message: str) -> bool:
+    """True for a plain FAQ turn (no booking intent)."""
+    text = (user_message or "").lower()
+    if any(w in text for w in _BOOKING_WORDS_RUNNER):
+        return False
+    return any(w in text for w in _FAQ_WORDS)
+
 #: Tools safe to dispatch in parallel in one round: low-risk reads
 #: with NO write to the turn's session. ``get_free_slots`` is low-risk
 #: but records the pending booking on the session, and every
@@ -58,9 +79,7 @@ logger = logging.getLogger(__name__)
 #: there can never leak a write into the turn.
 _PARALLEL_SAFE_TOOLS = frozenset(
     {
-        "search_services",
-        "get_service_details",
-        "get_service_photos",
+        "lookup_service",
         "get_clinic_info",
         "get_my_appointments",
         "find_clinic_playbook",
@@ -108,6 +127,7 @@ class SimpleRunner:
         self,
         client: ModelClient | None = None,
         *,
+        cheap_client: ModelClient | None = None,
         max_iterations: int = 6,
         # Factory for fresh sessions used by the parallel tool batch
         # (see _PARALLEL_SAFE_TOOLS): a fresh session per parallel call
@@ -116,6 +136,8 @@ class SimpleRunner:
         session_factory=None,
     ):
         self.client = client or default_model_client()
+        # Cheap model for FAQ turns (P1-12); None = main client.
+        self.cheap_client = cheap_client
         self.max_iterations = max_iterations
         self.session_factory = session_factory
         # Last run's per-call timings, kept on the instance: when a
@@ -141,6 +163,7 @@ class SimpleRunner:
         kind: str,
         round_no: int,
         timings_list: list[dict],
+        client: ModelClient | None = None,
     ):
         """One model call, timed even when it fails.
 
@@ -164,8 +187,9 @@ class SimpleRunner:
             "tokens_in": 0,
             "tokens_out": 0,
         }
+        _client = client or self.client
         try:
-            response = await self.client.complete(
+            response = await _client.complete(
                 messages, tools=tools, timeout=timeout
             )
         except Exception:
@@ -180,6 +204,9 @@ class SimpleRunner:
         entry["retry_statuses"] = (response.call_stats or {}).get("statuses", [])
         entry["tokens_in"] = int((response.usage or {}).get("prompt_tokens") or 0)
         entry["tokens_out"] = int((response.usage or {}).get("completion_tokens") or 0)
+        entry["cache_read_tokens"] = int(
+            (response.usage or {}).get("cache_read_tokens") or 0
+        )
         timings_list.append(entry)
         self.last_model_calls = list(timings_list)
         return response
@@ -209,6 +236,8 @@ class SimpleRunner:
     ) -> AgentRunResult:
         run_id = uuid.uuid4()
         started = time.monotonic()
+        from app.modules.ai.agents.clinic.booking_validation import weekday_word_in
+
         ctx = ToolContext(
             session=session,
             tenant_id=tenant_id,
@@ -216,6 +245,11 @@ class SimpleRunner:
             conversation_id=conversation_id,
             patient_phone=patient_phone,
             patient_name=patient_name,
+            channel=None,
+            weekday_word=weekday_word_in(
+                user_message if isinstance(user_message, str) else ""
+            ),
+            patient_text=user_message if isinstance(user_message, str) else None,
         )
         system_prompt = compose_system_prompt(
             clinic_name=clinic.name,
@@ -289,6 +323,7 @@ class SimpleRunner:
                 "regen_s": regen_s,
                 "reask_s": reask_s,
                 "prefetch_s": prefetch_s,
+                "faq_routed": _faq,
                 "runner_total_s": round(time.monotonic() - started, 3),
             }
 
@@ -381,19 +416,34 @@ class SimpleRunner:
             )
             messages.extend(_prefetch_results)
 
-        for _round in range(self.max_iterations):
+        _faq = is_faq_turn(user_message if isinstance(user_message, str) else "")
+        _max_rounds = 2 if _faq else self.max_iterations
+        for _round in range(_max_rounds):
             if _remaining_timeout() <= 0:
                 # Turn budget spent: stop starting new model calls.
                 logger.info("clinic.runner_deadline run_id=%s", run_id)
                 break
+            # P2-3 prompt economy: drop CONSUMED tool results from the
+            # transcript once the ledger has their facts — keep only
+            # the last two tool results full; older ones become a
+            # one-line marker. The ledger (tool_calls_made) keeps every
+            # fact, so grounding/verifier are unaffected.
+            _tool_msgs = [m for m in messages if m.get("role") == "tool"]
+            if len(_tool_msgs) > 2:
+                for _m in _tool_msgs[:-2]:
+                    _m["content"] = "{\"consumed\": true}"
             round_no = _round + 1
+            _call_client = (
+                self.cheap_client if (_faq and self.cheap_client) else None
+            )
             response = await self._complete(
                 messages,
                 tool_specs.tool_schemas(),
-                _remaining_timeout(),
+                min(_remaining_timeout(), PER_CALL_TIMEOUT_SECONDS),
                 kind="tool_loop",
                 round_no=round_no,
                 timings_list=model_call_timings,
+                client=_call_client,
             )
             tokens_in += int((response.usage or {}).get("prompt_tokens") or 0)
             tokens_out += int((response.usage or {}).get("completion_tokens") or 0)
@@ -461,6 +511,8 @@ class SimpleRunner:
                             conversation_id=conversation_id,
                             patient_phone=patient_phone,
                             patient_name=patient_name,
+                            weekday_word=ctx.weekday_word,
+                            patient_text=ctx.patient_text,
                         )
                         return (
                             _idx,
@@ -562,10 +614,19 @@ class SimpleRunner:
         if not draft and _remaining_timeout() > 0:
             # The model said nothing (no content, no tool calls) — re-ask
             # once with a nudge instead of returning a silent turn.
+            _lang = (
+                (style_directive.response_language if style_directive else None)
+                or clinic.response_language
+                or "ar"
+            )
             messages.append(
                 {
                     "role": "user",
-                    "content": "رد على المريض بجملة قصيرة — متسيبش الرسالة من غير رد.",
+                    "content": (
+                        "Reply to the patient with one short sentence — do not leave the message unanswered."
+                        if _lang == "en"
+                        else "رد على المريض بجملة قصيرة — متسيبش الرسالة من غير رد."
+                    ),
                 }
             )
             response = await self._complete(
@@ -597,7 +658,19 @@ class SimpleRunner:
                 reason = check_unsourced_numerals(draft, user_message)
             if reason is not None and _remaining_timeout() > 0:
                 logger.info("clinic.grounding_regen reason=%s", reason)
-                messages.append({"role": "user", "content": CORRECTION_INSTRUCTION})
+                _lang = (
+                    (style_directive.response_language if style_directive else None)
+                    or clinic.response_language
+                    or "ar"
+                )
+                _dialect = (
+                    (style_directive.dialect if style_directive else None)
+                    or clinic.dialect
+                    or "saudi"
+                )
+                messages.append(
+                    {"role": "user", "content": correction_instruction(_lang, _dialect)}
+                )
                 regen = await self._complete(
                     messages,
                     None,
@@ -633,16 +706,14 @@ class SimpleRunner:
         if outcome.get("status") != "ok":
             return
         result = outcome.get("result") or {}
-        if name == "search_services":
+        if name == "lookup_service":
             for item in result.get("services") or []:
                 service_id = item.get("service_id")
                 if service_id and service_id not in shown_service_ids:
                     shown_service_ids.append(service_id)
-        elif name == "get_service_details":
             service_id = result.get("service_id")
             if service_id and service_id not in shown_service_ids:
                 shown_service_ids.append(service_id)
-        elif name == "get_service_photos":
             for key in result.get("photo_keys") or []:
                 media.append({"image_id": key})
 

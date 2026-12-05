@@ -66,11 +66,9 @@ class TestSmoke(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         tools = response.json()["tools"]
         for expected in (
-            "search_services",
+            "lookup_service",
             "get_free_slots",
-            "propose_booking",
-            "propose_cancellation",
-            "propose_reschedule",
+            "propose_change",
             "handover_to_human",
         ):
             self.assertIn(expected, tools)

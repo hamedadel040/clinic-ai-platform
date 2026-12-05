@@ -15,9 +15,14 @@ canonical §155 value from the WhatsApp adapter's ``extract_content``):
   outbound ``ai`` message (guardrail-checked by ``add_message``).
   No LLM configured → no reply, no crash (the turn reports
   ``model_not_configured``; the message is already stored).
-* voice note (content ``voice``) → human handover only (dashboard P0-7):
-  the agent never answers audio in v1; the thread moves to
-  ``waiting_human`` with reason ``voice_or_media``.
+* voice note (content ``voice``) → the turn runs so the patient gets a
+  model-written, verified receipt (kind ``voice_note``: the team will
+  listen and follow up); the thread still moves to ``waiting_human``
+  with reason ``voice_or_media``. No LLM configured → no reply, but
+  the handover still happens.
+* Messenger / Instagram / Telegram ride the same ``TurnInput`` as
+  WhatsApp (P1-5 fan-out); channel is passed through so job enqueueing
+  stays WhatsApp-only.
 * media / location / contact / reaction with no text → stored only
   (ingest already wrote the row); the agent is not run and the thread
   is not handed over — staff see it in the inbox and answer.
@@ -56,9 +61,9 @@ async def maybe_run_clinic_agent(
     """Run the clinic agent for one stored inbound message.
 
     Returns a dashboard-webhook-style tag: ``replied`` | ``handoff`` |
-    ``handoff_voice`` | ``stored_media`` | ``paused`` | ``skipped``
-    (no clinic / no LLM / non-WhatsApp / no answerable text).
-    Never raises.
+    ``handoff_voice`` | ``stored_media`` | ``paused`` | ``shadow`` |
+    ``skipped`` (no clinic / no LLM / unsupported channel /
+    no answerable text). Never raises.
     """
     try:
         return await _run(session, tenant_id=tenant_id, channel=channel,
@@ -79,7 +84,9 @@ async def _run(
     from app.modules.ai.agents.clinic.turn import TurnInput, run_clinic_turn
     from app.modules.ai.handover import request_human_takeover
 
-    if channel != "whatsapp":
+    # P1-5 fan-out: WhatsApp, Messenger, Instagram and Telegram all
+    # ride the same TurnInput; anything else is not an agent channel.
+    if channel not in ("whatsapp", "messenger", "instagram", "telegram"):
         return "skipped"
     clinic = (
         await session.execute(select(Clinic).where(Clinic.tenant_id == tenant_id))
@@ -92,6 +99,19 @@ async def _run(
     if conversation.status == "waiting_human":
         return "paused"
     if message.content_type == "voice":
+        # P1-1: the turn's voice branch writes a verified voice_note
+        # receipt (team will listen and follow up); the thread still
+        # hands over — the agent never answers audio in v1.
+        _voice_outcome = await _run_turn(
+            session, tenant_id=tenant_id, channel=channel,
+            message=message, conversation_id=conversation.id,
+            clinic=clinic,
+        )
+        if _voice_outcome is not None and _voice_outcome.reply:
+            await ConversationService.add_message(
+                session, tenant_id, conversation_id=conversation.id,
+                direction="outbound", sender_type="ai", body=_voice_outcome.reply,
+            )
         await request_human_takeover(
             session, tenant_id, conversation_id=conversation.id,
             reason="voice_or_media",
@@ -125,6 +145,99 @@ async def _run(
         await ConversationService.set_status(
             session, tenant_id, conversation.id, "waiting_human")
         return "handoff"
+    outcome = await _run_turn(
+        session, tenant_id=tenant_id, channel=channel,
+        message=message, conversation_id=conversation.id, clinic=clinic,
+    )
+    if outcome is None:
+        return "skipped"
+    if outcome.blocked_reason == "model_not_configured":
+        return "skipped"
+    if outcome.handover_reason is not None:
+        reason = outcome.handover_reason
+        if reason == "policy":
+            reason = "complex_problem"
+        await request_human_takeover(
+            session, tenant_id, conversation_id=conversation.id,
+            reason=reason, note=outcome.handover_note,
+            packet=outcome.handover_packet,
+        )
+        await ConversationService.set_status(
+            session, tenant_id, conversation.id, "waiting_human")
+        # P1-1: a verified handover ack DOES reach the patient.
+        if outcome.reply:
+            await ConversationService.add_message(
+                session, tenant_id, conversation_id=conversation.id,
+                direction="outbound", sender_type="ai", body=outcome.reply,
+            )
+        return "handoff"
+    # P2-7 shadow mode: the draft is scored, not sent — a human sends.
+    if outcome.shadow:
+        return "shadow"
+    if outcome.reply:
+        await ConversationService.add_message(
+            session, tenant_id, conversation_id=conversation.id,
+            direction="outbound", sender_type="ai", body=outcome.reply,
+        )
+    if outcome.tokens_in or outcome.tokens_out:
+        await _record_usage(session, tenant_id, clinic, outcome)
+    return "replied"
+
+
+def _button_payload_from_raw(message: InboundMessage) -> dict | None:
+    """Button payload from the provider raw message (P1-5).
+
+    WhatsApp ``interactive.button_reply.id`` is ``confirm:<draft_id>``
+    / ``change:<draft_id>`` (see ``booking_flow.confirmation_buttons``);
+    the title is display-only and is never parsed. Messenger quick
+    replies carry the payload in ``quick_reply.payload``.
+    """
+    raw = message.raw if isinstance(message.raw, dict) else {}
+    interactive = raw.get("interactive") or {}
+    button_reply = interactive.get("button_reply") or {}
+    button_id = str(button_reply.get("id") or "")
+    if button_id.startswith(("confirm:", "change:")):
+        action, _, draft_id = button_id.partition(":")
+        return {"type": action, "draft_id": draft_id}
+    quick = raw.get("quick_reply") or {}
+    payload = quick.get("payload")
+    if isinstance(payload, str):
+        import json as _json
+
+        try:
+            parsed = _json.loads(payload)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("type") in ("confirm", "change"):
+            return parsed
+    return None
+
+
+async def _run_turn(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    channel: str,
+    message: InboundMessage,
+    conversation_id: uuid.UUID,
+    clinic: Clinic,
+):
+    """One clinic-agent turn with a holding message (P1-12).
+
+    Returns the ``TurnOutcome`` (None when the turn itself could not
+    run). The holding message is a delivery-status ack ("working on
+    your reply") sent only when the turn is still running after ~5 s —
+    it is not a model answer and carries no facts.
+    """
+    import asyncio
+
+    from app.modules.ai.agents.clinic.turn import TurnInput, run_clinic_turn
+
+    phone = str(message.customer_ref or "")
+    agent_id = uuid.uuid5(uuid.NAMESPACE_DNS, f"clinic-agent:{tenant_id}")
+    conversation = await ConversationService.get(
+        session, tenant_id, conversation_id
+    )
     # The stored inbound row's id, so history excludes the message this
     # turn is answering (ingest stored it before fanning out).
     inbound_id = None
@@ -142,7 +255,7 @@ async def _run(
         ).scalar_one_or_none()
         if stored is not None:
             inbound_id = stored.id
-    outcome = await run_clinic_turn(
+    turn_task = asyncio.create_task(run_clinic_turn(
         session,
         TurnInput(
             tenant_id=tenant_id, conversation_id=conversation.id,
@@ -151,42 +264,60 @@ async def _run(
             inbound_message_id=inbound_id,
             body=message.body, content_type=message.content_type,
             channel=channel, clinic_timezone=clinic.timezone,
+            structured_payload=_button_payload_from_raw(message),
         ),
-    )
-    if outcome.blocked_reason == "model_not_configured":
-        return "skipped"
-    if outcome.handover_reason is not None:
-        reason = outcome.handover_reason
-        if reason == "policy":
-            reason = "complex_problem"
-        await request_human_takeover(
-            session, tenant_id, conversation_id=conversation.id,
-            reason=reason, note=outcome.handover_note,
-            packet=outcome.handover_packet,
-        )
-        await ConversationService.set_status(
-            session, tenant_id, conversation.id, "waiting_human")
-        return "handoff"
-    if outcome.reply:
-        await ConversationService.add_message(
-            session, tenant_id, conversation_id=conversation.id,
-            direction="outbound", sender_type="ai", body=outcome.reply,
-        )
-    if outcome.tokens_in or outcome.tokens_out:
-        from datetime import datetime
-        from zoneinfo import ZoneInfo
+    ))
+    _hold_done = asyncio.Event()
 
-        from app.modules.ai.agents.clinic.models import LlmUsage
-
+    async def _holding():
+        await asyncio.sleep(5.0)
+        if _hold_done.is_set():
+            return
         try:
-            tz = ZoneInfo(clinic.timezone or "Asia/Riyadh")
+            language = getattr(clinic, "response_language", "ar") or "ar"
+            text = (
+                "Working on your reply, one moment…"
+                if language == "en"
+                else "جارٍ تجهيز ردك، لحظة من فضلك…"
+            )
+            await ConversationService.add_message(
+                session, tenant_id, conversation_id=conversation.id,
+                direction="outbound", sender_type="ai", body=text,
+            )
         except Exception:
-            tz = ZoneInfo("Asia/Riyadh")
-        session.add(LlmUsage(
-            tenant_id=tenant_id, clinic_id=clinic.id,
-            date=datetime.now(tz).date().isoformat(), purpose="whatsapp",
-            model="automatic", tokens_in=outcome.tokens_in,
-            tokens_out=outcome.tokens_out,
-            cost_usd=round((outcome.tokens_in + outcome.tokens_out) * 0.0000006, 6),
-        ))
-    return "replied"
+            pass
+
+    hold_task = asyncio.create_task(_holding())
+    try:
+        outcome = await turn_task
+    finally:
+        _hold_done.set()
+        hold_task.cancel()
+    return outcome
+
+
+async def _record_usage(session, tenant_id, clinic, outcome) -> None:
+    """Record LLM usage with the REAL model rate (P2-3 / G10 fix).
+
+    The old flat 6e-7 $/token was wrong by ~20× for Sonnet (3.0/15.0
+    per 1M) and ~4× for Qwen — any token cap built on it was
+    decorative.
+    """
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from app.modules.ai.agents.clinic.costing import cost_usd
+    from app.modules.ai.agents.clinic.models import LlmUsage
+
+    try:
+        tz = ZoneInfo(clinic.timezone or "Asia/Riyadh")
+    except Exception:
+        tz = ZoneInfo("Asia/Riyadh")
+    model = (outcome.timings or {}).get("model")
+    session.add(LlmUsage(
+        tenant_id=tenant_id, clinic_id=clinic.id,
+        date=datetime.now(tz).date().isoformat(), purpose="whatsapp",
+        model=model or "unknown", tokens_in=outcome.tokens_in,
+        tokens_out=outcome.tokens_out,
+        cost_usd=cost_usd(model, outcome.tokens_in, outcome.tokens_out),
+    ))

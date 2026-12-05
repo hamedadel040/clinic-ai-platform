@@ -263,7 +263,13 @@ class TestAnthropicClient(unittest.IsolatedAsyncioTestCase):
         payload = post["json"]
         self.assertEqual(payload["model"], "anthropic/claude-sonnet-5.5")
         self.assertEqual(payload["max_tokens"], 4096)
-        self.assertEqual(payload["system"], "rules")
+        # Prompt caching (P2-3): the system prompt is sent as a
+        # cached text block, not a bare string.
+        self.assertEqual(
+            payload["system"],
+            [{"type": "text", "text": "rules",
+              "cache_control": {"type": "ephemeral"}}],
+        )
         self.assertEqual(payload["messages"], [{"role": "user", "content": [{"type": "text", "text": "بكام الفينير؟"}]}])
         self.assertEqual(payload["tools"][0]["name"], "search_services")
         self.assertIn("input_schema", payload["tools"][0])

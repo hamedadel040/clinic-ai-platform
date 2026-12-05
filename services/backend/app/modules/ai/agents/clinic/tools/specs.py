@@ -10,7 +10,7 @@ outcome to ``{"status": "ok", "result": ...}`` /
 
 Risk rating (report §10 item 8), enforced in code:
 
-* ``low`` — read-only: search, details, photos, clinic info, my
+* ``low`` — read-only: service lookup, clinic info, my
   appointments, playbook, free slots. No side effects.
 * ``medium`` — a write the patient explicitly asked for, or a state
   change that is reversible: proposing a booking change (creates a
@@ -106,37 +106,24 @@ def _register(spec: ToolSpec) -> None:
     TOOLS[spec.name] = spec
 
 
+# 8 tools (P1-6 consolidation, 13 -> 8). The old handlers still exist
+# as internal functions (``_search_services`` etc.) for the prefetch
+# and unit tests, but the MODEL only ever sees these eight — the three
+# confusion pairs (which propose_*, which price path, request vs
+# waitlist) no longer exist as decisions for it to get wrong.
 _register(
     _spec(
-        "search_services",
-        "Search clinic services by name or symptom words. Returns name, price, duration.",
-        services.SearchServicesArgs,
-        services._search_services,
-        risk="low",
-    )
-)
-_register(
-    _spec(
-        "get_service_details",
-        "Full details of one service: description, duration, price, doctors, prep/aftercare.",
-        services.GetServiceDetailsArgs,
-        services._get_service_details,
-        risk="low",
-    )
-)
-_register(
-    _spec(
-        "get_service_photos",
-        "Photo keys for one service (ids only; the server attaches the media).",
-        services.GetServicePhotosArgs,
-        services._get_service_photos,
+        "lookup_service",
+        "The ONE service tool: search clinic services by name or symptom words (query), OR fetch one service by service_id for full details (description, duration, price, doctors, prep/aftercare, photo keys). Use this for ANY service, price or doctor question — NOT get_clinic_info.",
+        services.LookupServiceArgs,
+        services._lookup_service,
         risk="low",
     )
 )
 _register(
     _spec(
         "get_clinic_info",
-        "Published clinic facts by exact topic (hours, location, doctors, services, prices, booking, cancellation, deposit, insurance, preparation) or all info.",
+        "Published facts about the clinic itself — hours, location, booking, cancellation, deposit, insurance, preparation — by exact topic, or all. NOT services, prices or doctors: those are lookup_service.",
         clinic_info.GetClinicInfoArgs,
         clinic_info._get_clinic_info,
         risk="low",
@@ -154,7 +141,7 @@ _register(
 _register(
     _spec(
         "find_clinic_playbook",
-        "The clinic's written steps for a recurring patient problem, in the patient's own words.",
+        "How to handle a recurring patient PROBLEM or situation (written steps: what to bring, prep, appointment confusion) — NOT facts about the clinic (those are get_clinic_info) and NOT medical questions (those hand over).",
         playbook.FindClinicPlaybookArgs,
         playbook._find_clinic_playbook,
         risk="low",
@@ -163,7 +150,7 @@ _register(
 _register(
     _spec(
         "get_free_slots",
-        "Free appointment slots for a day, or the next days with slots. Duration comes from the service.",
+        "Free appointment slots for a day, or the next days with slots. Duration comes from the service. Set booking_intent=true only when the patient is actually booking.",
         appointments.GetFreeSlotsArgs,
         appointments._get_free_slots,
         risk="low",
@@ -171,46 +158,19 @@ _register(
 )
 _register(
     _spec(
-        "propose_booking",
-        "Propose a booking for a free slot (checked first). This does NOT book anything — it creates a draft the patient must confirm, then the system commits it. Returns the canonical proposal (service, doctor, date, time, price) to show the patient.",
-        appointments.ProposeBookingArgs,
-        appointments._propose_booking,
-        risk="medium",
-    )
-)
-_register(
-    _spec(
-        "propose_cancellation",
-        "Propose cancelling the patient's appointment (looked up by phone). This does NOT cancel anything — it creates a draft the patient must confirm, then the system commits it.",
-        appointments.ProposeCancellationArgs,
-        appointments._propose_cancellation,
-        risk="medium",
-    )
-)
-_register(
-    _spec(
-        "propose_reschedule",
-        "Propose moving the patient's appointment to a new free slot (checked first). This does NOT move anything — it creates a draft the patient must confirm, then the system commits it.",
-        appointments.ProposeRescheduleArgs,
-        appointments._propose_reschedule,
-        risk="medium",
-    )
-)
-_register(
-    _spec(
-        "submit_booking_request",
-        "Record a booking REQUEST when there are no live slots. NOT a confirmed appointment.",
-        appointments.SubmitBookingRequestArgs,
-        appointments._submit_booking_request,
+        "propose_change",
+        "Propose ONE booking change (draft only — the patient must confirm, then the system commits it). kind=book proposes a booking for a free slot; kind=cancel proposes cancelling the patient's appointment; kind=reschedule proposes moving it to a new free slot (starts_at is the NEW slot). This does NOT book, cancel or move anything itself.",
+        appointments.ProposeChangeArgs,
+        appointments._propose_change,
         risk="medium",
     )
 )
 _register(
     _spec(
         "join_waitlist",
-        "Register the patient on the waitlist for a service/doctor.",
-        appointments.JoinWaitlistArgs,
-        appointments._join_waitlist,
+        "Record interest when there is no live slot: reason=no_slots joins the waitlist for a service/doctor; reason=request records a booking request the team confirms. Neither is a confirmed appointment.",
+        appointments.JoinWaitlistArgsV2,
+        appointments._join_waitlist_v2,
         risk="medium",
     )
 )
@@ -253,18 +213,13 @@ async def dispatch(ctx: ToolContext, name: str, arguments: dict) -> dict:
     # Handover args are a plain BaseModel (extras dropped by design); the
     # rest are strict. Both validate through their Args model.
     args_model = {
-        "search_services": services.SearchServicesArgs,
-        "get_service_details": services.GetServiceDetailsArgs,
-        "get_service_photos": services.GetServicePhotosArgs,
+        "lookup_service": services.LookupServiceArgs,
         "get_clinic_info": clinic_info.GetClinicInfoArgs,
         "get_my_appointments": appointments.GetMyAppointmentsArgs,
         "find_clinic_playbook": playbook.FindClinicPlaybookArgs,
         "get_free_slots": appointments.GetFreeSlotsArgs,
-        "propose_booking": appointments.ProposeBookingArgs,
-        "propose_cancellation": appointments.ProposeCancellationArgs,
-        "propose_reschedule": appointments.ProposeRescheduleArgs,
-        "submit_booking_request": appointments.SubmitBookingRequestArgs,
-        "join_waitlist": appointments.JoinWaitlistArgs,
+        "propose_change": appointments.ProposeChangeArgs,
+        "join_waitlist": appointments.JoinWaitlistArgsV2,
         "handover_to_human": handover.HandoverToHumanArgs,
     }[name]
     try:

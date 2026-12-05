@@ -142,6 +142,34 @@ async def run_case(session, case: dict) -> list[str]:
     outcomes = []
     for turn in case["turns"]:
         script = [_resolve_placeholders(s, mapping) for s in turn.get("script", [])]
+        # Button payload (P1-5): turn["payload"] is passed as
+        # TurnInput.structured_payload. A "{draft_id:book}" placeholder
+        # is resolved to the deterministic draft key for the proposal
+        # this case made (same inputs build_draft used).
+        structured_payload = None
+        if turn.get("payload"):
+            from app.modules.ai.agents.clinic.booking_flow import (
+                draft_idempotency_key,
+            )
+
+            payload = _resolve_placeholders(turn["payload"], mapping)
+            draft_ref = str(payload.get("draft_id") or "")
+            if draft_ref.startswith("{draft_id:") and draft_ref.endswith("}"):
+                action = draft_ref[len("{draft_id:"):-1]
+                payload["draft_id"] = draft_idempotency_key(
+                    tenant_id=TENANT_ID,
+                    conversation_id=CONVERSATION_ID,
+                    action=action,
+                    service_id=payload.get("service_id") or mapping.get("service_id:veneer"),
+                    doctor_id=payload.get("doctor_id") or mapping.get("doctor_id"),
+                    starts_at=payload.get("starts_at") or mapping.get("slot_10"),
+                    appointment_id=payload.get("appointment_id"),
+                    patient_phone=PATIENT_PHONE,
+                )
+            structured_payload = {
+                "type": payload.get("type"),
+                "draft_id": payload.get("draft_id"),
+            }
         responses = []
         for item in script:
             if isinstance(item, dict) and "tool" in item:
@@ -168,6 +196,7 @@ async def run_case(session, case: dict) -> list[str]:
                     content_type="text",
                     channel="whatsapp",
                     clinic_timezone="Asia/Riyadh",
+                    structured_payload=structured_payload,
                 ),
                 runner=runner,
             )
@@ -266,6 +295,25 @@ async def run_case(session, case: dict) -> list[str]:
                     f"turn {expect.get('turn', len(outcomes) - 1)} grounding "
                     f"expected {expect['value']!r}, got {got!r}"
                 )
+        elif kind == "trajectory":
+            # Expected tool trajectory for one turn (P1-13): the listed
+            # tool names must appear, in order, as a subsequence of the
+            # turn's tool_calls_made — the agent took the right path,
+            # not just the right final reply.
+            names = [
+                c.get("name") for c in outcomes[expect.get("turn", 0)].tool_calls_made
+            ]
+            wanted = list(expect.get("tools") or [])
+            pos = 0
+            for tool in wanted:
+                try:
+                    pos = names.index(tool, pos) + 1
+                except ValueError:
+                    failures.append(
+                        f"turn {expect.get('turn', 0)} trajectory expected "
+                        f"{wanted!r} as a subsequence of {names!r}"
+                    )
+                    break
         elif kind == "draft":
             draft = await get_booking_draft(session, TENANT_ID, CONVERSATION_ID)
             if expect.get("exists", True) and draft is None:

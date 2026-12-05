@@ -51,10 +51,14 @@ SENSITIVE_IMAGE_KINDS = frozenset({ImageKind.PAYMENT_PROOF, ImageKind.COMPLAINT}
 # it carries the required content. No canned line ever reaches a patient.
 
 
-async def classify_image_kind(client, image_url: str) -> ImageKind:
+async def classify_image_kind(
+    client, image_url: str, *, timeout: float = 30.0
+) -> ImageKind:
     """One closed-vocabulary classification call through the model client.
 
-    Failure degrades to OTHER — never to a match, never to a diagnosis.
+    Legacy behaviour (kept for callers that treat failure as OTHER):
+    failure degrades to OTHER — never to a match, never to a diagnosis.
+    New code must use ``classify_image_kind_strict`` (P1-2, fail-closed).
     """
     if client is None:
         return ImageKind.OTHER
@@ -70,7 +74,7 @@ async def classify_image_kind(client, image_url: str) -> ImageKind:
                 }
             ],
             tools=None,
-            timeout=30.0,
+            timeout=timeout,
         )
         raw = (result.content or "").strip().lower()
         for kind in ImageKind:
@@ -80,3 +84,79 @@ async def classify_image_kind(client, image_url: str) -> ImageKind:
     except Exception:  # noqa: BLE001 — the classify call must never fail the turn
         logger.warning("clinic.image_classify_failed — degrading to other", exc_info=True)
         return ImageKind.OTHER
+
+
+async def classify_image_kind_strict(
+    client, image_url: str, *, timeout: float = 30.0
+) -> ImageKind | None:
+    """Fail-CLOSED classifier (P1-2).
+
+    Returns the kind, or None when the classification could not be
+    made (no client configured is None too — without a classifier the
+    turn cannot prove the image is safe, so the caller must hand over
+    rather than let the model answer from the photo). ``timeout`` is
+    the turn's REMAINING budget, never a fixed 30 s outside the
+    45 s turn deadline.
+    """
+    if client is None:
+        return None
+    try:
+        result = await client.complete(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": _IMAGE_CLASSIFY_PROMPT},
+                        {"type": "image_url", "image_url": {"url": image_url}},
+                    ],
+                }
+            ],
+            tools=None,
+            timeout=max(1.0, timeout),
+        )
+    except Exception:  # noqa: BLE001 — failure is a handover, not a crash
+        logger.warning("clinic.image_classify_failed — fail-closed", exc_info=True)
+        return None
+    raw = (result.content or "").strip().lower()
+    for kind in ImageKind:
+        if kind.value in raw:
+            return kind
+    return None
+
+
+async def classify_image_kind_strict(
+    client, image_url: str, *, timeout: float = 30.0
+) -> ImageKind | None:
+    """Fail-CLOSED classifier (P1-2).
+
+    Returns the kind, or None when the classification could not be
+    made (no client configured is None too — without a classifier the
+    turn cannot prove the image is safe, so the caller must hand over
+    rather than let the model answer from the photo). ``timeout`` is
+    the turn's REMAINING budget, never a fixed 30 s outside the
+    45 s turn deadline.
+    """
+    if client is None:
+        return None
+    try:
+        result = await client.complete(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": _IMAGE_CLASSIFY_PROMPT},
+                        {"type": "image_url", "image_url": {"url": image_url}},
+                    ],
+                }
+            ],
+            tools=None,
+            timeout=max(1.0, timeout),
+        )
+    except Exception:  # noqa: BLE001 — failure is a handover, not a crash
+        logger.warning("clinic.image_classify_failed — fail-closed", exc_info=True)
+        return None
+    raw = (result.content or "").strip().lower()
+    for kind in ImageKind:
+        if kind.value in raw:
+            return kind
+    return None

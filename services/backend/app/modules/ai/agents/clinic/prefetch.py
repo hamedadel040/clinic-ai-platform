@@ -14,7 +14,7 @@ tools, before the runner's first model call:
 * resolve the service — from the booking already being collected
   (``pending_booking.service_id``), else by matching a distinctive
   word of an active service name in the patient's message;
-* run ``search_services`` for it (price/duration facts);
+* run ``lookup_service`` for it (price/duration facts);
 * when the turn is a booking (booking words, or a pending booking
   being continued), resolve an unambiguous day and run
   ``get_free_slots`` for it.
@@ -56,10 +56,12 @@ from app.modules.ai.agents.clinic.tools._shared import ToolContext
 #: a plain price/details question prefetches the service search only.
 _BOOKING_WORDS = ("احجز", "حجز", "موعد", "معاد", "ميعاد", "احجزي", "نحجز")
 
-#: Weekday names are deliberately NOT parsed: "السبت" on a Saturday
-#: could mean today or next week, and a wrong-day slot injection would
-#: mislead the model into proposing the wrong day. The model resolves
-#: weekday names itself in the normal loop.
+#: Weekday names resolve in CODE now (P1-4): the resolver returns
+#: the NEXT occurrence of the weekday — never today, because "السبت"
+#: on a Saturday could mean today or next week, and a wrong-day slot
+#: injection would mislead the model into proposing the wrong day.
+#: When the named weekday IS today, prefetch skips slots entirely
+#: and the turn asks the patient instead.
 _RELATIVE_DAY_WORDS: tuple[tuple[str, int], ...] = (
     ("بعد بكرة", 2),
     ("بعد بكره", 2),
@@ -170,6 +172,18 @@ def parse_day(text: str, *, now: datetime | None = None) -> str | None:
             return date.fromisoformat(match.group(1)).isoformat()
         except ValueError:
             return None
+    # P1-4 code-side weekday resolver: a weekday word resolves to its
+    # NEXT occurrence as a tool fact; today is ambiguous -> None.
+    from app.modules.ai.agents.clinic.booking_validation import (
+        resolve_weekday_date,
+    )
+
+    resolved = resolve_weekday_date(text, now or datetime.now(UTC))
+    if resolved is not None:
+        resolved_date, is_today = resolved
+        if is_today:
+            return None
+        return resolved_date.isoformat()
     return None
 
 
@@ -248,7 +262,7 @@ async def _run_prefetch(
     prefetched: list[dict] = []
     search_args = {"query": _search_query(user_message, service, services)}
     _started = time.monotonic()
-    outcome = await tool_specs.dispatch(ctx, "search_services", search_args)
+    outcome = await tool_specs.dispatch(ctx, "lookup_service", search_args)
     search_s = round(time.monotonic() - _started, 3)
     if outcome.get("status") != "ok":
         return []
@@ -257,7 +271,7 @@ async def _run_prefetch(
         return []
     prefetched.append(
         {
-            "name": "search_services",
+            "name": "lookup_service",
             "arguments": search_args,
             "outcome": outcome,
             "seconds": search_s,
@@ -282,7 +296,7 @@ async def _run_prefetch(
         day = parse_day(user_message, now=datetime.now(tz))
     if day is None:
         return prefetched
-    slots_args = {"service_id": str(service.id), "date": day, "days": 1}
+    slots_args = {"service_id": str(service.id), "date": day, "days": 1, "booking_intent": True}
     _started = time.monotonic()
     slots_outcome = await tool_specs.dispatch(ctx, "get_free_slots", slots_args)
     slots_s = round(time.monotonic() - _started, 3)

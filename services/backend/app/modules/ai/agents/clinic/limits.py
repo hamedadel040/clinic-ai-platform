@@ -221,3 +221,92 @@ async def conversations_at_bot_cap_today(
         )
     ).all()
     return sum(1 for _, count in rows if count >= cap)
+
+
+#: Defaults for the P2-3 caps (0 = unlimited — opt-in per clinic).
+DEFAULT_MAX_TOKENS_PER_DAY = 0
+DEFAULT_MAX_TURNS_PER_CONVERSATION_PER_DAY = 0
+
+
+def max_tokens_per_day(clinic: Clinic) -> int:
+    """Per-tenant daily token cap (0 = unlimited)."""
+    cap = _limit_number(getattr(clinic, "limits", None), "max_tokens_per_day")
+    return int(cap) if cap > 0 else DEFAULT_MAX_TOKENS_PER_DAY
+
+
+def max_turns_per_conversation_per_day(clinic: Clinic) -> int:
+    """Per-conversation daily turn budget (0 = unlimited)."""
+    cap = _limit_number(
+        getattr(clinic, "limits", None), "max_turns_per_conversation_per_day"
+    )
+    return int(cap) if cap > 0 else DEFAULT_MAX_TURNS_PER_CONVERSATION_PER_DAY
+
+
+async def tokens_today(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    clinic_id: uuid.UUID,
+    date_str: str,
+) -> int:
+    """LLM tokens (in + out) recorded for the clinic on one day."""
+    total = (
+        await session.execute(
+            select(
+                func.coalesce(
+                    func.sum(LlmUsage.tokens_in + LlmUsage.tokens_out), 0
+                )
+            ).where(
+                LlmUsage.tenant_id == tenant_id,
+                LlmUsage.clinic_id == clinic_id,
+                LlmUsage.date == date_str,
+            )
+        )
+    ).scalar_one()
+    return int(total or 0)
+
+
+async def token_cap_state(
+    session: AsyncSession, clinic: Clinic, date_str: str | None = None
+) -> dict:
+    """Today's token-cap state: tokens used, cap, exceeded."""
+    day = date_str or clinic_today_str(getattr(clinic, "timezone", None))
+    used = await tokens_today(session, clinic.tenant_id, clinic.id, day)
+    cap = max_tokens_per_day(clinic)
+    return {
+        "date": day,
+        "tokens_today": used,
+        "cap": cap,
+        "exceeded": cap > 0 and used >= cap,
+    }
+
+
+async def turn_budget_state(
+    session: AsyncSession,
+    clinic: Clinic,
+    conversation_id: uuid.UUID,
+    date_str: str | None = None,
+) -> dict:
+    """Today's per-conversation turn budget state (traces count turns)."""
+    from app.modules.ai.agents.clinic.models import AgentTrace
+
+    day = date_str or clinic_today_str(getattr(clinic, "timezone", None))
+    start, end = _clinic_day_bounds(day, getattr(clinic, "timezone", None))
+    turns = int(
+        (
+            await session.execute(
+                select(func.count()).select_from(AgentTrace).where(
+                    AgentTrace.tenant_id == clinic.tenant_id,
+                    AgentTrace.conversation_id == conversation_id,
+                    AgentTrace.created_at >= start,
+                    AgentTrace.created_at < end,
+                )
+            )
+        ).scalar_one()
+    )
+    cap = max_turns_per_conversation_per_day(clinic)
+    return {
+        "date": day,
+        "turns_today": turns,
+        "cap": cap,
+        "exceeded": cap > 0 and turns >= cap,
+    }

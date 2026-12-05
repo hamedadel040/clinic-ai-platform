@@ -11,8 +11,9 @@ on the same row instead of duplicating the handover.
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 
-from sqlalchemy import JSON, String, Text, select
+from sqlalchemy import JSON, DateTime, String, Text, select
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
@@ -35,6 +36,13 @@ class Handover(TenantMixin, TimestampMixin, Base):
     reason: Mapped[str] = mapped_column(String(63), nullable=False)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(31), nullable=False, default="open")
+    #: Closed-loop handover (P1-8): when a human ACCEPTED the handover
+    #: (and who), so an escalation is not complete when a message is
+    #: sent. SLA: staff are expected to accept within
+    #: ``HANDOVER_ACCEPT_SLA_MINUTES``; unaccepted handovers surface in
+    #: the dashboard (see ``list_unaccepted_handovers``).
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    accepted_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
     #: Handover packet (report §10 item 5): identity + verification
     #: status, transcript, filled slots, what was done, why, priority,
     #: channel/window status — the JSON the staff member needs to take
@@ -293,3 +301,108 @@ async def build_handover_packet(
     packet["window_open"] = window_open
     packet["window_until"] = window_until.isoformat() if window_until else None
     return packet
+
+
+#: SLA for a human to accept a handover (minutes). Past it, the
+#: handover is overdue and the fallback (re-notify staff) applies.
+HANDOVER_ACCEPT_SLA_MINUTES = 15
+
+#: 3-way escalation router (P1-8, Fin-style): escalate now / offer to
+#: escalate / let the agent answer. The middle option is what keeps
+#: ambiguous chats out of "bot purgatory".
+ESCALATION_ROUTES = ("escalate_now", "offer_escalation", "answer")
+
+
+def route_escalation(*, reason: str, ambiguous: bool = False) -> str:
+    """Which escalation route a turn takes.
+
+    Medical/emergency/policy failures escalate now; an ambiguous
+    problem (the model is unsure, the patient is frustrated but the
+    question is answerable) OFFERS escalation instead of stranding
+    the patient; everything else lets the agent answer.
+    """
+    if reason in ("emergency", "medical", "policy"):
+        return "escalate_now"
+    if ambiguous:
+        return "offer_escalation"
+    return "answer"
+
+
+#: Words/phrases by which a patient asks for a human, in dialect
+#: (P1-8 manual "talk to a human" path — one tap/word, always visible).
+HUMAN_REQUEST_WORDS = (
+    "عايز اكلم حد", "عايز أكلم حد", "كلم حد", "حد من الفريق",
+    "موظف", "انسان", "إنسان", "بشري", "talk to a human",
+    "speak to a human", "human please", "real person",
+)
+
+
+def wants_human(text: str | None) -> bool:
+    """True when the patient explicitly asks to talk to a human."""
+    if not text:
+        return False
+    folded = text.strip().lower()
+    return any(word in folded for word in HUMAN_REQUEST_WORDS)
+
+
+async def accept_handover(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    accepted_by: str | None = None,
+) -> bool:
+    """Record a human accepting an open handover (closed loop, P1-8).
+
+    Returns True when an open handover was accepted. The handover
+    stays recorded (status ``accepted``) so acceptance rate is
+    measurable; the conversation is left for the human.
+    """
+    from datetime import UTC, datetime
+
+    row = (
+        await session.execute(
+            select(Handover).where(
+                Handover.tenant_id == tenant_id,
+                Handover.conversation_id == conversation_id,
+                Handover.status == "open",
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        return False
+    row.status = "accepted"
+    row.accepted_at = datetime.now(UTC)
+    row.accepted_by = accepted_by
+    return True
+
+
+async def list_unaccepted_handovers(
+    session: AsyncSession, *, tenant_id: uuid.UUID
+) -> list:
+    """Open handovers nobody has accepted yet (P1-8 dashboard surface).
+
+    Sorted oldest first — the ones past the SLA are the ones that
+    need the fallback (re-notify staff).
+    """
+    rows = (
+        await session.execute(
+            select(Handover).where(
+                Handover.tenant_id == tenant_id,
+                Handover.status == "open",
+            ).order_by(Handover.created_at.asc())
+        )
+    ).scalars().all()
+    return list(rows)
+
+
+def handover_is_overdue(row) -> bool:
+    """True when an open handover is past its acceptance SLA."""
+    from datetime import UTC, datetime, timedelta
+
+    created = row.created_at
+    if created is None:
+        return False
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=UTC)
+    return datetime.now(UTC) - created > timedelta(minutes=HANDOVER_ACCEPT_SLA_MINUTES)

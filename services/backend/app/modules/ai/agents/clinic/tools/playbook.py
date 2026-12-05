@@ -103,6 +103,21 @@ def _problem_words(problem: str) -> list[str]:
     )[:8]
 
 
+def screen_playbook_content(title: str, problem: str, steps: list) -> str | None:
+    """Screen staff-authored playbook content (P2-2, write-time helper).
+
+    Returns a failure reason when the title/problem/steps carry
+    medical-advice shapes — the dashboard should refuse such a
+    playbook at write time; the read path below refuses it too.
+    """
+    from app.modules.ai.agents.clinic.medical import draft_contains_medical_advice
+
+    text = " ".join([title or "", problem or ""] + [str(s) for s in (steps or [])])
+    if draft_contains_medical_advice(text):
+        return "medical_advice_shape"
+    return None
+
+
 async def _find_clinic_playbook(
     ctx: ToolContext, *, problem: str, limit: int = 3
 ) -> dict:
@@ -135,6 +150,10 @@ async def _find_clinic_playbook(
 
     scored: list[tuple[int, ClinicPlaybook]] = []
     for row in rows:
+        # P2-2 read-time screen: a playbook carrying medical-advice
+        # shapes never reaches the model, however it got written.
+        if screen_playbook_content(row.title, row.problem, list(row.steps or [])) is not None:
+            continue
         haystack = _fold_arabic(f"{row.title} {row.problem}")
         hits = sum(
             1 for word in words if any(arm in haystack for arm in _word_arms(word))

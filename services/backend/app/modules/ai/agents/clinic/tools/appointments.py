@@ -185,7 +185,10 @@ async def _upsert_patient(ctx: ToolContext, patient_name: str | None) -> None:
                 name=patient_name,
             )
         )
-    elif patient_name and row.name != patient_name:
+    elif patient_name and not (row.name or "").strip():
+        # P1-9: a model argument must never OVERWRITE a stored name —
+        # only fill it when the row has none (channel profile / staff
+        # input own the name otherwise).
         row.name = patient_name
 
 
@@ -286,6 +289,10 @@ class GetFreeSlotsArgs(_StrictArgs):
     doctor_id: str | None = Field(default=None)
     service_id: str | None = Field(default=None, description="Duration comes from the service")
     days: int = Field(default=1, ge=1, le=3)
+    # P2-5: only a REAL booking turn sets pending_booking — an
+    # availability-only question must not make the next turn's
+    # prefetch treat it as a booking in progress.
+    booking_intent: bool = Field(default=False)
 
 
 async def _get_free_slots(
@@ -295,6 +302,7 @@ async def _get_free_slots(
     doctor_id: str | None = None,
     service_id: str | None = None,
     days: int = 1,
+    booking_intent: bool = False,
 ) -> dict:
     """Real free slots for a day, or the next days that have slots."""
     now = _clinic_now(ctx)
@@ -307,6 +315,7 @@ async def _get_free_slots(
                 await ctx.session.execute(
                     select(ClinicService).where(
                         ClinicService.tenant_id == ctx.tenant_id,
+                        ClinicService.clinic_id == ctx.clinic.id,
                         ClinicService.id == uuid.UUID(service_id),
                     )
                 )
@@ -349,7 +358,9 @@ async def _get_free_slots(
     # The booking being collected, server-side: the next turn sees which
     # service/doctor/day the patient was looking at and doesn't re-ask
     # for them. Cleared by book_appointment (or replaced by a new query).
-    if service_id:
+    # Only for a real booking turn (P2-5) — availability-only questions
+    # must not set it.
+    if service_id and booking_intent:
         from app.modules.ai.agents.clinic.state import set_pending_booking
 
         await set_pending_booking(
@@ -397,10 +408,16 @@ async def _slot_taken(
             ctx, date=starts.date().isoformat(), service_id=str(service.id), days=3
         )
         alternatives = [s for d in next_days["days"] for s in d["slots"]][:8]
-    notes = {
-        "taken": "الوقت ده محجوز — البدائل المتاحة هي دي بس.",
-        "outside_hours": "الوقت ده بره مواعيد عمل الدكتور — البدائل المتاحة هي دي بس.",
-    }
+    if (getattr(ctx.clinic, "response_language", None) or "ar") == "en":
+        notes = {
+            "taken": "That time is already booked — here are the available alternatives.",
+            "outside_hours": "That time is outside the doctor's working hours — here are the available alternatives.",
+        }
+    else:
+        notes = {
+            "taken": "الوقت ده محجوز — البدائل المتاحة هي دي بس.",
+            "outside_hours": "الوقت ده بره مواعيد عمل الدكتور — البدائل المتاحة هي دي بس.",
+        }
     return {
         "status": "slot_taken",
         "reason": reason,
@@ -569,6 +586,51 @@ class ProposeBookingArgs(_StrictArgs):
     notes: str | None = Field(default=None, max_length=1000)
 
 
+def _weekday_mismatch(ctx: ToolContext, starts) -> dict | None:
+    """Weekday-mismatch outcome (P1-4): the patient's weekday word
+    disagrees with the slot's weekday — reject, never book the wrong day."""
+    from app.modules.ai.agents.clinic.booking_validation import (
+        check_weekday_consistency,
+    )
+
+    text = ctx.patient_text or ""
+    reason = check_weekday_consistency(text, starts, now=_clinic_now(ctx))
+    if reason is None:
+        return None
+    return {
+        "status": "weekday_mismatch",
+        "reason": reason,
+        "note": "اليوم اللي طلبته مش نفس يوم المعاد — أكّد اليوم الصح قبل ما أقترح معاد. (The weekday you asked for does not match this slot — please confirm the right day.)",
+    }
+
+
+async def _identity_verified(
+    ctx: ToolContext, *, claimed_name: str | None
+) -> bool:
+    """Identity check before cancel/reschedule of a named booking (P1-9).
+
+    When the model passes a name for the patient, it must match the
+    stored Patient name for this phone (folded); a mismatch refuses
+    WITHOUT disclosing the booking. No name passed = phone-only, as
+    before (documented in the handover packet as ``phone_only``).
+    """
+    if not claimed_name:
+        return True
+    row = (
+        await ctx.session.execute(
+            select(Patient).where(
+                Patient.tenant_id == ctx.tenant_id,
+                Patient.phone == ctx.patient_phone,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None or not (row.name or "").strip():
+        return True
+    from app.modules.ai.agents.clinic.tools._shared import _fold_arabic
+
+    return _fold_arabic(row.name).strip() == _fold_arabic(claimed_name).strip()
+
+
 async def _propose_booking(
     ctx: ToolContext,
     *,
@@ -602,6 +664,9 @@ async def _propose_booking(
     ends = starts + timedelta(minutes=service.duration_minutes)
     if starts <= now:
         return {"status": "slot_taken", "reason": "past", "note": "الوقت ده عدى — اختار وقت تاني."}
+    _mismatch = _weekday_mismatch(ctx, starts)
+    if _mismatch is not None:
+        return _mismatch
 
     doctors = await _load_doctors(ctx)
     doctor = None
@@ -696,11 +761,13 @@ class ProposeCancellationArgs(_StrictArgs):
 
 
 async def _propose_cancellation(
-    ctx: ToolContext, *, appointment_id: str | None = None
+    ctx: ToolContext, *, appointment_id: str | None = None, patient_name: str | None = None
 ) -> dict:
     """Resolve the appointment and store a cancellation draft — nothing is cancelled yet."""
     from app.modules.ai.agents.clinic import booking_flow
 
+    if not await _identity_verified(ctx, claimed_name=patient_name):
+        return {"status": "identity_unverified", "note": "مقدرش ألغي معاد من غير تأكيد الهوية — ابعت الاسم المسجل عند العيادة."}
     resolved = await _resolve_appointment(ctx, appointment_id)
     if isinstance(resolved, dict):
         return resolved
@@ -745,11 +812,13 @@ class ProposeRescheduleArgs(_StrictArgs):
 
 
 async def _propose_reschedule(
-    ctx: ToolContext, *, new_starts_at: str, appointment_id: str | None = None
+    ctx: ToolContext, *, new_starts_at: str, appointment_id: str | None = None, patient_name: str | None = None
 ) -> dict:
     """Validate the new slot and store a reschedule draft — nothing moves yet."""
     from app.modules.ai.agents.clinic import booking_flow
 
+    if not await _identity_verified(ctx, claimed_name=patient_name):
+        return {"status": "identity_unverified", "note": "مقدرش أغيّر معاد من غير تأكيد الهوية — ابعت الاسم المسجل عند العيادة."}
     resolved = await _resolve_appointment(ctx, appointment_id)
     if isinstance(resolved, dict):
         return resolved
@@ -761,12 +830,19 @@ async def _propose_reschedule(
         }
     now = _clinic_now(ctx)
     new_start = _parse_starts_at(new_starts_at, now=now)
+    _mismatch = _weekday_mismatch(ctx, new_start)
+    if _mismatch is not None:
+        return _mismatch
     duration = 30
     service = None
     if resolved.service_id is not None:
         service = (
             await ctx.session.execute(
-                select(ClinicService).where(ClinicService.id == resolved.service_id)
+                select(ClinicService).where(
+                    ClinicService.tenant_id == ctx.tenant_id,
+                    ClinicService.clinic_id == ctx.clinic.id,
+                    ClinicService.id == resolved.service_id,
+                )
             )
         ).scalar_one_or_none()
         if service is not None:
@@ -1021,7 +1097,11 @@ async def _reschedule_appointment(
     if resolved.service_id is not None:
         service = (
             await ctx.session.execute(
-                select(ClinicService).where(ClinicService.id == resolved.service_id)
+                select(ClinicService).where(
+                    ClinicService.tenant_id == ctx.tenant_id,
+                    ClinicService.clinic_id == ctx.clinic.id,
+                    ClinicService.id == resolved.service_id,
+                )
             )
         ).scalar_one_or_none()
         if service is not None:
@@ -1226,3 +1306,125 @@ async def _join_waitlist(
         "position": len(ahead) + 1,
         "note": "هنبلغك أول ما يفضى معاد مناسب.",
     }
+
+
+# ---------------------------------------------------------------- consolidated tools (P1-6)
+
+from typing import Literal as _Literal
+
+
+class ProposeChangeArgs(_StrictArgs):
+    """Propose a booking change (draft only — the patient must confirm).
+
+    One draft tool with ``kind`` (book | cancel | reschedule) instead
+    of three near-identical tools. Booking fields are nullable (P1-7):
+    a missing field means "not yet provided — ask", never an invented
+    value. ``starts_at`` is the slot for book, the NEW slot for
+    reschedule; cancel needs only the appointment (or none).
+    """
+
+    kind: _Literal["book", "cancel", "reschedule"] = Field(description="book | cancel | reschedule")
+    patient_name: str | None = Field(default=None, min_length=1, max_length=255)
+    service_id: str | None = Field(default=None, min_length=1, max_length=64)
+    starts_at: str | None = Field(default=None, min_length=1, description="ISO datetime of the slot (book) or the new slot (reschedule)")
+    doctor_id: str | None = Field(default=None)
+    appointment_id: str | None = Field(default=None)
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+async def _propose_change(
+    ctx: ToolContext,
+    *,
+    kind: str,
+    patient_name: str | None = None,
+    service_id: str | None = None,
+    starts_at: str | None = None,
+    doctor_id: str | None = None,
+    appointment_id: str | None = None,
+    notes: str | None = None,
+) -> dict:
+    """Dispatch one draft kind to the existing draft machineries."""
+    if kind == "book":
+        if not service_id or not starts_at:
+            return {
+                "status": "missing_fields",
+                "note": "محتاج الخدمة والوقت قبل ما أقترح معاد — اسأل المريض عن الناقص.",
+            }
+        return await _propose_booking(
+            ctx,
+            patient_name=patient_name or ctx.patient_name or "مريض",
+            service_id=service_id,
+            starts_at=starts_at,
+            doctor_id=doctor_id,
+            notes=notes,
+        )
+    if kind == "cancel":
+        return await _propose_cancellation(
+            ctx, appointment_id=appointment_id, patient_name=patient_name
+        )
+    if kind == "reschedule":
+        if not starts_at:
+            return {
+                "status": "missing_fields",
+                "note": "محتاج الوقت الجديد قبل ما أقترح تغيير المعاد — اسأل المريض عنه.",
+            }
+        return await _propose_reschedule(
+            ctx,
+            new_starts_at=starts_at,
+            appointment_id=appointment_id,
+            patient_name=patient_name,
+        )
+    raise DomainError(f"unknown propose_change kind: {kind!r}")
+
+
+class JoinWaitlistArgsV2(_StrictArgs):
+    """Join the waitlist / record a booking request (P1-6).
+
+    One "no slot → record interest" tool with ``reason``:
+    ``no_slots`` (waitlist — staff are notified when a slot frees)
+    or ``request`` (a booking request the team confirms). The
+    downstream handling differs, not the patient's job.
+    """
+
+    reason: _Literal["no_slots", "request"] = Field(default="no_slots")
+    service_id: str | None = Field(default=None)
+    doctor_id: str | None = Field(default=None)
+    preferred_date: str | None = Field(default=None, description="YYYY-MM-DD")
+    preferred_time: str | None = Field(default=None, max_length=500)
+    patient_name: str | None = Field(default=None, max_length=255)
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+async def _join_waitlist_v2(
+    ctx: ToolContext,
+    *,
+    reason: str = "no_slots",
+    service_id: str | None = None,
+    doctor_id: str | None = None,
+    preferred_date: str | None = None,
+    preferred_time: str | None = None,
+    patient_name: str | None = None,
+    notes: str | None = None,
+) -> dict:
+    """Waitlist (no_slots) or booking request (request) in one tool."""
+    if reason == "request":
+        if not service_id:
+            return {
+                "status": "missing_fields",
+                "note": "محتاج الخدمة قبل ما أسجّل طلب الحجز.",
+            }
+        return await _submit_booking_request(
+            ctx,
+            patient_name=patient_name or ctx.patient_name or "مريض",
+            service_id=service_id,
+            preferred_time=preferred_time,
+            doctor_id=doctor_id,
+            notes=notes,
+        )
+    return await _join_waitlist(
+        ctx,
+        service_id=service_id,
+        doctor_id=doctor_id,
+        preferred_date=preferred_date,
+        patient_name=patient_name,
+    )

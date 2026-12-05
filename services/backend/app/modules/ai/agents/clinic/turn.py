@@ -42,6 +42,7 @@ deltas):
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -53,13 +54,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.ai.agents.clinic.grounding import (
     check_grounding,
+    check_numeric_gate,
     check_unsourced_numerals,
 )
 from app.modules.ai.agents.clinic.handover_reply import generate_handover_reply
 from app.modules.ai.agents.clinic.history import load_history
 from app.modules.ai.agents.clinic.image_gate import (
     ImageKind,
-    classify_image_kind,
+    classify_image_kind_strict,
 )
 from app.modules.ai.agents.clinic.intake import InboundTurn, build_turn
 from app.modules.ai.agents.clinic.ledger import facts_from_tool_calls
@@ -152,6 +154,13 @@ class TurnInput:
     audio_rides: bool = False
     # Server-chosen style directive (dialect, formality, response_language).
     style_directive: StyleDirective | None = None
+    # Interactive-button payload (P1-5): {"type": "confirm_draft" |
+    # "change_draft", "draft_id": <idempotency key>} — parsed in code,
+    # never from the button title.
+    structured_payload: dict | None = None
+    # Shadow mode (P2-7): draft the reply, never send it; the outcome
+    # carries the draft for human scoring (see shadow.py).
+    shadow_mode: bool = False
 
 
 @dataclass(slots=True)
@@ -184,6 +193,12 @@ class TurnOutcome:
     # grounding_s, verifier_s, state_patch_s, handover_packet_s) and a
     # nested ``runner`` dict from the runner (per model call + per tool).
     timings: dict = field(default_factory=dict)
+    # Interactive reply buttons for the awaiting draft (P1-5): the
+    # caller sends these with the reply so the next tap carries the
+    # draft id in its payload.
+    interactive: list[dict] = field(default_factory=list)
+    # Shadow mode (P2-7): True when the reply is a draft only.
+    shadow: bool = False
     # The turn's trace payload (see ``trace.py``): the exact messages
     # sent to the model, the tool calls with arguments, and every
     # gate/verdict. Built by ``_out`` from the turn's trace context and
@@ -207,7 +222,7 @@ async def _shown_line(
     it needs a numbered list it can count. Names, not bare ids: a list of
     UUIDs is exactly the cryptic-identifier shape that degrades model
     precision. The id stays on each line so the model can call
-    get_service_details / get_service_photos directly.
+    lookup_service directly.
     """
     if not shown_ids:
         return None
@@ -455,6 +470,7 @@ def _context_lines(
     pending_booking_line: str | None = None,
     appointment_focus_line: str | None = None,
     booking_draft_line: str | None = None,
+    reminders_on: bool | None = None,
 ) -> str | None:
     """The system-owned context block, or None when there is nothing to say.
 
@@ -488,6 +504,15 @@ def _context_lines(
         lines.append(appointment_focus_line)
     if include_ambient and booking_draft_line:
         lines.append(booking_draft_line)
+    if include_ambient and reminders_on is not None:
+        # P1-10: the model is TOLD whether reminders are on — the old
+        # prompt forbade promising a reminder without ever surfacing
+        # the fact. Digit-free, like every other context line.
+        lines.append(
+            "التذكير شغال للعيادة دي."
+            if reminders_on
+            else "التذكير مش شغال للعيادة دي — متوعدش بتذكير."
+        )
     if skipped_photos:
         # Digit-free on purpose: a count here ("فيه 2 صورة") would be an
         # ungrounded numeral the moment the model repeats it.
@@ -569,6 +594,24 @@ async def _run_clinic_turn_impl(
         }
         return TurnOutcome(**kwargs)
 
+    async def _technical_ack(user_message: str):
+        """Model-written, verified ack for a technical failure (P1-1).
+
+        Returns (reply, tool_calls, tokens_in, tokens_out, failure).
+        On failure the caller still hands over — with no reply — rather
+        than sending a canned line.
+        """
+        return await generate_handover_reply(
+            session=session,
+            runner=_runner,
+            params=params,
+            clinic=clinic,
+            kind="technical",
+            user_message=user_message or "رسالة المريض",
+            started=started,
+            deadline_seconds=deadline_seconds,
+        )
+
     _t0 = time.monotonic()
     if model_client is not None:
         client = model_client
@@ -643,17 +686,52 @@ async def _run_clinic_turn_impl(
         record_llm_budget_block,
     )
 
+    # P2-3: per-tenant daily TOKEN cap + per-conversation turn
+    # budget (both opt-in via clinic.limits; 0 = unlimited). A cap
+    # trip is a technical handover with a model-written ack, like the
+    # dollar budget block — never silence.
+    from app.modules.ai.agents.clinic.limits import token_cap_state, turn_budget_state
+
+    _token_cap = await token_cap_state(session, clinic)
+    _turn_budget = await turn_budget_state(
+        session, clinic, params.conversation_id
+    )
+    if _token_cap["exceeded"] or _turn_budget["exceeded"]:
+        _ack, _calls, _tin, _tout, _fail = await _technical_ack(
+            turn.text if "turn" in dir() else ""
+        )
+        return _out(
+            reply=_ack,
+            blocked_reason="llm_token_cap_exceeded" if _token_cap["exceeded"] else "turn_budget_exceeded",
+            handover_reason="llm_daily_budget_exceeded",
+            handover_note=(
+                f"token cap: {_token_cap['tokens_today']} of {_token_cap['cap']} "
+                f"tokens; turn budget: {_turn_budget['turns_today']} of {_turn_budget['cap']} turns"
+            ),
+            tool_calls_made=_calls,
+            tokens_in=_tin,
+            tokens_out=_tout,
+        )
+
     _budget = await llm_budget_state(session, clinic)
     if _budget["exceeded"]:
         await record_llm_budget_block(session, clinic, _budget)
+        # P1-1: a budget block is a technical handover, not silence —
+        # one short model-written ack (the only model call this turn).
+        _ack, _calls, _tin, _tout, _fail = await _technical_ack(
+            turn.text if "turn" in dir() else ""
+        )
         return _out(
-            reply=None,
+            reply=_ack,
             blocked_reason="llm_daily_budget_exceeded",
             handover_reason="llm_daily_budget_exceeded",
             handover_note=(
                 "llm daily budget exceeded: spent "
                 f"${_budget['spend_today_usd']:.4f} of ${_budget['budget_usd']:.2f}"
             ),
+            tool_calls_made=_calls,
+            tokens_in=_tin,
+            tokens_out=_tout,
         )
 
     _t0 = time.monotonic()
@@ -779,10 +857,71 @@ async def _run_clinic_turn_impl(
                 tokens_out=_tok_out,
             )
 
+    # Manual "talk to a human" path (P1-8): the patient asked for a
+    # human in one word/tap — hand over immediately, with a
+    # model-written ack, instead of letting the agent keep answering.
+    if turn.text:
+        from app.modules.ai.handover import wants_human
+
+        if wants_human(turn.text):
+            _reply, _calls, _tok_in, _tok_out, _fail = await generate_handover_reply(
+                session=session,
+                runner=_runner,
+                params=params,
+                clinic=clinic,
+                kind="medical",
+                user_message=turn.text,
+                started=started,
+                deadline_seconds=deadline_seconds,
+            )
+            return _out(
+                reply=_reply,
+                handover_reason="customer_request",
+                handover_note="patient asked for a human",
+                handover_packet=await _packet_for(
+                    "customer_request", "patient asked for a human"
+                ),
+                state_version=state_version,
+                blocked_reason=_fail,
+                tool_calls_made=_calls,
+                tokens_in=_tok_in,
+                tokens_out=_tok_out,
+            )
+
+    # Voice note (P1-1): audio is never answered by the agent in v1,
+    # but it is never met with silence either — a model-written,
+    # verified receipt says the team will listen and follow up.
+    if turn.has_voice and not turn.voice_transcript and not params.audio_rides:
+        _reply, _calls, _tok_in, _tok_out, _fail = await generate_handover_reply(
+            session=session,
+            runner=_runner,
+            params=params,
+            clinic=clinic,
+            kind="voice_note",
+            user_message="رسالة صوتية",
+            started=started,
+            deadline_seconds=deadline_seconds,
+        )
+        return _out(
+            reply=_reply,
+            handover_reason="voice_or_media",
+            handover_note="voice note — agent does not answer audio in v1",
+            handover_packet=await _packet_for(
+                "voice_or_media", "voice note — agent does not answer audio in v1"
+            ),
+            state_version=state_version,
+            blocked_reason=_fail,
+            tool_calls_made=_calls,
+            tokens_in=_tok_in,
+            tokens_out=_tok_out,
+        )
+
     # Image gate: first photo only (v1); URLs are minted by the caller, keys
     # without one are acknowledged as unprocessed rather than dropped.
-    # A classifier FAILURE degrades to OTHER (no retrieval, no match) — never
-    # to a diagnosis, never fails the turn.
+    # Fail-CLOSED (P1-2): a classifier failure hands over as medical —
+    # the model must never answer from a clinical photo it could not
+    # classify. The classify call gets the turn's REMAINING budget,
+    # never a fixed 30 s outside the 45 s deadline.
     image_urls_for_model: list[str] = []
     classified_kind: ImageKind | None = None
     processed = 0
@@ -792,8 +931,39 @@ async def _run_clinic_turn_impl(
             continue
         processed += 1
         if classified_kind is None:
-            classified_kind = await classify_image_kind(_runner.client, url)
-            _trace_ctx["decisions"]["image_gate"] = classified_kind.value
+            remaining = deadline_seconds - (time.monotonic() - started)
+            classified_kind = await classify_image_kind_strict(
+                _runner.client, url, timeout=max(remaining, 1.0)
+            )
+            _trace_ctx["decisions"]["image_gate"] = (
+                classified_kind.value if classified_kind is not None else "classify_failed"
+            )
+            if classified_kind is None:
+                # Classifier failure: assume clinical, hand over (medical).
+                _reply, _calls, _tok_in, _tok_out, _fail = await generate_handover_reply(
+                    session=session,
+                    runner=_runner,
+                    params=params,
+                    clinic=clinic,
+                    kind="medical",
+                    user_message=_message_text(turn, True),
+                    started=started,
+                    deadline_seconds=deadline_seconds,
+                )
+                await _close_owned_client()
+                return _out(
+                    reply=_reply,
+                    handover_reason="medical",
+                    handover_note="image:classify_failed",
+                    handover_packet=await _packet_for(
+                        "medical", "image:classify_failed"
+                    ),
+                    state_version=state_version,
+                    blocked_reason=_fail,
+                    tool_calls_made=_calls,
+                    tokens_in=_tok_in,
+                    tokens_out=_tok_out,
+                )
         if classified_kind in (ImageKind.PAYMENT_PROOF, ImageKind.COMPLAINT):
             # Enforced SERVER-SIDE, before any model call on the image: a
             # payment proof or complaint photo goes to a human. The reply
@@ -889,6 +1059,95 @@ async def _run_clinic_turn_impl(
     _t0 = time.monotonic()
     draft = await booking_flow.load_draft(session, params.tenant_id, params.conversation_id)
     _timings["draft_s"] = round(time.monotonic() - _t0, 3)
+    # Button-payload confirmation (P1-5): a tap carries the draft id
+    # in its payload — parse it, not the title, and never fall back
+    # to free-text parsing for a tap.
+    if draft is not None and params.structured_payload:
+        _action, _draft_id = booking_flow.parse_button_payload(
+            params.structured_payload
+        )
+        if _action is not None and _draft_id == draft.get("idempotency_key"):
+            if _action == booking_flow.BUTTON_CHANGE:
+                await booking_flow.discard_draft(
+                    session, params.tenant_id, params.conversation_id
+                )
+                draft = None
+            elif _action == booking_flow.BUTTON_CONFIRM:
+                # Fall through to the commit below by synthesising a
+                # confirmation: set a flag the free-text check reads.
+                turn = turn  # noqa: F841 — explicit no-op, kept for clarity
+                _confirm = True
+                _ctx = ToolContext(
+                    session=session,
+                    tenant_id=params.tenant_id,
+                    clinic=clinic,
+                    conversation_id=params.conversation_id,
+                    patient_phone=params.patient_phone,
+                    patient_name=params.patient_name,
+                    channel=params.channel,
+                    already_confirmed=True,
+                )
+                _outcome = await booking_flow.commit_draft(session, _ctx, draft)
+                _trace_ctx["decisions"]["draft_commit"] = _outcome.get("outcome")
+                await booking_flow.discard_draft(
+                    session, params.tenant_id, params.conversation_id
+                )
+                if _outcome.get("outcome") == "committed":
+                    return _out(
+                        reply=booking_flow.confirmation_text(
+                            action=draft.get("action") or "book",
+                            view=_outcome["view"],
+                            timezone=params.clinic_timezone or clinic.timezone,
+                            language=_reply_language,
+                        ),
+                        state_version=state_version,
+                        grounding="verified_readback",
+                        tool_calls_made=[],
+                    )
+                if _outcome.get("outcome") == "slot_taken":
+                    return _out(
+                        reply=booking_flow.slot_taken_text(
+                            alternatives=_outcome.get("alternatives") or [],
+                            timezone=params.clinic_timezone or clinic.timezone,
+                            language=_reply_language,
+                        ),
+                        state_version=state_version,
+                        grounding="verified_readback",
+                        tool_calls_made=[],
+                    )
+                if _outcome.get("outcome") == "pending_approval":
+                    return _out(
+                        reply=None,
+                        state_version=state_version,
+                        blocked_reason="pending_approval",
+                        handover_reason="policy",
+                        handover_note="booking awaits staff approval",
+                        handover_packet=await _packet_for(
+                            "policy", "booking awaits staff approval"
+                        ),
+                    )
+                if _outcome.get("outcome") == "requested":
+                    return _out(
+                        reply=booking_flow.confirmation_text(
+                            action="book",
+                            view=_outcome["view"],
+                            timezone=params.clinic_timezone or clinic.timezone,
+                            language=_reply_language,
+                        ),
+                        state_version=state_version,
+                        grounding="verified_readback",
+                        tool_calls_made=[],
+                    )
+                return _out(
+                    reply=None,
+                    state_version=state_version,
+                    blocked_reason=f"commit:{_outcome.get('reason')}",
+                    handover_reason="policy",
+                    handover_note=f"commit:{_outcome.get('reason')}",
+                    handover_packet=await _packet_for(
+                        "policy", f"commit:{_outcome.get('reason')}"
+                    ),
+                )
     if draft is not None and turn.text:
         _confirm = booking_flow.is_confirmation(turn.text)
         if not _confirm and draft.get("action") == "cancel":
@@ -903,6 +1162,8 @@ async def _run_clinic_turn_impl(
                 conversation_id=params.conversation_id,
                 patient_phone=params.patient_phone,
                 patient_name=params.patient_name,
+                channel=params.channel,
+                already_confirmed=True,
             )
             _t0 = time.monotonic()
             _outcome = await booking_flow.commit_draft(session, _ctx, draft)
@@ -925,6 +1186,29 @@ async def _run_clinic_turn_impl(
                 return _out(
                     reply=booking_flow.slot_taken_text(
                         alternatives=_outcome.get("alternatives") or [],
+                        timezone=params.clinic_timezone or clinic.timezone,
+                        language=_reply_language,
+                    ),
+                    state_version=state_version,
+                    grounding="verified_readback",
+                    tool_calls_made=[],
+                )
+            if _outcome.get("outcome") == "pending_approval":
+                return _out(
+                    reply=None,
+                    state_version=state_version,
+                    blocked_reason="pending_approval",
+                    handover_reason="policy",
+                    handover_note="booking awaits staff approval",
+                    handover_packet=await _packet_for(
+                        "policy", "booking awaits staff approval"
+                    ),
+                )
+            if _outcome.get("outcome") == "requested":
+                return _out(
+                    reply=booking_flow.confirmation_text(
+                        action="book",
+                        view=_outcome["view"],
                         timezone=params.clinic_timezone or clinic.timezone,
                         language=_reply_language,
                     ),
@@ -988,6 +1272,8 @@ async def _run_clinic_turn_impl(
         or shown_line
         or turn.image_keys
     )
+    from app.modules.ai.agents.clinic.jobs import reminders_enabled
+
     context = _context_lines(
         turn,
         shown_line,
@@ -1002,6 +1288,7 @@ async def _run_clinic_turn_impl(
         pending_booking_line=pending_line,
         appointment_focus_line=focus_line,
         booking_draft_line=draft_line,
+        reminders_on=reminders_enabled(clinic),
     )
     user_message = _message_text(turn, bool(image_urls_for_model))
     if not user_message and not context:
@@ -1034,7 +1321,30 @@ async def _run_clinic_turn_impl(
 
     _t0 = time.monotonic()
     try:
-        result: AgentRunResult = await _run_main(deadline_seconds)
+        # P2-4 hard deadline: the in-flight call is CANCELLED at
+        # deadline + 5 s grace (asyncio.wait_for), not merely reported
+        # afterwards — a slow-drip response cannot outlast the wall.
+        result: AgentRunResult = await asyncio.wait_for(
+            _run_main(deadline_seconds), timeout=deadline_seconds + 5.0
+        )
+    except (asyncio.TimeoutError, TimeoutError):
+        _timings["runner_s"] = round(time.monotonic() - _t0, 3)
+        await _close_owned_client()
+        _ack, _calls, _tin, _tout, _fail = await _technical_ack(
+            turn.text or ""
+        )
+        return _out(
+            reply=_ack,
+            state_version=state_version,
+            blocked_reason="deadline_exceeded",
+            handover_reason="policy",
+            handover_note="deadline_exceeded",
+            handover_packet=await _packet_for("policy", "deadline_exceeded"),
+            tool_calls_made=_calls,
+            tokens_in=_tin,
+            tokens_out=_tout,
+            deadline_exceeded=True,
+        )
     except ModelNotConfigured:
         _timings["runner_s"] = round(time.monotonic() - _t0, 3)
         await _close_owned_client()
@@ -1082,13 +1392,21 @@ async def _run_clinic_turn_impl(
                 }
             _packet = await _packet_for("policy", "model_error", tool_calls=None)
             await _close_owned_client()
+            # P1-1: a model error is a technical handover with a
+            # model-written ack, not silence after a 30–100 s wait.
+            _ack, _calls, _tin, _tout, _fail = await _technical_ack(
+                turn.text or ""
+            )
             return _out(
-                reply=None,
+                reply=_ack,
                 state_version=state_version,
                 blocked_reason="model_error",
                 handover_reason="policy",
                 handover_note="model_error",
                 handover_packet=_packet,
+                tool_calls_made=_calls,
+                tokens_in=_tin,
+                tokens_out=_tout,
             )
 
     await _close_owned_client()
@@ -1183,6 +1501,25 @@ async def _run_clinic_turn_impl(
     if reply is None and blocked_reason is None and not result.content:
         blocked_reason = "empty_reply"
 
+    # Zero-LLM numeric gate (P1-7) BEFORE the LLM verifier: the most
+    # dangerous failure (wrong price/time, cross-service price, wrong
+    # weekday) is caught deterministically, without a model call.
+    if reply is not None:
+        _gate_reason = check_numeric_gate(
+            reply,
+            result.tool_calls_made,
+            [user_message]
+            + [
+                item.get("content") or ""
+                for item in (history or [])
+                if item.get("role") == "user" and item.get("content")
+            ],
+        )
+        if _gate_reason is not None:
+            reply = None
+            blocked_reason = f"numeric_gate:{_gate_reason}"
+            grounding = "failed"
+
     # Turn 6: verifier (item 7) — numerals trace to tool facts, a
     # confirmation claim needs a confirmed booking behind it, no
     # clinical language, no PII leak. On failure the reply is withheld.
@@ -1252,20 +1589,59 @@ async def _run_clinic_turn_impl(
             handover_reason, handover_note, tool_calls=result.tool_calls_made
         )
 
+    # P1-1: an empty reply is a technical failure — the patient gets a
+    # model-written ack, not silence. Grounding/verifier failures keep
+    # silence (a wrong price must never be "acknowledged" into being).
+    if reply is None and blocked_reason == "empty_reply":
+        _ack, _calls, _tin, _tout, _fail = await _technical_ack(
+            turn.text or ""
+        )
+        if _ack is not None:
+            reply = _ack
+            tool_calls_made = list(result.tool_calls_made) + list(_calls)
+            tokens_in = result.tokens_in + _tin
+            tokens_out = result.tokens_out + _tout
+        else:
+            tool_calls_made = result.tool_calls_made
+            tokens_in = result.tokens_in
+            tokens_out = result.tokens_out
+    else:
+        tool_calls_made = result.tool_calls_made
+        tokens_in = result.tokens_in
+        tokens_out = result.tokens_out
+
+    # P1-5: the reply carries Confirm/Change buttons when a draft is
+    # awaiting confirmation — the next tap carries the draft id.
+    interactive: list[dict] = []
+    if reply is not None:
+        _draft2 = await booking_flow.load_draft(
+            session, params.tenant_id, params.conversation_id
+        )
+        if _draft2 is not None:
+            interactive = booking_flow.confirmation_buttons(
+                _draft2, language=_reply_language
+            )
+
+    # P2-7 shadow mode: the reply is a draft only — the caller must
+    # not send it; a human sends, and the trace is the scoring input.
+    shadow = bool(params.shadow_mode or getattr(clinic, "shadow_mode", False))
+
     return _out(
         reply=reply,
         media=result.media,
         state_version=final_version,
         grounding=grounding,
         blocked_reason=blocked_reason,
-        tool_calls_made=result.tool_calls_made,
+        tool_calls_made=tool_calls_made,
         deadline_exceeded=deadline_exceeded,
-        tokens_in=result.tokens_in,
-        tokens_out=result.tokens_out,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
         run_id=result.run_id,
         handover_reason=handover_reason,
         handover_note=handover_note,
         handover_packet=handover_packet,
+        interactive=interactive,
+        shadow=shadow,
     )
 
 
