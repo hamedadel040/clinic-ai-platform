@@ -61,7 +61,7 @@ function DashboardPage() {
           <>
             <Link
               to="/simulator"
-              className="inline-flex items-center gap-2 rounded-full bg-brand px-4 py-2 text-[14px] text-primary-foreground"
+              className="inline-flex items-center gap-2 rounded-full bg-brand px-4 py-2 text-[15px] text-primary-foreground"
             >
               {t("dash.try_chat")}
               <ArrowLeft className="h-4 w-4" />
@@ -69,7 +69,7 @@ function DashboardPage() {
             <button
               onClick={() => jobsMutation.mutate()}
               disabled={jobsMutation.isPending}
-              className="inline-flex items-center gap-2 rounded-full border border-black/10 bg-white px-4 py-2 text-[14px] text-foreground/80 disabled:opacity-50"
+              className="inline-flex items-center gap-2 rounded-full border border-border bg-card px-4 py-2 text-[15px] text-foreground/80 disabled:opacity-50"
             >
               {jobsMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
               {t("dash.run_jobs")}
@@ -94,42 +94,42 @@ function DashboardPage() {
         <StatCard
           label={t("dash.stat_spend")}
           value={`$${spend.toFixed(2)}`}
-          hint={t("dash.stat_of_budget", { budget })}
+          hint={t("dash.stat_of_budget", { budget: `$${budget}` })}
           tone="gold"
         />
       </div>
 
       <div className="mt-3 grid gap-3 lg:grid-cols-[1.6fr_1fr]">
-        <section className="rounded-2xl border border-black/5 bg-white p-3.5 shadow-lift">
+        <section className="rounded-2xl border border-border bg-card p-3">
           <div className="mb-2 flex items-center justify-between">
-            <h2 className="font-heading text-[15.5px] font-semibold">{t("dash.today")}</h2>
-            <Link to="/appointments" className="text-[13px] text-brand hover:underline">
+            <h2 className="font-heading text-[17px] font-semibold">{t("dash.today")}</h2>
+            <Link to="/appointments" className="text-[15px] text-brand hover:underline">
               {t("dash.all_appointments")}
             </Link>
           </div>
 
           {appts.isLoading ? (
-            <div className="py-6 text-center text-[13px] text-muted-foreground">{t("dash.loading")}</div>
+            <div className="py-6 text-center text-[15px] text-muted-foreground">{t("dash.loading")}</div>
           ) : dayItems.length === 0 ? (
-            <div className="rounded-xl bg-black/[0.02] px-4 py-6 text-center text-[13.5px] text-muted-foreground">
+            <div className="rounded-xl bg-muted/60 px-4 py-6 text-center text-base text-muted-foreground">
               {t("dash.empty_day", { date: today })}
             </div>
           ) : (
-            <ul className="divide-y divide-black/5">
+            <ul className="divide-y divide-border">
               {dayItems.slice(0, 8).map((a) => (
                 <li key={a.id} className="flex items-center justify-between gap-3 py-2">
                   <div className="flex items-center gap-3">
-                    <span className="rounded-lg bg-brand-soft px-2 py-1 font-mono text-[12px] text-brand">
+                    <span className="rounded-lg bg-brand-soft px-2 py-1 font-mono text-[13px] text-brand">
                       {timeLabel(a.starts_at)}
                     </span>
                     <div>
-                      <div className="text-[14px] font-medium">{a.patient_name || a.patient_phone}</div>
-                      <div className="text-[12px] text-muted-foreground">
+                      <div className="text-[15px] font-medium">{a.patient_name || a.patient_phone}</div>
+                      <div className="text-[13px] text-muted-foreground">
                         {a.service_name || t("dash.service")} · {a.doctor_name || t("dash.doctor")}
                       </div>
                     </div>
                   </div>
-                  <span className="rounded-full bg-black/[0.04] px-2 py-0.5 text-[11.5px] text-muted-foreground">
+                  <span className="rounded-full bg-muted px-2 py-0.5 text-[15px] text-muted-foreground">
                     {statusLabels[a.status] || a.status}
                   </span>
                 </li>
@@ -139,10 +139,10 @@ function DashboardPage() {
         </section>
 
         <div className="space-y-3">
-          <section className="rounded-2xl border border-black/5 bg-white p-3.5 shadow-lift">
+          <section className="rounded-2xl border border-border bg-card p-3">
             <div className="mb-2 flex items-center justify-between">
-              <h2 className="font-heading text-[15.5px] font-semibold">{t("dash.clinic_status")}</h2>
-              <Link to="/settings" className="text-[13px] text-brand hover:underline">
+              <h2 className="font-heading text-[17px] font-semibold">{t("dash.clinic_status")}</h2>
+              <Link to="/settings" className="text-[15px] text-brand hover:underline">
                 {t("dash.open_settings")}
               </Link>
             </div>
@@ -151,28 +151,28 @@ function DashboardPage() {
                 className={`h-2.5 w-2.5 shrink-0 rounded-full ${isPaused ? "bg-gold" : "bg-brand"}`}
                 title={isPaused ? t("dash.status_paused") : t("dash.status_active")}
               />
-              <span className="text-[13.5px] font-medium">
+              <span className="text-base font-medium">
                 {isPaused ? t("dash.status_paused") : t("dash.status_active")}
               </span>
             </div>
-            <p className="mt-2 text-[12px] leading-5 text-muted-foreground">
+            <p className="mt-2 text-[13px] leading-6 text-muted-foreground">
               {clinic?.name}
-              {clinic?.specialty ? ` · ${clinic.specialty === "derma" ? "جلدية وتجميل" : "أسنان"}` : ""}
+              {clinic?.specialty ? ` · ${clinic.specialty === "derma" ? t("cat.specialty.derma") : t("cat.specialty.dental")}` : ""}
             </p>
           </section>
 
-          <section className="rounded-2xl border border-black/5 bg-white p-3.5 shadow-lift">
+          <section className="rounded-2xl border border-border bg-card p-3">
             <div className="flex items-center gap-2">
               <ShieldCheck className="h-4 w-4 text-brand" />
-              <h2 className="font-heading text-[15.5px] font-semibold">{t("dash.limits")}</h2>
+              <h2 className="font-heading text-[17px] font-semibold">{t("dash.limits")}</h2>
             </div>
-            <div className="mt-2 space-y-2 text-[13px]">
+            <div className="mt-2 space-y-2 text-[15px]">
               <div>
                 <div className="mb-1 flex justify-between text-muted-foreground">
                   <span>{t("dash.llm_spend")}</span>
                   <span className="font-mono">${spend.toFixed(3)} / ${budget}</span>
                 </div>
-                <div className="h-1.5 overflow-hidden rounded-full bg-black/[0.06]">
+                <div className="h-1.5 overflow-hidden rounded-full bg-muted">
                   <div className="h-full rounded-full bg-brand transition-all" style={{ width: `${spendPct}%` }} />
                 </div>
               </div>
@@ -190,7 +190,7 @@ function DashboardPage() {
               </div>
             </div>
             {!canManage && (
-              <p className="mt-3 rounded-lg bg-gold-soft px-3 py-2 text-[12px] text-[hsl(30_60%_32%)]">
+              <p className="mt-3 rounded-lg bg-gold-soft px-3 py-2 text-[13px] text-gold-ink">
                 {t("dash.manage_only")}
               </p>
             )}

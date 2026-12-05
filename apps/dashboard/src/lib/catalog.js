@@ -15,6 +15,8 @@ export const STATUS_LABELS = {
 
 export const APPOINTMENT_SOURCES = { bot: "البوت", staff: "موظف", form: "فورم" };
 
+export const APPOINTMENT_SOURCES_EN = { bot: "Bot", staff: "Staff", form: "Form" };
+
 export const STATUS_LABELS_EN = {
   requested: "Requested",
   confirmed: "Confirmed",

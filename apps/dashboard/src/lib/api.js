@@ -52,6 +52,8 @@ export class ApiError extends Error {
   }
 }
 
+import { tStatic } from "@/lib/i18n";
+
 // Small fetch wrapper: Bearer token when present, JSON in/out, JSON error
 // bodies surfaced as an Error carrying `.status` (401/403 = signed out).
 export async function apiFetch(path, { method = "GET", body, auth = true } = {}) {
@@ -68,13 +70,13 @@ export async function apiFetch(path, { method = "GET", body, auth = true } = {})
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch (err) {
-    throw new ApiError(err?.message || "تعذّر الاتصال بالسيرفر", 0);
+    throw new ApiError(err?.message || tStatic("err.no_connection"), 0);
   }
   const result = await response.json().catch(() => ({}));
   if (!response.ok) {
     const message =
-      result?.detail || result?.message || result?.error?.message || result?.error || `Request failed (${response.status})`;
-    throw new ApiError(typeof message === "string" ? message : `Request failed (${response.status})`, response.status);
+      result?.detail || result?.message || result?.error?.message || result?.error || tStatic("err.request_failed", { status: response.status });
+    throw new ApiError(typeof message === "string" ? message : tStatic("err.request_failed", { status: response.status }), response.status);
   }
   return result;
 }

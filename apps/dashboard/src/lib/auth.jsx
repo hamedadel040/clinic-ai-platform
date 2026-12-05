@@ -1,6 +1,7 @@
 import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useMemo } from "react";
 import { authApi, clearToken, getToken } from "@/lib/api";
+import { tStatic } from "@/lib/i18n";
 import { currentUrl } from "@/lib/authReturnTo";
 
 // Replaces the old platform's AuthContext. Same useAuth() shape:
@@ -38,7 +39,7 @@ export function AuthProvider({ children }) {
       user: data?.user ?? null,
       isAuthenticated: !!data?.user,
       isLoadingAuth: isPending,
-      authError: data?.error ?? (error ? { type: "unknown", message: error.message ?? "Failed to load session" } : null),
+      authError: data?.error ?? (error ? { type: "unknown", message: error.message ?? tStatic("err.session_failed") } : null),
       refresh: () => queryClient.fetchQuery({ ...authQuery, staleTime: 0 }),
       logout: () => {
         // Revoke server-side too (bumps auth_version); the local token is

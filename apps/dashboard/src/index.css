@@ -4,24 +4,26 @@
 
 @layer base {
   :root {
-    --background: 40 33% 97%;
-    --foreground: 197 34% 13%;
+    /* GitHub Primer neutrals (light, verified) + teal brand accent (kept
+       as the product's one accent colour, used sparingly). */
+    --background: 0 0% 100%;
+    --foreground: 210 12% 15%;
     --card: 0 0% 100%;
-    --card-foreground: 197 34% 13%;
+    --card-foreground: 210 12% 15%;
     --popover: 0 0% 100%;
-    --popover-foreground: 197 34% 13%;
+    --popover-foreground: 210 12% 15%;
     --primary: 172 55% 21%;
     --primary-foreground: 40 40% 98%;
-    --secondary: 170 22% 94%;
-    --secondary-foreground: 172 45% 18%;
-    --muted: 40 22% 94%;
-    --muted-foreground: 197 12% 44%;
-    --accent: 168 26% 93%;
-    --accent-foreground: 172 45% 18%;
-    --destructive: 0 64% 48%;
+    --secondary: 210 17% 97%;
+    --secondary-foreground: 210 12% 15%;
+    --muted: 210 17% 97%;
+    --muted-foreground: 211 11% 39%;
+    --accent: 210 16% 95%;
+    --accent-foreground: 210 12% 15%;
+    --destructive: 357 70% 47%;
     --destructive-foreground: 0 0% 98%;
-    --border: 190 16% 88%;
-    --input: 190 16% 88%;
+    --border: 212 18% 85%;
+    --input: 212 18% 85%;
     --ring: 172 55% 30%;
     --chart-1: 172 55% 30%;
     --chart-2: 36 62% 52%;
@@ -33,36 +35,61 @@
     --font-body: "IBM Plex Sans Arabic", ui-sans-serif, system-ui, sans-serif;
     --font-display: "Alexandria", ui-sans-serif, system-ui, sans-serif;
     --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
-    --sidebar-background: 40 33% 98%;
-    --sidebar-foreground: 197 34% 20%;
+    --brand: 172 55% 21%;
+    --brand-soft: 168 28% 94%;
+    --gold-soft: 40 70% 94%;
+    --gold-ink: 30 60% 32%;
+    --sidebar-background: 210 17% 97%;
+    --sidebar-foreground: 210 12% 15%;
     --sidebar-primary: 172 55% 21%;
     --sidebar-primary-foreground: 40 40% 98%;
-    --sidebar-accent: 168 26% 93%;
-    --sidebar-accent-foreground: 172 45% 18%;
-    --sidebar-border: 190 16% 90%;
+    --sidebar-accent: 214 13% 92%;
+    --sidebar-accent-foreground: 210 12% 15%;
+    --sidebar-active: 214 13% 92%;
+    --sidebar-border: 212 18% 85%;
     --sidebar-ring: 172 55% 30%;
   }
 
   .dark {
-    --background: 197 34% 8%;
-    --foreground: 40 30% 96%;
-    --card: 197 30% 11%;
-    --card-foreground: 40 30% 96%;
-    --popover: 197 30% 11%;
-    --popover-foreground: 40 30% 96%;
+    /* Primer dark neutrals: near-black #0D1117 page, #151B23 surfaces,
+       #212830 raised, #3D444D borders — never pure black. */
+    --background: 216 28% 7%;
+    --foreground: 212 55% 97%;
+    --card: 216 25% 11%;
+    --card-foreground: 212 55% 97%;
+    --popover: 216 25% 11%;
+    --popover-foreground: 212 55% 97%;
     --primary: 168 45% 60%;
     --primary-foreground: 197 34% 10%;
-    --secondary: 197 22% 16%;
-    --secondary-foreground: 40 30% 96%;
-    --muted: 197 22% 16%;
-    --muted-foreground: 197 12% 65%;
-    --accent: 197 22% 18%;
-    --accent-foreground: 40 30% 96%;
-    --destructive: 0 60% 45%;
+    --secondary: 216 22% 15%;
+    --secondary-foreground: 212 55% 97%;
+    --muted: 216 25% 11%;
+    --muted-foreground: 210 7% 60%;
+    --accent: 216 22% 15%;
+    --accent-foreground: 212 55% 97%;
+    --destructive: 2 90% 66%;
     --destructive-foreground: 0 0% 98%;
-    --border: 197 20% 20%;
-    --input: 197 20% 20%;
+    --border: 210 10% 27%;
+    --input: 210 10% 27%;
     --ring: 168 45% 55%;
+    --chart-1: 168 45% 60%;
+    --chart-2: 36 65% 60%;
+    --chart-3: 197 45% 60%;
+    --chart-4: 160 40% 55%;
+    --chart-5: 12 70% 65%;
+    --brand: 168 45% 60%;
+    --brand-soft: 168 35% 16%;
+    --gold-soft: 40 55% 16%;
+    --gold-ink: 42 85% 70%;
+    --sidebar-background: 216 28% 7%;
+    --sidebar-foreground: 212 55% 97%;
+    --sidebar-primary: 168 45% 60%;
+    --sidebar-primary-foreground: 197 34% 10%;
+    --sidebar-accent: 216 22% 15%;
+    --sidebar-accent-foreground: 212 55% 97%;
+    --sidebar-active: 216 22% 15%;
+    --sidebar-border: 210 10% 27%;
+    --sidebar-ring: 168 45% 55%;
   }
 }
 
@@ -78,11 +105,28 @@
 
   body {
     @apply bg-background text-foreground font-body antialiased;
+    /* Arabic-first type: 16px / 1.7 body (dense surfaces), 14px Latin. */
+    font-size: 16px;
+    line-height: 1.7;
+    letter-spacing: 0;
+    font-variant-numeric: tabular-nums;
+  }
+
+  html[lang="en"] body {
+    font-size: 14px;
+    line-height: 1.6;
   }
 
   h1, h2, h3, h4, h5 {
     @apply font-heading;
-    letter-spacing: -0.01em;
+    /* Never negative tracking on Arabic — it breaks the joins. */
+    letter-spacing: 0;
+  }
+
+  /* Latin runs (phones, times, IDs) stay LTR inside RTL text. */
+  .font-mono {
+    direction: ltr;
+    unicode-bidi: isolate;
   }
 
   ::selection {
@@ -110,8 +154,16 @@
     box-shadow: 0 1px 1px hsl(197 30% 20% / 0.03), 0 8px 24px -10px hsl(197 30% 20% / 0.14);
   }
 
+  .dark .shadow-soft {
+    box-shadow: 0 1px 2px hsl(0 0% 0% / 0.3), 0 18px 48px -20px hsl(0 0% 0% / 0.6);
+  }
+
+  .dark .shadow-lift {
+    box-shadow: 0 1px 1px hsl(0 0% 0% / 0.25), 0 8px 24px -10px hsl(0 0% 0% / 0.55);
+  }
+
   .hairline {
-    @apply border border-black/5;
+    @apply border border-border;
   }
 
   .animate-rise {

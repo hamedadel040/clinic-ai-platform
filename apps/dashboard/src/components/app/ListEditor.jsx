@@ -1,7 +1,10 @@
 import { Plus, Trash2 } from "lucide-react";
-import { DAY_NAMES } from "@/lib/core/time";
+import { DAY_NAMES, DAY_NAMES_EN } from "@/lib/core/time";
+import { useLang } from "@/lib/i18n";
 
-export default function ListEditor({ items = [], onChange, fields, addLabel = "إضافة", emptyLabel = "مفيش عناصر بعد" }) {
+export default function ListEditor({ items = [], onChange, fields, addLabel, emptyLabel }) {
+  const { lang, t } = useLang();
+  const dayNames = lang === "en" ? DAY_NAMES_EN : DAY_NAMES;
   const rows = Array.isArray(items) ? items : [];
 
   const update = (index, key, value) => {
@@ -22,7 +25,7 @@ export default function ListEditor({ items = [], onChange, fields, addLabel = "�
 
   return (
     <div className="space-y-2">
-      {rows.length === 0 && <div className="rounded-xl bg-black/[0.02] px-3 py-4 text-center text-[12px] text-muted-foreground">{emptyLabel}</div>}
+      {rows.length === 0 && <div className="rounded-xl bg-muted/60 px-3 py-4 text-center text-[13px] text-muted-foreground">{emptyLabel || t("common.empty_list")}</div>}
       {rows.map((row, index) => (
         <div key={row.id || index} className="flex flex-wrap items-center gap-2">
           {fields.map((field) => (
@@ -31,9 +34,9 @@ export default function ListEditor({ items = [], onChange, fields, addLabel = "�
                 <select
                   value={Number(row[field.key] ?? 0)}
                   onChange={(e) => update(index, field.key, Number(e.target.value))}
-                  className="w-full rounded-lg border border-black/10 bg-white px-2.5 py-2 text-[12.5px]"
+                  className="w-full rounded-lg border border-border bg-card px-2 py-2 text-[15px]"
                 >
-                  {DAY_NAMES.map((day, i) => (
+                  {dayNames.map((day, i) => (
                     <option key={day} value={i}>
                       {day}
                     </option>
@@ -47,7 +50,7 @@ export default function ListEditor({ items = [], onChange, fields, addLabel = "�
                   onChange={(e) =>
                     update(index, field.key, field.type === "number" ? Number(e.target.value) : e.target.value)
                   }
-                  className="w-full rounded-lg border border-black/10 bg-white px-2.5 py-2 text-[12.5px] outline-none focus:border-brand/40"
+                  className="w-full rounded-lg border border-border bg-card px-2 py-2 text-[15px] outline-none focus:border-brand/40"
                 />
               )}
             </div>
@@ -64,10 +67,10 @@ export default function ListEditor({ items = [], onChange, fields, addLabel = "�
       <button
         type="button"
         onClick={add}
-        className="inline-flex items-center gap-1.5 rounded-full border border-black/10 px-3 py-1.5 text-[12px] text-foreground/70 hover:bg-black/[0.03]"
+        className="inline-flex items-center gap-1.5 rounded-full border border-border px-3 py-1.5 text-[13px] text-foreground/70 hover:bg-accent"
       >
         <Plus className="h-3.5 w-3.5" />
-        {addLabel}
+        {addLabel || t("common.add")}
       </button>
     </div>
   );

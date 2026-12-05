@@ -2,6 +2,7 @@ import { Link } from "@tanstack/react-router";
 import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { returnToSearch } from "@/lib/authReturnTo";
+import { useLang } from "@/lib/i18n";
 
 // Small pieces the auth pages share.
 // Google sign-in was removed with the old platform: the backend has no OAuth endpoints.
@@ -11,7 +12,7 @@ import { returnToSearch } from "@/lib/authReturnTo";
 export function AuthError({ children }) {
   if (!children) return null;
   return (
-    <div role="alert" className="mb-4 rounded-lg bg-destructive/10 p-3 text-sm text-destructive">
+    <div role="alert" className="mb-4 rounded-lg bg-destructive/10 p-3 text-[15px] text-destructive">
       {children}
     </div>
   );
@@ -33,13 +34,14 @@ export function SubmitButton({ busy, busyLabel, children, ...props }) {
 }
 
 export function OrDivider() {
+  const { t } = useLang();
   return (
     <div className="relative mb-6">
       <div className="absolute inset-0 flex items-center">
         <div className="w-full border-t border-border" />
       </div>
-      <div className="relative flex justify-center text-xs uppercase">
-        <span className="bg-card px-3 text-muted-foreground">أو</span>
+      <div className="relative flex justify-center text-[13px] uppercase">
+        <span className="bg-card px-3 text-muted-foreground">{t("common.or")}</span>
       </div>
     </div>
   );
