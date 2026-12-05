@@ -1,0 +1,3 @@
+# Rust build output + Tauri generated files (never commit).
+/target
+/gen

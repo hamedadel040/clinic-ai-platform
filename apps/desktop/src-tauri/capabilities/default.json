@@ -1,0 +1,1 @@
+{"$schema":"../gen/schemas/capabilities.json","description":"Capabilities for the Clinic Agent desktop app.","identifier":"default","permissions":["core:default","updater:default","process:default"],"windows":["main"]}

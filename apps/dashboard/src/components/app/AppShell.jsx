@@ -15,6 +15,8 @@ import {
 } from "lucide-react";
 import ProfileMenu from "@/components/app/ProfileMenu";
 import ThemeToggle from "@/components/app/ThemeToggle";
+// Desktop shell only (renders null on the web): offline/online status pill.
+import { DesktopStatusPill } from "@/lib/desktop";
 import { useAuth } from "@/lib/auth";
 import { useClinic } from "@/components/app/ClinicContext";
 import { useLang } from "@/lib/i18n";
@@ -277,11 +279,12 @@ export default function AppShell({ children }) {
           <NavGroup label={groupTools} items={navTools} badges={badges} collapsed={collapsed} />
         </nav>
 
-        {/* Bottom: user card only. Settings lives ONLY inside the profile
-            dropdown (ProfileMenu) — no standalone Settings item here. The
-            dark-mode toggle lives in that dropdown too, not in the
-            sidebar header. */}
+        {/* Bottom: desktop sync status (null on the web) + user card.
+            Settings lives ONLY inside the profile dropdown (ProfileMenu)
+            — no standalone Settings item here. The dark-mode toggle lives
+            in that dropdown too, not in the sidebar header. */}
         <div className="border-t border-sidebar-border pt-2">
+          <DesktopStatusPill collapsed={collapsed} />
           <ProfileMenu user={user} collapsed={collapsed} onLogout={() => logout()} onToggleLang={toggleLang} />
         </div>
 

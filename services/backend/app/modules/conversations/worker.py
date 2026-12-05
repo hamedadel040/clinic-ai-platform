@@ -305,7 +305,10 @@ async def _claim(
                 Message.__table__.c.next_attempt_at <= now,
             ),
         )
-        .values(status="sending", next_attempt_at=deadline)
+        # Core UPDATE: the ORM onupdate on Message.updated_at never
+        # fires here, so stamp it explicitly — the desktop delta sync
+        # reads status changes off updated_at.
+        .values(status="sending", next_attempt_at=deadline, updated_at=now)
     )
     return (result.rowcount or 0) == 1
 
@@ -313,6 +316,9 @@ async def _claim(
 async def _settle(
     session: AsyncSession, message_id: uuid.UUID, **values: object
 ) -> None:
+    # Core UPDATE (see _claim): stamp updated_at explicitly so the
+    # desktop delta sync sees the outcome.
+    values.setdefault("updated_at", datetime.now(UTC))
     await session.execute(
         sa_update(Message.__table__)
         .where(Message.__table__.c.id == message_id)

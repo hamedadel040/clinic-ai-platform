@@ -53,6 +53,10 @@ export class ApiError extends Error {
 }
 
 import { tStatic } from "@/lib/i18n";
+// Desktop shell (Tauri): offline fallback for the local SQLite store.
+// Web builds never load a Tauri runtime, so `isDesktop()` is false there
+// and this import is inert — see src/lib/desktop.jsx.
+import { isDesktop, tryDesktopFallback } from "@/lib/desktop";
 
 // Small fetch wrapper: Bearer token when present, JSON in/out, JSON error
 // bodies surfaced as an Error carrying `.status` (401/403 = signed out).
@@ -70,6 +74,15 @@ export async function apiFetch(path, { method = "GET", body, auth = true } = {})
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch (err) {
+    // Network failure (not an HTTP error): in the desktop app, answer
+    // from the offline store / outbox when the store can answer it.
+    // Anything it cannot answer rethrows the original error — and the
+    // agent/simulator are never faked (desktop.js throws a clear
+    // offline error for them instead of a reply).
+    if (isDesktop()) {
+      const fallback = await tryDesktopFallback(method, path, body);
+      if (fallback !== undefined) return fallback;
+    }
     throw new ApiError(err?.message || tStatic("err.no_connection"), 0);
   }
   const result = await response.json().catch(() => ({}));
@@ -207,6 +220,20 @@ export const acceptInvitation = async ({ data }) => {
 // GET /api/staff?clinic_id= -> bare array of <Staff> (no envelope).
 export const listStaff = ({ data } = {}) =>
   apiFetch(`/api/staff${data?.clinicId ? `?clinic_id=${encodeURIComponent(data.clinicId)}` : ""}`);
+
+// --- Patients ---------------------------------------------------------------
+// GET /api/patients?q=&limit=50&clinic_id= -> {patients: [...]} (contract
+// §Patients). The dashboard has no standalone patient page yet; this
+// export exists so the desktop shell's offline patient list has a typed
+// call site (served from the local store when offline, via apiFetch's
+// desktop fallback), and so a future page can use it as-is.
+export const listPatients = ({ data } = {}) => {
+  const params = new URLSearchParams();
+  if (data?.clinicId) params.set("clinic_id", data.clinicId);
+  if (data?.q) params.set("q", data.q);
+  const qs = params.toString();
+  return apiFetch(`/api/patients${qs ? `?${qs}` : ""}`);
+};
 
 // --- Reports ----------------------------------------------------------------
 // GET /api/reports?date=&clinic_id= -> {clinic, date, totals, byStatus,

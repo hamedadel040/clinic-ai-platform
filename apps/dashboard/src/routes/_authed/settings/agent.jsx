@@ -7,6 +7,9 @@ import { useClinic } from "@/components/app/ClinicContext";
 import { getAgentConfig, updateAgentConfig, updateClinic } from "@/lib/api";
 import { Field, SectionCard, SettingsHead, inputClass } from "@/components/app/settings/fields";
 import { useLang } from "@/lib/i18n";
+// Desktop shell only: plain offline notice for the agent (renders null
+// on the web and whenever online) — the agent needs the internet.
+import { DesktopOfflineNotice } from "@/lib/desktop";
 
 export const Route = createFileRoute("/_authed/settings/agent")({
   component: AgentSettings,
@@ -113,6 +116,8 @@ function AgentSettings() {
         pending={mutation.isPending}
         canManage={canManage}
       />
+
+      <DesktopOfflineNotice kind="agent" />
 
       <div className="grid gap-3 lg:grid-cols-2">
         <SectionCard title={t("set.agent_onoff_title")}>

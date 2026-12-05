@@ -6,6 +6,9 @@ import { Send, Loader2, RefreshCw, AlertTriangle } from "lucide-react";
 import PageHeader from "@/components/app/PageHeader";
 import { useClinic } from "@/components/app/ClinicContext";
 import { simulateMessage } from "@/lib/api";
+// Desktop shell only: the simulator needs the internet (LLM) — offline
+// it is disabled with a clear notice, never a fake reply.
+import { DesktopOfflineNotice, useDesktopOnline } from "@/lib/desktop";
 import { useLang } from "@/lib/i18n";
 
 export const Route = createFileRoute("/_authed/simulator")({
@@ -15,6 +18,10 @@ export const Route = createFileRoute("/_authed/simulator")({
 function SimulatorPage() {
   const { clinic } = useClinic();
   const { t } = useLang();
+  const { isDesktop, online } = useDesktopOnline();
+  // Desktop + offline: the simulator cannot run — the agent needs the
+  // internet. Disabled with a notice; the send path never fires.
+  const offlineBlocked = isDesktop && !online;
   const send = simulateMessage;
   const qc = useQueryClient();
   const [phone, setPhone] = useState("+966555000111");
@@ -40,6 +47,7 @@ function SimulatorPage() {
   });
 
   const submit = () => {
+    if (offlineBlocked) return;
     const value = text.trim();
     if (!value) return;
     setText("");
@@ -70,6 +78,8 @@ function SimulatorPage() {
           </button>
         }
       />
+
+      <DesktopOfflineNotice kind="simulator" />
 
       <div className="grid min-h-0 flex-1 gap-3 lg:grid-cols-[1fr_280px]">
         <div className="flex min-h-[68vh] flex-col rounded-2xl border border-border bg-card lg:min-h-0">
@@ -123,12 +133,13 @@ function SimulatorPage() {
                 }
               }}
               rows={2}
+              disabled={offlineBlocked}
               placeholder={t("sim.input_placeholder")}
-              className="min-h-[44px] flex-1 resize-none rounded-xl border border-border px-3 py-2 text-[15px] outline-none focus:border-brand/40"
+              className="min-h-[44px] flex-1 resize-none rounded-xl border border-border px-3 py-2 text-[15px] outline-none focus:border-brand/40 disabled:opacity-40"
             />
             <button
               onClick={submit}
-              disabled={mutation.isPending || !text.trim()}
+              disabled={offlineBlocked || mutation.isPending || !text.trim()}
               className="grid h-10 w-10 place-items-center rounded-xl bg-brand text-primary-foreground disabled:opacity-40"
             >
               <Send className="h-4 w-4" />

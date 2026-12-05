@@ -172,10 +172,28 @@ class ConversationService:
         template_name: str | None = None,
         template_vars: dict | None = None,
         media_storage: MediaStorage | None = None,
+        # Desktop outbox replay key (staff replies only): a retried send
+        # carrying the same key returns the already-created message.
+        # Checked BEFORE the guardrail / window policy on purpose — a
+        # replay must not 403 just because the 24h window has closed
+        # since the first (successful) send.
+        idempotency_key: str | None = None,
     ) -> Message:
         conversation = await ConversationService.get(session, tenant_id, conversation_id)
         if not body and not media_url and not template_name:
             raise ValidationError("message needs body, media or a template")
+
+        if idempotency_key is not None:
+            existing = (
+                await session.execute(
+                    select(Message).where(
+                        Message.tenant_id == tenant_id,
+                        Message.idempotency_key == idempotency_key,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                return existing  # idempotent replay
 
         # §173: AI-authored content is checked HERE, at the boundary that
         # actually inserts an outbound message — not only inside AgentRunner.
@@ -280,6 +298,10 @@ class ConversationService:
             template_name=template_name,
             template_vars=template_vars or {},
             status="received" if direction == "inbound" else "queued",
+            # Desktop outbox replay key (staff replies only); NULL for
+            # every other producer. The partial unique index is the
+            # backstop for a race past the lookup above.
+            idempotency_key=idempotency_key,
         )
         session.add(message)
         now = datetime.now(UTC)

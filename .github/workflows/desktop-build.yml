@@ -1,0 +1,128 @@
+# Desktop builds: Windows NSIS installer + macOS .dmg.
+#
+# Windows is the first target (Hamed's users are on Windows); macOS second.
+# Tauri cannot cross-compile installers, so each OS builds on its own
+# runner. Linux packaging is NOT built here (it was verified locally on
+# the dev VM with `cargo tauri build`); add a linux job if a .deb is
+# ever wanted from CI.
+#
+# What this does NOT do (deliberately — see apps/desktop/README.md):
+# - No code signing. Windows installers are unsigned (SmartScreen will
+#   warn) and the macOS .app is unsigned + not notarized until Hamed
+#   provides an Apple Developer ID. No keys or secrets are referenced.
+# - No auto-update publishing. `createUpdaterArtifacts` is off in
+#   tauri.conf.json until a real update-signing keypair exists (with
+#   it on and no TAURI_SIGNING_PRIVATE_KEY, every build fails at the
+#   signing step). The macOS updater-artifacts upload below is kept
+#   with `if-no-files-found: warn` so it starts working the day the
+#   flag is flipped — it uploads nothing today.
+# - No MSI (WiX). WiX needs Windows-only tooling and an upgrade-code
+#   decision; NSIS is the Windows path. See the README "Packaging"
+#   section for how to add MSI later.
+name: desktop-build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/desktop/**"
+      - "apps/dashboard/**"
+      - ".github/workflows/desktop-build.yml"
+  pull_request:
+    paths:
+      - "apps/desktop/**"
+      - "apps/dashboard/**"
+      - ".github/workflows/desktop-build.yml"
+  workflow_dispatch:
+
+jobs:
+  windows:
+    name: Windows NSIS installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/dashboard/package-lock.json
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # Tauri's bundler downloads NSIS itself when missing; installing it
+      # explicitly makes the build independent of that download.
+      - name: Install NSIS
+        run: choco install nsis -y
+
+      - name: Install dashboard dependencies
+        working-directory: apps/dashboard
+        run: npm ci
+
+      - name: Rust tests (offline store + sync engine)
+        working-directory: apps/desktop/src-tauri
+        run: cargo test
+
+      # Runs the dashboard build first (beforeBuildCommand in
+      # tauri.conf.json), then the NSIS installer. `--bundles nsis`
+      # keeps WiX/MSI out: WiX is not installed on the runner.
+      - name: Build Windows installer
+        working-directory: apps/desktop
+        run: npx --yes @tauri-apps/cli@^2 build --bundles nsis
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: clinic-agent-windows-nsis
+          path: apps/desktop/src-tauri/target/release/bundle/nsis/
+          if-no-files-found: error
+
+  macos:
+    name: macOS .dmg
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/dashboard/package-lock.json
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dashboard dependencies
+        working-directory: apps/dashboard
+        run: npm ci
+
+      - name: Rust tests (offline store + sync engine)
+        working-directory: apps/desktop/src-tauri
+        run: cargo test
+
+      # Runs the dashboard build first (beforeBuildCommand), then the
+      # .dmg. Unsigned + not notarized until signing is set up (README).
+      - name: Build macOS .dmg
+        working-directory: apps/desktop
+        run: npx --yes @tauri-apps/cli@^2 build --bundles dmg
+
+      - name: Upload macOS .dmg
+        uses: actions/upload-artifact@v4
+        with:
+          name: clinic-agent-macos-dmg
+          path: apps/desktop/src-tauri/target/release/bundle/dmg/
+          if-no-files-found: error
+
+      # Updater archives (.app.tar.gz) for the future update server.
+      # Nothing is produced until createUpdaterArtifacts is flipped on
+      # in tauri.conf.json (needs a real signing key first); until
+      # then this step uploads nothing and only warns.
+      - name: Upload macOS updater artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: clinic-agent-macos-updater
+          path: apps/desktop/src-tauri/target/release/bundle/macos/
+          if-no-files-found: warn

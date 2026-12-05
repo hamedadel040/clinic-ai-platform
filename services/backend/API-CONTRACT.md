@@ -85,6 +85,7 @@ under `/api`. Base URL (production): `https://backend-production-b97c4a17.up.rai
 | `LlmUsage` (orchestrator budget) | `GET /api/llm-usage`, recorded by `/api/agent/simulate` + WhatsApp fan-out |
 | `WebhookEvent` (platform page) | `GET /api/webhook-events` |
 | services/doctors (embedded on Clinic) | `GET`/`POST /api/clinics/{id}/services|doctors`, `PATCH`/`DELETE /api/services/{id}`, `/api/doctors/{id}` |
+| desktop delta sync | `GET /api/sync/delta?since=` (+ `?since=` on the lists above) — see §Desktop sync |
 
 ## Auth
 
@@ -202,12 +203,16 @@ Success: `{ok: true, clinic: <Clinic>}` (status forced `active`).
 - `GET /api/clinics/{id}/services` → `{services: […]}` ·
   `POST /api/clinics/{id}/services` (201) `{name, description?, price?,
   duration_minutes=30, prep_instructions?, aftercare?, doctor_ids?,
-  is_active?}` ·
+  is_active?, idempotency_key?}` ·
   `PATCH /api/services/{id}` (any of those fields) ·
   `DELETE /api/services/{id}` → `{ok: true}`
 - Same four routes for doctors under `/api/clinics/{id}/doctors` and
   `/api/doctors/{id}` with `{name, title?, specialty?,
-  working_hours?, days_off?, is_active?}`.
+  working_hours?, days_off?, is_active?, idempotency_key?}`.
+A retried create carrying the same `idempotency_key` returns the
+already-created row (**200**). Deletes write a `sync_deletions`
+tombstone (see §Desktop sync). `GET` lists accept `since=` (desktop
+delta watermark).
 
 ## Appointments
 
@@ -221,7 +226,8 @@ with no confirmed slot.
 ### `GET /api/appointments?date=&status=&from_date=&to_date=&limit=100&clinic_id=` — Bearer
 With `date`: `{date, appointments: [that clinic day, by starts_at],
 requests: [status=requested, newest first, 20]}`. Without `date`: the
-filtered list (`{appointments: […]}`).
+filtered list (`{appointments: […]}`). `since=` (ISO-8601) narrows
+to rows with `updated_at` at or after it (desktop delta watermark).
 
 ### `POST /api/appointments` — 201 · Bearer (any staff)
 Request: `{patient_phone, patient_name?, doctor_id?, doctor_name?,
@@ -258,11 +264,19 @@ idempotency_key)).
 ### `PATCH /api/appointments/{id}` — Bearer, manager+
 Request: any of `{status, starts_at, ends_at, doctor_id, service_id,
 notes, patient_name, service_name, doctor_name, price,
-preferred_time}`. Status rules (P0-1): `no_show` goes through
+preferred_time, idempotency_key?}`. Status rules (P0-1): `no_show` goes through
 `mark_no_show` (enqueues the ~2 h follow-up); `cancelled` offers the
 freed slot to the first waiting waitlist entry (creates a
 `waitlist_offer` job) and cancels the appointment's pending reminder
 jobs; every change writes an audit row (`appointment.<status>`).
+**Idempotency** (desktop outbox replay): a retried PATCH carrying the
+same `idempotency_key` as the last PATCH applied to this row returns
+the current row without re-applying anything. Even without a key a
+replay is safe — the cancel side effects fire only on an actual
+transition INTO `cancelled`, so a double-cancel offers the freed
+slot exactly once; `no_show` was already guarded inside
+`mark_no_show`. Cancelling also tombstones the deleted pending
+reminder jobs for the delta feed (see §Desktop sync).
 
 ### `POST /api/appointments/{id}/cancel` — Bearer, manager+
 Shorthand for `PATCH … {status: "cancelled"}`.
@@ -302,9 +316,9 @@ in this API, so a row reads the same freshly written or re-read.
 `<Patient>`: `{id, clinic_id, phone, name, visits, last_visit, notes,
 created_at}`.
 
-- `GET /api/patients?q=&limit=50&clinic_id=` — Bearer, `{patients: […]}` (`q` matches phone or name).
+- `GET /api/patients?q=&limit=50&clinic_id=` — Bearer, `{patients: […]}` (`q` matches phone or name). `since=` narrows to rows with `updated_at` at or after it (desktop delta watermark).
 - `GET /api/patients/{id}` — Bearer (404 across tenants).
-- `POST /api/patients` — 201 · Bearer, `{phone, name?, notes?}`. Duplicate phone in the tenant → **409**.
+- `POST /api/patients` — 201 · Bearer, `{phone, name?, notes?, idempotency_key?}`. Duplicate phone in the tenant → **409**. A retried call carrying the same `idempotency_key` returns the already-created row (**200**).
 
 ## Staff
 
@@ -313,7 +327,9 @@ Staff membership is `tenant_users` (no separate Staff table).
 staff_role: manager|reception, active, created_at}`.
 
 - `GET /api/staff?clinic_id=` — Bearer. Admin: all memberships (or one
-  clinic's); anyone else: their own clinic's team.
+  clinic's); anyone else: their own clinic's team. `since=` narrows to
+  memberships with `updated_at` at or after it (role changes move it;
+  removals surface as tombstones in the delta feed).
 - `POST /api/staff` — Bearer, **clinic owner or platform admin**.
   `{email, clinic_id, staff_role}`. The user must already be registered
   → unknown email is **404** (`no registered account with this email —
@@ -331,7 +347,9 @@ staff_role: manager|reception, active, created_at}`.
 - `DELETE /api/staff/{user_id}?clinic_id=` — Bearer, **clinic owner or
   platform admin**. Removes the membership (the user account stays).
   `{ok: true}`. Same owner guards as the role change (own membership
-  and other owners are **403** for an owner caller).
+  and other owners are **403** for an owner caller). Writes a
+  `sync_deletions` tombstone (see §Desktop sync); a replayed delete
+  answers **404**.
 
 ## Staff invitations
 
@@ -343,7 +361,8 @@ token's SHA-256 hash is stored (`staff_invitations`, migration 008);
 a pending invitation expires after 7 days.
 
 - `GET /api/invitations?clinic_id=` — Bearer, **clinic owner or
-  platform admin**. Newest first. `{invitations: […]}`.
+  platform admin**. Newest first. `{invitations: […]}`. `since=`
+  narrows to invitations with `updated_at` at or after it.
 - `POST /api/invitations` — 201 · Bearer, **clinic owner or platform
   admin**. `{email, staff_role, clinic_id?}`. Creates (or refreshes)
   the invitation and emails the invitee a link to
@@ -359,7 +378,8 @@ a pending invitation expires after 7 days.
   An accepted invitation is **409**.
 - `DELETE /api/invitations/{id}` — Bearer, **clinic owner or platform
   admin**. Revokes the invitation (the link stops working; the
-  invitee's account, if any, is untouched). `{ok: true}`.
+  invitee's account, if any, is untouched). `{ok: true}`. Writes a
+  `sync_deletions` tombstone (see §Desktop sync).
 - `GET /api/invitations/lookup?token=` — public (no auth; the token
   is the secret). `{email, clinic_name, staff_role, expires_at}` —
   what the register page shows before the invitee sets a password.
@@ -391,17 +411,21 @@ characters), `null` when the conversation has no messages — the inbox
 list shows it as the conversation preview.
 `<Message>`: `{id, conversation_id, direction: in|out, sender:
 patient|staff|bot|system, sender_type, body, channel, status,
-content_type, media_url, wa_message_id, created_at}`.
+content_type, media_url, wa_message_id, created_at, updated_at,
+deleted}`.
 
-- `GET /api/conversations?channel=&status=&limit=60&clinic_id=` — Bearer, `{conversations: […]}` newest first.
+- `GET /api/conversations?channel=&status=&limit=60&clinic_id=` — Bearer, `{conversations: […]}` newest first. `since=` narrows to conversations with `updated_at` at or after it (a new message moves it).
 - `GET /api/conversations/{id}` — Bearer.
-- `GET /api/conversations/{id}/messages?limit=100` — Bearer. Last 100, oldest first (dashboard P0-5).
-- `POST /api/conversations/{id}/messages` — 201 · Bearer. `{body}`.
+- `GET /api/conversations/{id}/messages?limit=100&since=` — Bearer. Last 100, oldest first (dashboard P0-5). `since=` narrows to messages created after it (creation-time watermark; status changes come through the delta feed).
+- `POST /api/conversations/{id}/messages` — 201 · Bearer. `{body, idempotency_key?}`.
   Staff reply: pauses the bot (`waiting_human`) and assigns the thread
   to the replier. The message goes through the policy-checked
   `add_message` path, so outside the 24 h customer-service window a
   plain-text reply is refused (**403**, template required) instead of
-  silently never arriving. Response `{message: <Message>}`.
+  silently never arriving. A retried call carrying the same
+  `idempotency_key` returns the already-created message (**200**) —
+  the lookup runs before the window check, so a replay is not refused
+  for a window that has since closed. Response `{message: <Message>}`.
 - `POST /api/conversations/{id}/bot-paused` — Bearer. `{paused: bool}`.
   Pause → `waiting_human` + handover row (`manual_pause`); resume →
   `open`. Response `{id, bot_paused, status}`.
@@ -716,12 +740,12 @@ signal, not a provider invoice.
 
 `<Job>`: `{id, clinic_id, type (= kind), kind, appointment_id,
 patient_phone, run_at, status: pending|done|failed|cancelled,
-payload, attempts, last_error, created_at}`. Kinds:
+payload, attempts, last_error, created_at, updated_at}`. Kinds:
 `booking_confirmation, reminder_24h, reminder_2h, no_show_followup,
 post_visit, review_request, treatment_followup, waitlist_offer,
 recall_sweep`.
 
-- `GET /api/jobs?status=&limit=25&clinic_id=` — Bearer, `{jobs: […]}`.
+- `GET /api/jobs?status=&limit=25&clinic_id=` — Bearer, `{jobs: […]}`. `since=` narrows to jobs with `updated_at` at or after it (status changes move it).
 - `POST /api/jobs/run-now?clinic_id=` — Bearer. Manual run for the
   caller's clinic. Response `{total, done, failed, skipped, retried,
   webhook, whatsapp}` — `webhook` / `whatsapp` are the WhatsApp
@@ -801,12 +825,110 @@ this very pass is delivered by the outbound drain that follows it.
 
 ## Waitlist
 
-- `GET /api/waitlist?status=&limit=50&clinic_id=` — Bearer, `{entries: […]}`.
+- `GET /api/waitlist?status=&limit=50&clinic_id=` — Bearer, `{entries: […]}`. `since=` narrows to entries with `updated_at` at or after it.
 - `POST /api/waitlist` — 201 · Bearer, `{patient_phone, patient_name?,
-  service_id?, doctor_id?, preferred_date?: YYYY-MM-DD}` → `{id,
-  patient_phone, status: "waiting"}`.
+  service_id?, doctor_id?, preferred_date?: YYYY-MM-DD, idempotency_key?}` → `{id,
+  patient_phone, status: "waiting"}`. A retried call carrying the same
+  `idempotency_key` returns the already-created entry (**200**).
 - `PATCH /api/waitlist/{id}` — Bearer, `{status:
   waiting|offered|booked|cancelled}`.
+
+## Desktop sync — delta pull + outbox replay
+
+The desktop offline app syncs with one batched pull and replays its
+offline writes through the same mutating endpoints below. No auth
+change: the delta endpoint takes the same Bearer staff token, and
+the token's `tenant_id` is authoritative (admins may pass
+`clinic_id`).
+
+### `GET /api/sync/delta?since=&clinic_id=&limit=500` — Bearer
+`since` is an ISO-8601 watermark (omit it for a full pull) and is
+INCLUSIVE: rows with `updated_at >= since` are returned, so a
+truncated page can resume without skipping a row — the client
+upserts by id, and re-delivered boundary rows are harmless. The
+response carries `server_time` (the server clock read BEFORE the
+queries ran); the client stores it as the next `since`. A row
+committed while a pull is in flight has `updated_at > server_time`
+and is picked up next time instead of skipped. `limit` (default 500,
+max 1000) applies per section; `truncated: {<section>: bool}` says
+whether a section hit it — on truncation the client repeats the call
+with `since` set to that section's last returned `updated_at`.
+Response:
+`{since, server_time, clinic_id, clinic: <Clinic scalars|null>,
+agent_config: <agent-config|null>, appointments: [<Appointment>…],
+patients: […], services: […], doctors: […], staff: […],
+invitations: […], conversations: […], messages: […], jobs: […],
+waitlist: […], deleted: {services: [id…], doctors: […], staff: […],
+invitations: […], jobs: […], conversations: […], messages: […]},
+truncated: {…}}`.
+`clinic` / `agent_config` are present only when the clinic's
+settings actually changed since the watermark (a faq-only save
+moves no clinic column, so the faq rows' `updated_at` is part of
+that check, as is the LLM-key row) — otherwise `null` and the client
+keeps its copy. `clinic` is the scalar settings shape (no nested
+services/doctors/faq — those have their own sections).
+`conversations` carry `last_preview`; `messages` carry `updated_at`
+and `deleted`. A deleted row appears ONLY under `deleted`, never in
+its section.
+
+Watermarks per resource: `updated_at` everywhere. Three tables used
+to change in place with no `updated_at` — jobs (status
+pending → done/failed/cancelled), messages (delivery status
+sent → delivered → read, via Core UPDATEs that never fire the ORM
+`onupdate` — the worker's `_settle` / `_claim` and the receipt path
+`apply_status_updates` stamp `updated_at` explicitly), and staff
+memberships (role changes) — all three gained the column
+(migration 011). Appointments, patients and waitlist entries are
+never hard-deleted (they change status instead). Services, doctors,
+staff memberships, invitations and jobs ARE hard-deleted: every
+delete path writes a `sync_deletions` tombstone in the same
+transaction (the clinic-settings replace, which hard-deletes all
+services/doctors at once, tombstones each old id first), and the
+delta returns those ids. Conversations/messages are soft-deleted
+(`deleted_at` / `deleted` flag) and surface under `deleted` the
+same way. `sync_deletions` rows are never pruned by the API.
+
+Per-resource `?since=` also works on the dashboard lists:
+`GET /api/appointments`, `/api/patients`,
+`/api/clinics/{id}/services|doctors`, `/api/staff`,
+`/api/conversations`, `/api/jobs`, `/api/waitlist`,
+`/api/invitations` — same inclusive `updated_at` watermark. The
+thread `GET /api/conversations/{id}/messages?since=` is different:
+it filters by message CREATED time (strictly after), the view's
+natural watermark; delivery-status changes on older messages come
+through the delta feed. An unparseable `since` is **422** anywhere
+(a silent full pull would lie about being caught up).
+
+### Outbox replay — idempotency keys
+Every create the desktop outbox replays accepts a client-generated
+`idempotency_key` and returns the existing row on replay (200, no
+second row): `POST /api/appointments` (pre-existing),
+`POST /api/appointments/{id}/reschedule` (pre-existing),
+`POST /api/patients`, `POST /api/clinics/{id}/services`,
+`/api/clinics/{id}/doctors`, `POST /api/waitlist`,
+`POST /api/conversations/{id}/messages` (staff reply). The key is
+stored on the row with a partial unique index on
+`(tenant_id, idempotency_key)` as the race backstop (same pattern as
+the booking key). A staff-reply replay is looked up BEFORE the 24h
+window policy check, so a replay is not refused just because the
+window has since closed. `PATCH /api/appointments/{id}` accepts
+`idempotency_key` too (the key of the last PATCH applied is stored
+on the row; a replay with the same key is a no-op returning the
+current row). Even without a key a PATCH replay is safe: the cancel
+side effects (waitlist offer + deleting pending reminder jobs) fire
+only on an actual transition INTO `cancelled`, and `no_show` was
+already guarded inside `mark_no_show`. The remaining PATCH/PUT
+writes set desired state and are replay-safe by construction
+(`PATCH /api/clinics/{id}`, `PATCH /api/agent/config`,
+service/doctor PATCH, staff role PATCH, bot-paused, LLM key,
+modules) — with one caveat: a clinic PATCH carrying a
+`services`/`doctors` list REPLACES the catalog (delete-all +
+insert), so a replay converges to the same list but with NEW ids;
+the delta feed reports the old ids as deleted and the new ones as
+changed. DELETEs have no row to return: a replayed delete answers
+**404** (row already gone), which the outbox treats as "already
+applied". There is no patient-update endpoint (patients are
+create-only through this API).
 
 ## Reused endpoints (not re-implemented)
 
@@ -949,6 +1071,21 @@ also backfills the columns idempotently at startup, same as 005/006):
 - `webhook_events`: `last_error TEXT` — the §24 quarantine text
   `mark_webhook_event_failed` writes (the column was missing, so a
   failed webhook event crashed its own quarantine path).
+`migrations/011_sync_delta.sql` (apply to Supabase; the app also
+backfills the columns idempotently at startup and creates the new
+table via `create_all`, same as 005/006):
+
+- `clinic_agent_jobs` / `messages` / `tenant_users`: `updated_at
+  TIMESTAMPTZ` — the delta-sync watermarks for rows that change in
+  place (job status, message delivery status, staff role).
+- `patients` / `clinic_services` / `doctors` / `waitlist_entries` /
+  `messages`: `idempotency_key VARCHAR(128)` + partial unique index
+  on `(tenant_id, idempotency_key)` — the desktop outbox replay keys.
+- `appointments`: `patch_idempotency_key VARCHAR(128)` — the key of
+  the last `PATCH /api/appointments/{id}` call.
+- New table `sync_deletions` (`tenant_id`, `resource`, `resource_id`,
+  `deleted_at`, unique on `(tenant_id, resource, resource_id)`,
+  index on `(tenant_id, deleted_at)`) — tombstones for hard deletes.
 `migrations/008_staff_invitations.sql` (apply to Supabase; the app
 also creates the table at startup via `Base.metadata.create_all`,
 so a deploy without the migration still boots, but run the migration
@@ -1026,6 +1163,19 @@ deriving `ends_at` from the service duration + double-book 409, owner
 staff management incl. the 403 guards, invitations end to end
 without a mailer + with a fake SMTP server + accept with an existing
 account + expired token).
+
+`tests/test_sync_delta.py` — 23 tests (desktop offline sync,
+2026-12-05): delta full pull + `since` filtering (only changed rows,
+incl. job status flips, receipt-driven and worker-driven message
+status changes, agent-config and faq-only changes), deletes via
+tombstones (service/doctor delete, staff removal, invitation revoke,
+clinic-settings replace, cancelled-appointment reminder jobs,
+soft-deleted conversation), idempotent replay of every outbox
+create (appointment, patient, service, doctor, waitlist, staff
+reply) and of PATCH appointment incl. the no-double-waitlist-offer
+guard, per-resource `?since=` lists, thread `?since=`, tenant
+isolation, invalid `since` 422, and the pre-existing endpoint shapes
+(patients, appointment, staff) byte-identical.
 
 Full suite (merged `sale-ready`, 2026-12-05, isolated SQLite DB): **343 tests, all pass**
 (204 on main HEAD at `7e467932` + 139 new across the nine branches, incl. the

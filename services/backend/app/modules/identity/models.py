@@ -71,6 +71,16 @@ class TenantUser(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
+    #: Moves on every role change (desktop delta sync reads staff off
+    #: this watermark — a membership used to carry only ``created_at``,
+    #: so a role change was invisible to any ``since`` filter).
+    #: Nullable in the database for rows created before the column
+    #: existed (migration 011); new rows always get a value.
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True,
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+    )
 
 
 class StaffInvitation(TimestampMixin, Base):

@@ -143,6 +143,11 @@ class ClinicService(TenantMixin, TimestampMixin, Base):
     doctor_ids: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     photo_keys: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    #: Client idempotency key of the create call (desktop outbox replay):
+    #: a retried ``POST /api/clinics/{id}/services`` carrying the same
+    #: key returns the already-created row instead of a second service.
+    #: NULL for rows created by the web dashboard / seeding.
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
 
 class Doctor(TenantMixin, TimestampMixin, Base):
@@ -162,6 +167,9 @@ class Doctor(TenantMixin, TimestampMixin, Base):
     # Days off as ISO dates: ["2026-12-25", ...].
     days_off: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    #: Client idempotency key of the create call (desktop outbox replay),
+    #: same contract as ``ClinicService.idempotency_key``.
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
 
 class Patient(TenantMixin, TimestampMixin, Base):
@@ -179,6 +187,12 @@ class Patient(TenantMixin, TimestampMixin, Base):
     visits: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_visit: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: Client idempotency key of the create call (desktop outbox replay):
+    #: a retried ``POST /api/patients`` carrying the same key returns the
+    #: already-created row (200) instead of a second patient. NULL for
+    #: rows created by the web dashboard / the agent. (The phone-unique
+    #: 409 stays the guard for callers that send no key.)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
 
 class Appointment(TenantMixin, TimestampMixin, Base):
@@ -224,6 +238,13 @@ class Appointment(TenantMixin, TimestampMixin, Base):
     #: carrying the same key returns the already-moved row instead of
     #: moving it again. NULL when no key was supplied.
     reschedule_idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    #: Idempotency key of the last ``PATCH /api/appointments/{id}`` call
+    #: (desktop outbox replay). A retried PATCH carrying the same key
+    #: returns the current row without re-applying the change — so a
+    #: lost reply can never double-fire the cancel / no-show side
+    #: effects. Holds only the most recent key; a later PATCH with a
+    #: different key applies normally and overwrites it.
+    patch_idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
 
 class ClinicLlmKey(TenantMixin, TimestampMixin, Base):
@@ -287,6 +308,75 @@ Index(
 )
 
 
+class SyncDeletion(TenantMixin, Base):
+    """Tombstone for a hard-deleted row, so the desktop delta sync can
+    learn a row vanished.
+
+    Services, doctors, staff memberships, invitations and jobs are HARD
+    deleted (no soft-delete flag, no ``updated_at`` left behind), so a
+    ``since`` filter alone can never surface them. Every delete path
+    for those resources inserts one row here, in the same transaction
+    as the delete (see ``record_sync_deletion``); ``GET /api/sync/delta``
+    returns the ids whose ``deleted_at`` is at/after the watermark.
+    A row that is deleted and later re-created gets a NEW id, so the
+    unique (tenant, resource, resource_id) can never collide with a
+    live row. Rows are never pruned by the API — the desktop keeps its
+    watermark, and a tombstone older than any live watermark is dead
+    weight the desktop simply never asks for.
+    """
+
+    __tablename__ = "sync_deletions"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id", "resource", "resource_id",
+            name="uq_sync_deletions_tenant_resource_id",
+        ),
+        Index("ix_sync_deletions_tenant_deleted", "tenant_id", "deleted_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    #: Which resource vanished: "services" | "doctors" | "staff" |
+    #: "invitations" | "jobs" — the same keys ``GET /api/sync/delta``
+    #: returns under ``deleted``.
+    resource: Mapped[str] = mapped_column(String(31), nullable=False)
+    #: The deleted row's id (for "staff" this is the membership id —
+    #: the ``id`` in the ``GET /api/staff`` shape, not the user id).
+    resource_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    deleted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
+    )
+
+
+async def record_sync_deletion(session, tenant_id: uuid.UUID, resource: str, resource_id: uuid.UUID) -> None:
+    """Insert a tombstone for a hard delete, in the same transaction as
+    the delete itself (the caller commits). A tombstone that is already
+    there — e.g. the clinic-settings replace deleting a service the
+    dashboard already deleted — is left alone, never an error. The
+    unique index is the backstop for a cross-transaction race, which
+    cannot happen through the API: a row can only be deleted once
+    (a second delete 404s before reaching here).
+    """
+    from sqlalchemy import select as _select
+
+    existing = (
+        await session.execute(
+            _select(SyncDeletion).where(
+                SyncDeletion.tenant_id == tenant_id,
+                SyncDeletion.resource == resource,
+                SyncDeletion.resource_id == resource_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        return
+    session.add(
+        SyncDeletion(tenant_id=tenant_id, resource=resource, resource_id=resource_id)
+    )
+
+
 class WaitlistEntry(TenantMixin, TimestampMixin, Base):
     """A patient waiting for a freed slot (``slot.freed`` offers it on)."""
 
@@ -306,6 +396,30 @@ class WaitlistEntry(TenantMixin, TimestampMixin, Base):
     )
     preferred_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     status: Mapped[str] = mapped_column(String(31), nullable=False, default="waiting")
+    #: Client idempotency key of the create call (desktop outbox replay),
+    #: same contract as ``Patient.idempotency_key``.
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+
+#: Idempotency backstops for the desktop outbox replay keys (same
+#: pattern as the booking key above): one row per (tenant, key) per
+#: resource. The endpoints look the key up before inserting, so these
+#: indexes only fire on a race — the handler then re-reads and returns
+#: the existing row instead of a 500.
+for _model, _name in (
+    (Patient, "uq_patients_idempotency_key"),
+    (ClinicService, "uq_clinic_services_idempotency_key"),
+    (Doctor, "uq_doctors_idempotency_key"),
+    (WaitlistEntry, "uq_waitlist_entries_idempotency_key"),
+):
+    Index(
+        _name,
+        _model.tenant_id,
+        _model.idempotency_key,
+        unique=True,
+        postgresql_where=_model.idempotency_key.is_not(None),
+        sqlite_where=_model.idempotency_key.is_not(None),
+    )
 
 
 class ClinicPlaybook(TenantMixin, TimestampMixin, Base):
@@ -376,13 +490,18 @@ class ConversationAgentState(TenantMixin, TimestampMixin, Base):
     state_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
-class ClinicAgentJob(AppendOnlyCreatedAtMixin, TenantMixin, Base):
+class ClinicAgentJob(TenantMixin, TimestampMixin, Base):
     """Scheduled follow-up work for one appointment (reminder / follow-up).
 
     Kinds: ``booking_confirmation`` (right after booking) |
     ``reminder_24h`` | ``reminder_2h`` | ``no_show_followup`` |
     ``post_visit`` | ``review_request``. A worker drains ``pending`` rows
     whose ``run_at`` passed; this assembly ships the enqueue side only.
+
+    ``updated_at`` (TimestampMixin, not AppendOnlyCreatedAtMixin): a job
+    is created once but its STATUS changes (pending → done / failed /
+    cancelled) — the desktop delta sync reads those changes off
+    ``updated_at``, so the column must move on every status flip.
     """
 
     __tablename__ = "clinic_agent_jobs"
