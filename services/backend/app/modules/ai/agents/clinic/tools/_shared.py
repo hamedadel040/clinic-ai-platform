@@ -158,26 +158,65 @@ _ARABIC_WEEKDAYS = {
 }
 
 
-def format_date_label(moment) -> str:
+_ENGLISH_MONTHS = {
+    1: "January",
+    2: "February",
+    3: "March",
+    4: "April",
+    5: "May",
+    6: "June",
+    7: "July",
+    8: "August",
+    9: "September",
+    10: "October",
+    11: "November",
+    12: "December",
+}
+
+_ENGLISH_WEEKDAYS = {
+    0: "Monday",
+    1: "Tuesday",
+    2: "Wednesday",
+    3: "Thursday",
+    4: "Friday",
+    5: "Saturday",
+    6: "Sunday",
+}
+
+
+def format_date_label(moment, language: str = "ar") -> str:
     """Ready-to-say date label with Western digits ("السبت 6 ديسمبر 2026").
 
     ISO dates are NOT quotable facts (the ledger excludes them), so tools
     phrase dates themselves and the model only repeats the label.
+    ``language`` is "ar" (default) or "en" — the label speaks the same
+    language as the patient is served in; anything else falls back to
+    Arabic.
     """
+    if language == "en":
+        return (
+            f"{_ENGLISH_WEEKDAYS[moment.weekday()]}, "
+            f"{moment.day} {_ENGLISH_MONTHS[moment.month]} {moment.year}"
+        )
     return (
         f"{_ARABIC_WEEKDAYS[moment.weekday()]} "
         f"{moment.day} {_ARABIC_MONTHS[moment.month]} {moment.year}"
     )
 
 
-def format_time_label(moment) -> str:
+def format_time_label(moment, language: str = "ar") -> str:
     """Ready-to-say time label ("5:00 م")."""
     hour = moment.hour
-    suffix = "ص" if hour < 12 else "م"
     hour12 = hour % 12 or 12
+    if language == "en":
+        suffix = "AM" if hour < 12 else "PM"
+        return f"{hour12}:{moment.minute:02d} {suffix}"
+    suffix = "ص" if hour < 12 else "م"
     return f"{hour12}:{moment.minute:02d} {suffix}"
 
 
-def format_datetime_label(moment) -> str:
+def format_datetime_label(moment, language: str = "ar") -> str:
     """Ready-to-say date+time label ("السبت 6 ديسمبر 2026، الساعة 5:00 م")."""
+    if language == "en":
+        return f"{format_date_label(moment, 'en')}, {format_time_label(moment, 'en')}"
     return f"{format_date_label(moment)}، الساعة {format_time_label(moment)}"
