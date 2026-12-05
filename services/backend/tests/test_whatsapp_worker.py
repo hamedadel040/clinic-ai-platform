@@ -706,13 +706,31 @@ class WorkerTestCase(unittest.IsolatedAsyncioTestCase):
             status="confirmed",
         )
         self.session.add(appt)
+        # The no-show follow-up belongs to a MISSED appointment: the
+        # late-delivery guard (P0-4) only sends it while the appointment
+        # is still no_show, so it needs its own no_show row — a
+        # follow-up for the confirmed appointment above is exactly
+        # what the guard cancels ("we missed you" for a visit that
+        # has not happened yet).
+        missed = Appointment(
+            tenant_id=TENANT_ID, clinic_id=clinic.id,
+            patient_phone=PHONE, patient_name="Test",
+            service_name="تنظيف", doctor_name="د. الاختبار",
+            starts_at=datetime.now(UTC) - timedelta(hours=3),
+            status="no_show",
+        )
+        self.session.add(missed)
         await self.session.flush()
         past = datetime.now(UTC) - timedelta(minutes=1)
-        for kind in ("booking_confirmation", "reminder_24h", "no_show_followup"):
+        for kind, target in (
+            ("booking_confirmation", appt),
+            ("reminder_24h", appt),
+            ("no_show_followup", missed),
+        ):
             self.session.add(
                 ClinicAgentJob(
                     tenant_id=TENANT_ID, clinic_id=clinic.id, kind=kind,
-                    appointment_id=appt.id, patient_phone=PHONE,
+                    appointment_id=target.id, patient_phone=PHONE,
                     run_at=past, status="pending", payload={},
                 )
             )

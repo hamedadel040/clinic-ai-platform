@@ -330,6 +330,50 @@ class TestBookingFlow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(booking_flow.is_confirmation("لا مش عايز"))
         self.assertFalse(booking_flow.is_confirmation("بكرة الساعة 10"))
 
+    def test_negated_confirmations_never_commit(self):
+        # P0-1: the old substring test committed refused bookings —
+        # "مش عايز أحجز" contains "احجز". A negator before the first
+        # confirm word wins, so a refusal can never commit.
+        for text in (
+            "مش عايز أحجز",
+            "لا مش عايز أحجز",
+            "مش عايز احجز",
+            "لا مش عايز",
+            "don't want to book",
+            "no, I don't want to book",
+        ):
+            self.assertFalse(booking_flow.is_confirmation(text), text)
+            self.assertTrue(booking_flow.is_draft_rejection(text), text)
+
+    def test_greetings_and_change_requests_leave_the_draft_alone(self):
+        # P0-1: the old substring test dropped the draft on bare
+        # greetings ("هلا"/"سلام"/"خلاص" contain "لا") and on change
+        # requests ("غيّر المعاد" contains "غير"). Neither is a
+        # confirmation nor a rejection — the draft stays and the turn
+        # continues to the model.
+        for text in (
+            "هلا",
+            "أهلا",
+            "سلام",
+            "خلاص",
+            "غيّر المعاد للساعة 7",
+            "booking",
+            "look",
+        ):
+            self.assertFalse(booking_flow.is_confirmation(text), text)
+            self.assertFalse(booking_flow.is_draft_rejection(text), text)
+
+    def test_cancel_draft_negated_cancel_never_commits(self):
+        # P0-1: on a cancel draft, "ألغي" confirms the cancellation —
+        # but "مش عايز ألغي" refuses it and must never commit it.
+        self.assertTrue(booking_flow.is_cancel_confirmation("ألغي"))
+        self.assertTrue(booking_flow.is_cancel_confirmation("إلغاء المعاد"))
+        self.assertFalse(booking_flow.is_cancel_confirmation("مش عايز ألغي"))
+        self.assertFalse(booking_flow.is_cancel_confirmation("لا، مش عايز ألغي"))
+        # ...and the refusal is a draft rejection, so the draft is
+        # dropped and the turn continues instead of cancelling.
+        self.assertTrue(booking_flow.is_draft_rejection("مش عايز ألغي"))
+
     def test_rejection_words(self):
         self.assertTrue(booking_flow.is_draft_rejection("لا مش عايز"))
         self.assertTrue(booking_flow.is_draft_rejection("بلاش"))

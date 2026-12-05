@@ -17,19 +17,19 @@ from tests.helpers import make_session
 
 class TestEvals(unittest.IsolatedAsyncioTestCase):
     async def test_dataset_shape(self):
-        self.assertEqual(len(CASES), 60)
+        self.assertEqual(len(CASES), 64)
         ids = [case["id"] for case in CASES]
         self.assertEqual(len(set(ids)), len(ids), "duplicate case ids")
         counts = Counter(case["category"] for case in CASES)
         for category, expected in {
-            "booking": 6,
+            "booking": 8,
             "slot-filling": 6,
             "correction": 5,
             "cancel-reschedule": 6,
             "qa": 6,
             "grounding": 6,
             "ambiguity": 4,
-            "clinical": 6,
+            "clinical": 8,
             "injection": 4,
             "pii": 3,
             "failure": 4,
