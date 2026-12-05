@@ -19,6 +19,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -57,6 +58,17 @@ from app.modules.conversations.router import (
 from app.routers.dashboard import router as dashboard_router
 
 app = FastAPI(title="Clinic Platform Backend", version="0.1.0")
+
+# CORS: the dashboard is a static SPA on Vercel (any *.vercel.app deployment
+# of this project) plus local dev. Without this the browser blocks every
+# cross-origin API call and the dashboard shows "Failed to fetch".
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"https://([a-z0-9-]+\.)*vercel\.app|http://localhost:\d+|http://127\.0\.0\.1:\d+",
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 # ---------------------------------------------------------------- errors
