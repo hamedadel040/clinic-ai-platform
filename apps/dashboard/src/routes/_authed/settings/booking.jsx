@@ -51,7 +51,7 @@ function BookingSettings() {
         canManage={canManage}
       />
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid gap-3 lg:grid-cols-2">
         <SectionCard title={t("set.booking_services_title")}>
           <ListEditor
             items={form.services || []}

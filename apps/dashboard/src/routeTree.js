@@ -23,6 +23,7 @@ import { Route as AuthedSettingsRouteImport } from "./routes/_authed/settings";
 import { Route as AuthedSimulatorRouteImport } from "./routes/_authed/simulator";
 import { Route as AuthedSettingsIndexRouteImport } from "./routes/_authed/settings/index";
 import { Route as AuthedSettingsAgentRouteImport } from "./routes/_authed/settings/agent";
+import { Route as AuthedSettingsApiKeyRouteImport } from "./routes/_authed/settings/api-key";
 import { Route as AuthedSettingsBookingRouteImport } from "./routes/_authed/settings/booking";
 import { Route as AuthedSettingsTeamRouteImport } from "./routes/_authed/settings/team";
 import { Route as AuthedSettingsWhatsappRouteImport } from "./routes/_authed/settings/whatsapp";
@@ -96,6 +97,11 @@ const AuthedSettingsAgentRoute = AuthedSettingsAgentRouteImport.update({
   path: "/agent",
   getParentRoute: () => AuthedSettingsRoute,
 });
+const AuthedSettingsApiKeyRoute = AuthedSettingsApiKeyRouteImport.update({
+  id: "/api-key",
+  path: "/api-key",
+  getParentRoute: () => AuthedSettingsRoute,
+});
 const AuthedSettingsBookingRoute = AuthedSettingsBookingRouteImport.update({
   id: "/booking",
   path: "/booking",
@@ -114,6 +120,7 @@ const AuthedSettingsWhatsappRoute = AuthedSettingsWhatsappRouteImport.update({
 
 const AuthedSettingsRouteChildren = {
   AuthedSettingsAgentRoute,
+  AuthedSettingsApiKeyRoute,
   AuthedSettingsBookingRoute,
   AuthedSettingsTeamRoute,
   AuthedSettingsWhatsappRoute,

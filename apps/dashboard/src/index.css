@@ -48,6 +48,45 @@
     --sidebar-active: 214 13% 92%;
     --sidebar-border: 212 18% 85%;
     --sidebar-ring: 172 55% 30%;
+    /* WhatsApp's own palette (WhatsApp Web values, from the inbox source
+       Hamed sent: frontend/src/components/inbox/whatsapp/whatsapp-theme.css).
+       Only the colours are taken — the dashboard keeps its Arabic type.
+       Dark values live in the .dark block below. */
+    --wa-bg-chat: #f5f1eb;
+    --wa-bg-panel: #ffffff;
+    --wa-bg-input: #f6f5f4;
+    --wa-bg-header: #ffffff;
+    --wa-header-rule: #e7e1d8;
+    --wa-bg-hover: #f5f6f6;
+    --wa-bg-active: #f0f2f5;
+    --wa-bg-chip: #e9edef;
+    --wa-bubble-out: #d9fdd3;
+    --wa-bubble-out-inner: #cfe9ca;
+    --wa-bubble-in: #ffffff;
+    --wa-text: #111b21;
+    --wa-text-secondary: #5b6b76;
+    --wa-text-icon: #54656f;
+    --wa-text-faint: #8696a0;
+    --wa-divider: #dedad4;
+    --wa-avatar-bg: #caecfa;
+    --wa-avatar-fg: #54656f;
+    --wa-green: #00a884;
+    --wa-green-text: #025144;
+    --wa-bg-capsule: #ffffff;
+    --wa-pill-active: #d9fdd3;
+    --wa-pill-active-rule: #afcaaa;
+    --wa-pill-bg: #ffffff;
+    --wa-pill-rule: #cccccc;
+    --wa-pill-text: #666666;
+    --wa-green-link: #1b8755;
+    --wa-header: #008069;
+    --wa-ticks-read: #53bdeb;
+    --wa-danger: #ea0038;
+    --wa-danger-bg: #fde8ec;
+    --wa-danger-text: #7a1230;
+    --wa-warn: #b45309;
+    --wa-warn-bg: #fff8e1;
+    --wa-unread: #25d366;
   }
 
   .dark {
@@ -90,6 +129,42 @@
     --sidebar-active: 216 22% 15%;
     --sidebar-border: 210 10% 27%;
     --sidebar-ring: 168 45% 55%;
+    /* WhatsApp dark palette (same source as the light values above). */
+    --wa-bg-chat: #0b141a;
+    --wa-bg-panel: #111b21;
+    --wa-bg-input: #202c33;
+    --wa-bg-header: #202c33;
+    --wa-header-rule: #222d34;
+    --wa-bg-hover: #182229;
+    --wa-bg-active: #2a3942;
+    --wa-bg-chip: #2a3942;
+    --wa-bubble-out: #005c4b;
+    --wa-bubble-out-inner: #025144;
+    --wa-bubble-in: #202c33;
+    --wa-text: #e9edef;
+    --wa-text-secondary: #8696a0;
+    --wa-text-icon: #aebac1;
+    --wa-text-faint: #8696a0;
+    --wa-divider: #222d34;
+    --wa-avatar-bg: #6a7175;
+    --wa-avatar-fg: #cfd4d6;
+    --wa-green: #00a884;
+    --wa-green-text: #d9fdd3;
+    --wa-bg-capsule: #2a3942;
+    --wa-pill-active: #0a332c;
+    --wa-pill-active-rule: #1f5c4d;
+    --wa-pill-bg: transparent;
+    --wa-pill-rule: #2f3b43;
+    --wa-pill-text: #8696a0;
+    --wa-green-link: #53d2a9;
+    --wa-header: #202c33;
+    --wa-ticks-read: #53bdeb;
+    --wa-danger: #ff6b81;
+    --wa-danger-bg: #3a1620;
+    --wa-danger-text: #ffb3c0;
+    --wa-warn: #f5a04a;
+    --wa-warn-bg: #3a2f12;
+    --wa-unread: #25d366;
   }
 }
 
@@ -211,3 +286,11 @@
     opacity: 0.25;
   }
 }
+
+/* WhatsApp filter pills (from the inbox source's whatsapp-theme.css).
+   A plain `button` reset elsewhere clears `background`, so the pill
+   fills are set here, scoped and explicit. */
+.wa-scope [data-pill] { border-style: solid; border-width: 1px; }
+.wa-scope [data-pill="active"] { background-color: var(--wa-pill-active); border-color: var(--wa-pill-active-rule); color: var(--wa-green-text); }
+.wa-scope [data-pill="idle"] { background-color: var(--wa-pill-bg); border-color: var(--wa-pill-rule); color: var(--wa-pill-text); }
+.wa-scope [data-pill="idle"]:hover { background-color: var(--wa-bg-hover); }

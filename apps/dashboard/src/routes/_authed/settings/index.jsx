@@ -48,7 +48,7 @@ function GeneralSettings() {
         canManage={canManage}
       />
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid gap-3 lg:grid-cols-2">
         <SectionCard title={t("set.general_clinic_title")}>
           <div className="space-y-3">
             <Field label={t("set.clinic_name")}>
@@ -133,7 +133,7 @@ function GeneralSettings() {
       {/* Danger zone: destructive actions live in a separate card at the
           bottom, with the consequence spelled out. Pausing stops every
           bot reply on WhatsApp immediately; nothing is deleted. */}
-      <section className="mt-4 rounded-2xl border border-destructive/40 bg-card p-4">
+      <section className="mt-3 rounded-2xl border border-destructive/40 bg-card p-4">
         <h2 className="font-heading text-base font-semibold text-destructive">{t("set.danger_title")}</h2>
         <p className="mt-1 text-[15px] leading-7 text-muted-foreground">
           {form.status === "paused" ? t("set.danger_paused") : t("set.danger_active")}

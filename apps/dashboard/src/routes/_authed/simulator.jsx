@@ -52,7 +52,11 @@ function SimulatorPage() {
   };
 
   return (
-    <div>
+    // Full-height page (like the inbox): the chat panel stretches to fill
+    // the viewport between the header and the bottom edge instead of
+    // sitting in a 62vh box with dead space below it. 100vh - 2rem is
+    // AppShell's main padding (py-4 top + bottom).
+    <div className="flex flex-col lg:h-[calc(100vh-2rem)]">
       <PageHeader
         title={t("sim.title")}
         subtitle={t("sim.subtitle")}
@@ -67,8 +71,8 @@ function SimulatorPage() {
         }
       />
 
-      <div className="grid gap-4 lg:grid-cols-[1fr_300px]">
-        <div className="flex min-h-[62vh] flex-col rounded-2xl border border-border bg-card">
+      <div className="grid min-h-0 flex-1 gap-3 lg:grid-cols-[1fr_280px]">
+        <div className="flex min-h-[68vh] flex-col rounded-2xl border border-border bg-card lg:min-h-0">
           <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
             <div>
               <div className="text-[15px] font-medium">{clinic?.name}</div>
@@ -132,7 +136,7 @@ function SimulatorPage() {
           </div>
         </div>
 
-        <div className="space-y-4">
+        <div className="space-y-3 lg:min-h-0 lg:overflow-y-auto lg:pb-1">
           <div className="rounded-2xl border border-border bg-card p-4">
             <div className="text-[15px] font-medium text-muted-foreground">{t("sim.last_cycle")}</div>
             <div className="mt-2 space-y-1.5 text-[15px]">

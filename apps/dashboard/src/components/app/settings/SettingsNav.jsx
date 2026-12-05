@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import { ArrowRight, Building2, CalendarDays, Bot, MessageSquare, Users } from "lucide-react";
+import { ArrowRight, Building2, CalendarDays, Bot, KeyRound, MessageSquare, Users } from "lucide-react";
 import { useLang } from "@/lib/i18n";
 
 // Settings sections for a single clinic. No "data source" section — the
@@ -8,6 +8,7 @@ const SECTIONS = [
   { to: "/settings", label: "عام", labelEn: "General", icon: Building2, exact: true },
   { to: "/settings/booking", label: "الخدمات والمواعيد", labelEn: "Services & booking", icon: CalendarDays },
   { to: "/settings/agent", label: "البوت والأسئلة", labelEn: "Bot & FAQ", icon: Bot },
+  { to: "/settings/api-key", label: "مفتاح الذكاء", labelEn: "AI key", icon: KeyRound },
   { to: "/settings/whatsapp", label: "واتساب", labelEn: "WhatsApp", icon: MessageSquare },
   { to: "/settings/team", label: "الفريق", labelEn: "Team", icon: Users },
 ];

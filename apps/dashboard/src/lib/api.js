@@ -157,11 +157,16 @@ export const getReports = ({ data }) =>
 
 // --- Appointments -----------------------------------------------------------
 // GET /api/appointments?date=&clinic_id= -> {date, appointments, requests}
-// (with `date`); without `date` -> {appointments}.
-export const listAppointments = ({ data }) =>
-  apiFetch(
-    `/api/appointments?clinic_id=${encodeURIComponent(data.clinicId)}${data.date ? `&date=${encodeURIComponent(data.date)}` : ""}`,
-  );
+// (with `date`); without `date` -> {appointments} for the filtered list
+// (`from_date`/`to_date` range, `limit` clamped to 500 server-side).
+export const listAppointments = ({ data }) => {
+  const params = new URLSearchParams({ clinic_id: data.clinicId });
+  if (data.date) params.set("date", data.date);
+  if (data.fromDate) params.set("from_date", data.fromDate);
+  if (data.toDate) params.set("to_date", data.toDate);
+  if (data.limit) params.set("limit", String(data.limit));
+  return apiFetch(`/api/appointments?${params.toString()}`);
+};
 
 // PATCH /api/appointments/{id} {status} (manager+). `cancelled` offers the
 // freed slot to the waitlist; `no_show` enqueues the follow-up.
@@ -190,6 +195,23 @@ export const setBotPaused = ({ data }) =>
   apiFetch(`/api/conversations/${data.conversationId}/bot-paused`, { method: "POST", body: { paused: data.paused } });
 
 // --- Agent / jobs ------------------------------------------------------------
+// GET /api/agent/config?clinic_id= -> {clinic_id, agent_persona,
+// persona_prompt, greeting, dialect, response_language, show_prices,
+// handoff_enabled, limits, spend_today_usd, faq}. The LLM key itself is
+// NOT in this response (and no endpoint returns it): it lives as a
+// server env var (LLM_API_KEY) on the backend.
+export const getAgentConfig = ({ data }) =>
+  apiFetch(`/api/agent/config?clinic_id=${encodeURIComponent(data.clinicId)}`);
+
+// PATCH /api/agent/config?clinic_id= {agent_persona?, greeting?, dialect?,
+// response_language?, show_prices?, handoff_enabled?, limits?, faq?} ->
+// the updated config. Manager+; `faq` replaces the FAQ knowledge items.
+export const updateAgentConfig = ({ data }) =>
+  apiFetch(`/api/agent/config?clinic_id=${encodeURIComponent(data.clinicId)}`, {
+    method: "PATCH",
+    body: data.patch,
+  });
+
 // POST /api/agent/simulate {phone?, name?, text, clinic_id?} ->
 // {paused, conversationId, reply, handoff, handoff_reason, grounding,
 //  toolCalls: [{name, status}], tokens_in, tokens_out, messages}.

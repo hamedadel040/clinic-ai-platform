@@ -7,7 +7,6 @@ import {
   CalendarDays,
   MessageSquareCode,
   BarChart3,
-  Settings,
   Building2,
   LogOut,
   Loader2,
@@ -27,9 +26,11 @@ import { dateStr } from "@/lib/core/time";
 // dashboard serves one clinic only.
 //
 // Sidebar spec (research: shadcn sidebar + Primer tokens): fixed 256px on
-// the reading-start side (right in RTL, left in LTR — logical properties),
-// 48px icon rail when collapsed, clinic card on top, job-named groups in
-// the middle, settings + user at the bottom. Active = fill + weight +
+// the PHYSICAL LEFT in both languages (Hamed's instruction — the sidebar
+// never follows the reading-start side, so it is left in RTL Arabic and
+// left in LTR English alike; page text stays RTL/LTR per locale). 48px
+// icon rail when collapsed, clinic card on top, job-named groups in the
+// middle, settings + user at the bottom. Active = fill + weight +
 // marker together. Badges only for actionable counts.
 const NAV_MAIN = [
   { to: "/dashboard", key: "nav.overview", icon: LayoutDashboard },
@@ -60,7 +61,7 @@ function NavItem({ to, label, icon: Icon, badge, collapsed }) {
       }`}
       activeProps={{ className: "nav-active bg-sidebar-active font-semibold text-foreground hover:bg-sidebar-active" }}
     >
-      <span className="absolute inset-y-1.5 end-0 w-[3px] rounded-full bg-brand opacity-0 transition-opacity [.nav-active_&]:opacity-100" />
+      <span className="absolute inset-y-1.5 right-0 w-[3px] rounded-full bg-brand opacity-0 transition-opacity [.nav-active_&]:opacity-100" />
       <Icon className="h-[18px] w-[18px] shrink-0" />
       {!collapsed && <span className="flex-1 truncate">{label}</span>}
       {!collapsed && badge > 0 && (
@@ -69,7 +70,7 @@ function NavItem({ to, label, icon: Icon, badge, collapsed }) {
         </span>
       )}
       {collapsed && badge > 0 && (
-        <span className="absolute end-1 top-1 grid h-4 min-w-4 place-items-center rounded-full bg-brand px-1 text-[12px] font-semibold text-primary-foreground">
+        <span className="absolute right-1 top-1 grid h-4 min-w-4 place-items-center rounded-full bg-brand px-1 text-[12px] font-semibold text-primary-foreground">
           {badge > 99 ? "99+" : badge}
         </span>
       )}
@@ -158,15 +159,14 @@ export default function AppShell({ children }) {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // تحجيم السايدبار بالسحب بالماوس — الاتجاه ينعكس في RTL لأن السايدبار
-  // على اليمين: السحب لليسار يكبّر العرض.
+  // تحجيم السايدبار بالسحب بالماوس — السايدبار على اليسار فيزيائيًا في
+  // كل اللغات، فالسحب لليمين يكبّر العرض دائمًا (لا انعكاس في RTL).
   const startResize = (e) => {
     e.preventDefault();
-    const rtl = document.documentElement.dir === "rtl";
     const startX = e.clientX;
     const startWidth = width;
     const move = (ev) => {
-      const delta = rtl ? startX - ev.clientX : ev.clientX - startX;
+      const delta = ev.clientX - startX;
       setWidth(Math.min(MAX_W, Math.max(MIN_W, startWidth + delta)));
     };
     const stop = () => {
@@ -222,7 +222,7 @@ export default function AppShell({ children }) {
     <div className="min-h-screen bg-background">
       <aside
         style={{ width: collapsed ? COLLAPSED_W : width }}
-        className="fixed inset-y-0 start-0 z-40 hidden flex-col border-e border-sidebar-border bg-sidebar px-2 py-3 text-sidebar-foreground lg:flex"
+        className="fixed inset-y-0 left-0 z-40 hidden flex-col border-r border-sidebar-border bg-sidebar px-2 py-3 text-sidebar-foreground lg:flex"
       >
         <div className={`flex items-center ${collapsed ? "justify-center" : "justify-between"} gap-1`}>
           <Link to="/" className="flex items-center gap-2">
@@ -232,16 +232,13 @@ export default function AppShell({ children }) {
             {!collapsed && <span className="font-heading text-[17px] font-semibold">{t("brand")}</span>}
           </Link>
           {!collapsed && (
-            <span className="flex items-center gap-0.5">
-              <ThemeToggle />
-              <button
-                onClick={() => setCollapsed(true)}
-                title={t("collapse")}
-                className="rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
-              >
-                <PanelLeftClose className="h-[18px] w-[18px] rtl:rotate-180" />
-              </button>
-            </span>
+            <button
+              onClick={() => setCollapsed(true)}
+              title={t("collapse")}
+              className="rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+            >
+              <PanelLeftClose className="h-[18px] w-[18px]" />
+            </button>
           )}
         </div>
 
@@ -252,9 +249,8 @@ export default function AppShell({ children }) {
               title={t("expand")}
               className="rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
             >
-              <PanelLeftOpen className="h-[18px] w-[18px] rtl:rotate-180" />
+              <PanelLeftOpen className="h-[18px] w-[18px]" />
             </button>
-            <ThemeToggle />
           </div>
         )}
 
@@ -278,11 +274,12 @@ export default function AppShell({ children }) {
           <NavGroup label={groupTools} items={navTools} badges={badges} collapsed={collapsed} />
         </nav>
 
+        {/* Bottom: user card only. Settings lives ONLY inside the profile
+            dropdown (ProfileMenu) — no standalone Settings item here. The
+            dark-mode toggle lives in that dropdown too, not in the
+            sidebar header. */}
         <div className="border-t border-sidebar-border pt-2">
-          <NavItem to="/settings" label={t("nav.settings")} icon={Settings} badge={0} collapsed={collapsed} />
-          <div className="mt-2">
-            <ProfileMenu user={user} collapsed={collapsed} onLogout={() => logout()} onToggleLang={toggleLang} />
-          </div>
+          <ProfileMenu user={user} collapsed={collapsed} onLogout={() => logout()} onToggleLang={toggleLang} />
         </div>
 
         {!collapsed && (
@@ -290,12 +287,12 @@ export default function AppShell({ children }) {
             onMouseDown={startResize}
             onDoubleClick={() => setWidth(256)}
             title={t("common.drag_resize")}
-            className="absolute inset-y-0 end-0 w-1.5 cursor-col-resize transition-colors hover:bg-brand/25"
+            className="absolute inset-y-0 right-0 w-1.5 cursor-col-resize transition-colors hover:bg-brand/25"
           />
         )}
       </aside>
 
-      <div className="lg:ps-[var(--sb-w)]" style={{ "--sb-w": `${collapsed ? COLLAPSED_W : width}px` }}>
+      <div className="lg:pl-[var(--sb-w)]" style={{ "--sb-w": `${collapsed ? COLLAPSED_W : width}px` }}>
         <header className="sticky top-0 z-30 border-b border-border bg-background/85 px-4 py-2 backdrop-blur lg:hidden">
           <div className="flex items-center justify-between gap-3">
             <Link to="/" className="font-heading text-base font-semibold">

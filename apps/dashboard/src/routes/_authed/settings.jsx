@@ -24,7 +24,9 @@ function SettingsLayout() {
         <SettingsNav clinicName={clinic?.name} />
       </aside>
       <div dir="rtl" className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto w-full max-w-[720px] px-4 py-4 sm:px-6 lg:py-6">
+        {/* Wide content column (1120px): the old 720px cap left the page
+            half-empty on desktop — cards now stretch to fill the row. */}
+        <div className="mx-auto w-full max-w-[1120px] px-4 py-3 sm:px-6 lg:py-4">
           <Outlet />
         </div>
       </div>

@@ -1,11 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
-import { ChevronUp, Languages, LogOut, Settings } from "lucide-react";
+import { ChevronUp, Languages, LogOut, Moon, Settings, Sun } from "lucide-react";
+import { useTheme } from "next-themes";
 import { useLang } from "@/lib/i18n";
 
 // قائمة البروفايل: مكوّن مستقل بقائمة منسدلة بسيطة (بتقفل بالضغط برة أو Esc)
+// القائمة هي المكان الوحيد للإعدادات في السايدبار، وفيها كمان تبديل
+// الوضع الداكن — مفيش عنصر إعدادات ولا زر ثيم منفصل في السايدبار نفسه.
 export default function ProfileMenu({ user, collapsed, onLogout, onToggleLang }) {
-  const { t } = useLang();
+  const { t, lang } = useLang();
+  const { resolvedTheme, setTheme } = useTheme();
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
 
@@ -26,6 +30,12 @@ export default function ProfileMenu({ user, collapsed, onLogout, onToggleLang })
   }, [open]);
 
   const initials = (user?.full_name || user?.email || "?").trim().slice(0, 2).toUpperCase();
+  // Same toggle as ThemeToggle (next-themes, localStorage key
+  // "clinic-theme", system preference by default) — rendered as a menu
+  // row here instead of a standalone header button.
+  const isDark = resolvedTheme === "dark";
+  const themeLabel =
+    lang === "en" ? (isDark ? "Light mode" : "Dark mode") : isDark ? "الوضع الفاتح" : "الوضع الداكن";
   const itemClass =
     "flex w-full items-center gap-2 rounded-lg px-2 py-2 text-start text-base text-foreground/80 hover:bg-accent";
 
@@ -52,6 +62,17 @@ export default function ProfileMenu({ user, collapsed, onLogout, onToggleLang })
           >
             <Languages className="h-4 w-4 shrink-0" />
             {t("lang_switch")}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTheme(isDark ? "light" : "dark");
+              setOpen(false);
+            }}
+            className={itemClass}
+          >
+            {isDark ? <Sun className="h-4 w-4 shrink-0" /> : <Moon className="h-4 w-4 shrink-0" />}
+            {themeLabel}
           </button>
           <div className="my-1 h-px bg-accent" />
           <button

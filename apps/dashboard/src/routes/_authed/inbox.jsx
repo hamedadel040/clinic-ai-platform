@@ -80,13 +80,14 @@ function InboxPage() {
     },
   });
 
+  // تحجيم قايمة المحادثات بالسحب — القايمة على اليسار فيزيائيًا في كل
+  // اللغات (زي واتساب ويب)، فالسحب لليمين يكبّرها دائمًا.
   const startResize = (e) => {
     e.preventDefault();
-    const rtl = document.documentElement.dir === "rtl";
     const startX = e.clientX;
     const startWidth = listWidth;
     const move = (ev) => {
-      const delta = rtl ? startX - ev.clientX : ev.clientX - startX;
+      const delta = ev.clientX - startX;
       setListWidth(Math.min(MAX_W, Math.max(MIN_W, startWidth + delta)));
     };
     const stop = () => {
@@ -122,13 +123,17 @@ function InboxPage() {
   const messages = thread.data?.messages || [];
 
   return (
+    // WhatsApp Web layout: the conversation list sits on the PHYSICAL
+    // LEFT in both languages (first flex child in LTR, row-reversed in
+    // RTL), the thread fills the rest. `wa-scope` scopes the WhatsApp
+    // palette + filter pills (see index.css).
     <div
-      className="flex flex-col overflow-hidden rounded-2xl border border-border bg-card lg:h-[calc(100vh-2rem)]"
+      className="wa-scope flex flex-col overflow-hidden rounded-2xl border border-[var(--wa-divider)] bg-[var(--wa-bg-panel)] lg:h-[calc(100vh-2rem)]"
       style={{ "--lw": `${listWidth}px` }}
     >
-      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+      <div className="flex min-h-0 flex-1 flex-col lg:flex-row lg:rtl:flex-row-reverse">
         {listOpen && (
-          <div className="relative flex max-h-[42vh] min-h-0 w-full shrink-0 flex-col border-b border-border lg:max-h-none lg:w-[var(--lw)] lg:border-b-0 lg:border-e">
+          <div className="relative flex max-h-[42vh] min-h-0 w-full shrink-0 flex-col border-b border-[var(--wa-divider)] lg:max-h-none lg:w-[var(--lw)] lg:border-b-0 lg:border-r">
             <ConversationList
               conversations={filtered}
               activeId={activeId}
@@ -143,7 +148,7 @@ function InboxPage() {
               onMouseDown={startResize}
               onDoubleClick={() => setListWidth(DEFAULT_W)}
               title={t("common.drag_resize")}
-              className="absolute inset-y-0 end-0 hidden w-1.5 cursor-col-resize transition-colors hover:bg-brand/25 lg:block"
+              className="absolute inset-y-0 right-0 hidden w-1.5 cursor-col-resize transition-colors hover:bg-[var(--wa-green)]/30 lg:block"
             />
           </div>
         )}

@@ -62,7 +62,7 @@ function TeamSettings() {
         subtitle={t("set.team_subtitle_admin", { name: clinic?.name || "" })}
       />
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid gap-3 lg:grid-cols-2">
         <SectionCard title={t("set.team_link_title")}>
           <div className="space-y-3">
             <Field label={t("set.team_email")}>
