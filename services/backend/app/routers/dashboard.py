@@ -1393,7 +1393,23 @@ async def update_appointment(
     audit P0-1). Status ``no_show`` goes through ``mark_no_show`` so the
     follow-up job is enqueued; ``cancelled`` offers the freed slot to the
     waitlist and cancels pending reminder jobs for the appointment.
+
+    A time/doctor change goes through the ONE shared rulebook
+    (``app.modules.ai.agents.clinic.booking_validation``) — the same
+    rules as the agent, the manual booking path and the reschedule
+    endpoint: past is 422, outside the doctor's (or clinic's) working
+    hours or an overlapping appointment for the same doctor is 409, the
+    advisory lock serializes the move, and the appointment itself is
+    excluded from the overlap check. Moving a cancelled / completed /
+    no-show appointment is 409. Times are stored as UTC datetimes, never
+    as the raw strings the old code wrote.
     """
+    from sqlalchemy.exc import IntegrityError
+
+    from app.modules.ai.agents.clinic import booking_validation as _bv
+    from app.modules.ai.agents.clinic.jobs import cancel_pending_jobs
+    from app.modules.ai.agents.clinic.tools._shared import as_utc_aware
+
     _require_manage(auth)
     aid = _parse_uuid(appointment_id)
     appt = (await session.execute(select(Appointment).where(Appointment.id == aid))).scalar_one_or_none() if aid else None
@@ -1421,22 +1437,123 @@ async def update_appointment(
                 )
         await _audit(session, auth, action=f"appointment.{new_status}",
                      resource_type="appointment", resource_id=str(appt.id))
-    for key in ("starts_at", "ends_at", "notes", "patient_name", "service_name",
-                "doctor_name", "price", "preferred_time"):
-        if key in body and body[key] is not None:
-            setattr(appt, key, body[key])
-    if "doctor_id" in body:
+    # Doctor / service resolution first: the slot check below needs the
+    # effective doctor (new when given, else the existing one).
+    doctor = None
+    doctor_changed = "doctor_id" in body
+    if doctor_changed:
         did = _parse_uuid(body.get("doctor_id"))
         doctor = (await session.execute(select(Doctor).where(Doctor.id == did))).scalar_one_or_none() if did else None
         if did and (doctor is None or doctor.clinic_id != clinic.id):
             raise HTTPException(status_code=422, detail="unknown doctor for this clinic")
-        appt.doctor_id = did
+    elif appt.doctor_id is not None:
+        doctor = (await session.execute(select(Doctor).where(Doctor.id == appt.doctor_id))).scalar_one_or_none()
+    service = None
     if "service_id" in body:
         sid = _parse_uuid(body.get("service_id"))
         service = (await session.execute(select(ClinicService).where(ClinicService.id == sid))).scalar_one_or_none() if sid else None
         if sid and (service is None or service.clinic_id != clinic.id):
             raise HTTPException(status_code=422, detail="unknown service for this clinic")
-        appt.service_id = sid
+    elif appt.service_id is not None:
+        service = (await session.execute(select(ClinicService).where(ClinicService.id == appt.service_id))).scalar_one_or_none()
+    # Slot change: validate with the shared rulebook. A doctor change
+    # alone revalidates the existing slot under the new doctor's hours
+    # and bookings; a time change on a cancelled / completed / no-show
+    # appointment is 409, same as the reschedule endpoint.
+    time_changed = "starts_at" in body or "ends_at" in body or doctor_changed
+    new_starts = new_ends = None
+    if time_changed:
+        if appt.status not in ("confirmed", "requested"):
+            raise HTTPException(
+                status_code=409, detail=f"cannot move a {appt.status} appointment")
+        now = _bv.clinic_now(clinic.timezone)
+        try:
+            if "starts_at" in body and body["starts_at"] is not None:
+                new_starts = _bv.parse_starts_at(str(body["starts_at"]), now=now)
+            elif appt.starts_at is not None:
+                new_starts = as_utc_aware(appt.starts_at)
+            if new_starts is None:
+                raise HTTPException(
+                    status_code=422, detail="starts_at is required to move an appointment")
+            if "ends_at" in body and body["ends_at"] is not None:
+                new_ends = _bv.parse_starts_at(str(body["ends_at"]), now=now)
+            else:
+                if service is not None:
+                    minutes = service.duration_minutes
+                elif appt.starts_at is not None and appt.ends_at is not None:
+                    minutes = int((as_utc_aware(appt.ends_at) - as_utc_aware(appt.starts_at)).total_seconds() // 60) or 30
+                else:
+                    minutes = 30
+                new_ends = new_starts + timedelta(minutes=minutes)
+            if new_ends <= new_starts:
+                raise HTTPException(status_code=422, detail="ends_at must be after starts_at")
+        except _bv.DomainError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        try:
+            await _bv.validate_slot(
+                session, tenant_id=clinic.tenant_id, clinic=clinic,
+                doctor=doctor, starts=new_starts, ends=new_ends,
+                exclude_appointment_id=appt.id, now=now)
+        except _bv.SlotRejected as rejected:
+            if rejected.reason == "past":
+                raise HTTPException(status_code=422, detail="cannot move to a past time") from rejected
+            if rejected.reason == "outside_hours":
+                raise HTTPException(
+                    status_code=409,
+                    detail="new time is outside the doctor's working hours"
+                    if doctor is not None
+                    else "new time is outside the clinic's working hours") from rejected
+            raise HTTPException(status_code=409, detail="slot already booked") from rejected
+    for key in ("notes", "patient_name", "service_name",
+                "doctor_name", "price", "preferred_time"):
+        if key in body and body[key] is not None:
+            setattr(appt, key, body[key])
+    # Doctor/service changes ride inside the savepoint below, together
+    # with the new time: entering begin_nested() autoflushes pending
+    # changes, so setting the doctor here would flush (new doctor, OLD
+    # time) and trip the (clinic, doctor, starts_at) index against the
+    # appointment currently holding that slot. A service-only change
+    # (no time/doctor move) is not index-relevant and applies directly.
+    if "service_id" in body and not time_changed:
+        appt.service_id = service.id if service else None
+        if service is not None and "service_name" not in body:
+            appt.service_name = service.name
+    moved = False
+    if time_changed:
+        old_start = as_utc_aware(appt.starts_at) if appt.starts_at is not None else None
+        # The partial unique index is the backstop for anything that
+        # slipped through (another booking took the slot after our
+        # check): the savepoint rolls back ONLY this move. Doctor and
+        # service change here too, in the same flush, so the index only
+        # ever sees the final (doctor, time) pair.
+        try:
+            async with session.begin_nested():
+                if doctor_changed:
+                    appt.doctor_id = doctor.id if doctor else None
+                    if doctor is not None and "doctor_name" not in body:
+                        appt.doctor_name = doctor.name
+                if "service_id" in body:
+                    appt.service_id = service.id if service else None
+                    if service is not None and "service_name" not in body:
+                        appt.service_name = service.name
+                appt.starts_at = new_starts.astimezone(UTC)
+                appt.ends_at = new_ends.astimezone(UTC)
+                await session.flush()
+        except IntegrityError:
+            raise HTTPException(status_code=409, detail="slot already booked") from None
+        moved = old_start != new_starts.astimezone(UTC)
+        if moved:
+            await _audit(session, auth, action="appointment.updated",
+                         resource_type="appointment", resource_id=str(appt.id),
+                         details=f"moved to {appt.starts_at.isoformat() if appt.starts_at else None}")
+    if moved and appt.status == "confirmed":
+        # The old time's reminders are now wrong: cancel the pending ones
+        # and arm fresh ones for the new time (same as reschedule).
+        await cancel_pending_jobs(
+            session, appt.id,
+            kinds=("reminder_24h", "reminder_2h", "booking_confirmation"),
+        )
+        await _enqueue_appointment_jobs(session, clinic, appt)
     await session.commit()
     return _appointment_out(appt)
 

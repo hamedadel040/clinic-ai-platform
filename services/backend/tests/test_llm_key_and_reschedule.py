@@ -457,5 +457,105 @@ class TestLlmKeyAndReschedule(unittest.TestCase):
         self.assertEqual(bad_doc.status_code, 422)
 
 
+    # ------------------------------------------------------------ PATCH move
+    # PATCH /api/appointments/{id} used to apply starts_at/ends_at/
+    # doctor_id raw, with no validation at all — the last hole of the
+    # §3e class. It now goes through the same shared rulebook
+    # (booking_validation) as the agent, the manual booking path and
+    # the reschedule endpoint.
+    def test_patch_move_to_taken_slot_rejected(self):
+        starts_a = _future_weekday_at(10, 0, days_ahead=7)
+        starts_b = _future_weekday_at(12, 0, days_ahead=7)
+        a = self._make_appointment(starts_a, phone="+966500000201", doctor_id=self.doctor_c_id)
+        b = self._make_appointment(starts_b, phone="+966500000202", doctor_id=self.doctor_c_id)
+        # B onto A's slot via PATCH: 409, and B did not move.
+        clash = self.client.patch(
+            f"/api/appointments/{b['id']}", headers=self._owner_c,
+            json={"starts_at": starts_a.isoformat()})
+        self.assertEqual(clash.status_code, 409, clash.text)
+        still = self.client.get(f"/api/appointments/{b['id']}", headers=self._owner_c)
+        got = datetime.fromisoformat(still.json()["starts_at"].replace("Z", "+00:00"))
+        self.assertEqual(got, starts_b.astimezone(UTC))
+
+    def test_patch_move_to_past_and_outside_hours_rejected(self):
+        starts = _future_weekday_at(10, 0, days_ahead=8)
+        appt = self._make_appointment(starts, phone="+966500000203", doctor_id=self.doctor_c_id)
+        past = self.client.patch(
+            f"/api/appointments/{appt['id']}", headers=self._owner_c,
+            json={"starts_at": (datetime.now(UTC) - timedelta(days=2)).isoformat()})
+        self.assertEqual(past.status_code, 422, past.text)
+        late = _future_weekday_at(19, 0, days_ahead=8)
+        outside = self.client.patch(
+            f"/api/appointments/{appt['id']}", headers=self._owner_c,
+            json={"starts_at": late.isoformat()})
+        self.assertEqual(outside.status_code, 409, outside.text)
+        bad = self.client.patch(
+            f"/api/appointments/{appt['id']}", headers=self._owner_c,
+            json={"starts_at": "not-a-time"})
+        self.assertEqual(bad.status_code, 422, bad.text)
+
+    def test_patch_move_happy_path_and_cancelled_rejected(self):
+        starts = _future_weekday_at(10, 0, days_ahead=9)
+        appt = self._make_appointment(starts, phone="+966500000204", doctor_id=self.doctor_c_id)
+        new_starts = _future_weekday_at(11, 0, days_ahead=9)
+        moved = self.client.patch(
+            f"/api/appointments/{appt['id']}", headers=self._owner_c,
+            json={"starts_at": new_starts.isoformat()})
+        self.assertEqual(moved.status_code, 200, moved.text)
+        body = moved.json()
+        self.assertEqual(body["status"], "confirmed")
+        got_start = datetime.fromisoformat(body["starts_at"].replace("Z", "+00:00"))
+        got_end = datetime.fromisoformat(body["ends_at"].replace("Z", "+00:00"))
+        self.assertEqual(got_start, new_starts.astimezone(UTC))
+        self.assertEqual(got_end, (new_starts + timedelta(minutes=30)).astimezone(UTC))
+        # A fresh confirmation job is armed for the new time.
+        jobs = self.client.get("/api/jobs", headers=self._owner_c).json()["jobs"]
+        self.assertTrue(any(
+            j["type"] == "booking_confirmation" and j.get("appointment_id") == appt["id"]
+            and j["status"] == "pending" for j in jobs))
+
+        # Moving a cancelled appointment is 409, same as reschedule.
+        appt2 = self._make_appointment(_future_weekday_at(10, 0, days_ahead=10),
+                                       phone="+966500000205", doctor_id=self.doctor_c_id)
+        cancelled = self.client.post(
+            f"/api/appointments/{appt2['id']}/cancel", headers=self._owner_c)
+        self.assertEqual(cancelled.status_code, 200)
+        rejected = self.client.patch(
+            f"/api/appointments/{appt2['id']}", headers=self._owner_c,
+            json={"starts_at": _future_weekday_at(15, 0, days_ahead=10).isoformat()})
+        self.assertEqual(rejected.status_code, 409, rejected.text)
+
+    def test_patch_doctor_change_revalidates_slot(self):
+        # A with doctor 1 at 10:00, B with doctor 2 at the same time:
+        # different doctors, no clash.
+        starts = _future_weekday_at(10, 0, days_ahead=11)
+        a = self._make_appointment(starts, phone="+966500000206", doctor_id=self.doctor_c_id)
+        b = self._make_appointment(starts, phone="+966500000207", doctor_id=self.doctor2_c_id)
+        # Moving B to doctor 1 at the same time overlaps A: 409.
+        clash = self.client.patch(
+            f"/api/appointments/{b['id']}", headers=self._owner_c,
+            json={"doctor_id": str(self.doctor_c_id)})
+        self.assertEqual(clash.status_code, 409, clash.text)
+        # Moving B to doctor 1 at a free time works.
+        moved = self.client.patch(
+            f"/api/appointments/{b['id']}", headers=self._owner_c,
+            json={"doctor_id": str(self.doctor_c_id),
+                  "starts_at": _future_weekday_at(11, 0, days_ahead=11).isoformat()})
+        self.assertEqual(moved.status_code, 200, moved.text)
+        self.assertEqual(moved.json()["doctor_id"], str(self.doctor_c_id))
+        self.assertEqual(moved.json()["doctor_name"], "د. سارة")
+
+    def test_patch_notes_only_still_works(self):
+        starts = _future_weekday_at(10, 0, days_ahead=12)
+        appt = self._make_appointment(starts, phone="+966500000208", doctor_id=self.doctor_c_id)
+        ok = self.client.patch(
+            f"/api/appointments/{appt['id']}", headers=self._owner_c,
+            json={"notes": "prefers morning"})
+        self.assertEqual(ok.status_code, 200, ok.text)
+        self.assertEqual(ok.json()["notes"], "prefers morning")
+        got = datetime.fromisoformat(ok.json()["starts_at"].replace("Z", "+00:00"))
+        self.assertEqual(got, starts.astimezone(UTC))
+
+
 if __name__ == "__main__":
     unittest.main()
