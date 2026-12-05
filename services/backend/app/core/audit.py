@@ -28,6 +28,8 @@ class AuditLog(TenantMixin, AppendOnlyCreatedAtMixin, Base):
     action: Mapped[str] = mapped_column(String(127), nullable=False)
     resource_type: Mapped[str] = mapped_column(String(63), nullable=False)
     resource_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Free-text detail (dashboard AuditLog.details), e.g. "name, specialty".
+    details: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 async def write_audit_row(

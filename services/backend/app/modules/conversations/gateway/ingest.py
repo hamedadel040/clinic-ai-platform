@@ -1082,6 +1082,21 @@ class IngestService:
                 )
                 if conversation_id is not None:
                     accepted += 1
+                    # Clinic-agent fan-out (dashboard webhook parity): the
+                    # inbound row is already durable; now the agent may
+                    # answer it. Voice notes hand over, media without text
+                    # is stored only, a paused thread is left alone. This
+                    # runs in the WORKER-side block, never on the webhook
+                    # request path (§22). Failures are swallowed inside
+                    # the helper so ingest is never lost to the agent.
+                    from app.modules.ai.agents.clinic.webhook_reply import (
+                        maybe_run_clinic_agent,
+                    )
+
+                    await maybe_run_clinic_agent(
+                        session, tenant_id=tenant_id, channel=channel,
+                        message=message, conversation_id=conversation_id,
+                    )
             await IngestService.apply_status_updates(
                 session, tenant_id, adapter.parse_status_updates(payload)
             )

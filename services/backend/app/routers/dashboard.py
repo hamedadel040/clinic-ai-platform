@@ -1,0 +1,2224 @@
+"""Dashboard REST API (``/api``) — the Base44-free surface for the clinic dashboard.
+
+Replaces every ``src/lib/server/*.js`` server function the dashboard used
+to call through Base44 entities (see ``API-CONTRACT.md`` for the full
+contract and the operation-by-operation mapping).
+
+Auth
+----
+Real session auth, stdlib only (no JWT library — see ``app.core.security``):
+``POST /api/auth/register|login`` mints an HMAC-signed access token
+(``Authorization: Bearer <token>``, 12h); the token carries
+``sub`` (user id), ``tenant_id`` and ``auth_version``. Every request loads
+the user from the DB and checks ``is_active`` + ``auth_version`` (bumped
+by logout / password reset, which invalidates all outstanding tokens).
+The tenant in the token is authoritative — ``X-Tenant-Id`` headers are
+ignored here, so a caller cannot pick another tenant.
+
+Tenancy (audit P0-1)
+--------------------
+Every resource is scoped to the caller's tenant: ``Clinic`` is the
+singleton row for that tenant, and every Appointment / Patient /
+Conversation / Message / Job / WaitlistEntry / LlmUsage read or write
+filters on ``tenant_id`` AND (where the row has one) ``clinic_id``.
+Platform admins (``users.is_admin``) may pass an explicit ``clinic_id``
+(or ``tenant_id``) to act on another clinic; everyone else gets 403
+when the row is not theirs. There is no Staff table: staff membership is
+``tenant_users`` (role ``owner`` | ``manager`` | ``reception``), and the
+dashboard's ``Staff`` rows are that join rendered with the clinic id.
+
+WhatsApp token (audit P0-6)
+---------------------------
+No endpoint accepts or returns a WhatsApp access token. The clinic's
+``whatsapp_phone_number_id`` / ``whatsapp_display`` are routing data and
+are returned; the token lives in the channel ``Integration``
+credentials / env secrets and is never read here.
+
+Jobs (audit P0-3)
+----------------
+``POST /api/jobs/run`` is the external-cron entry point, protected by
+the shared secret ``JOBS_RUN_SECRET`` (``x-jobs-secret`` header,
+constant-time compare; 503 when unset, 401 on a wrong secret).
+``POST /api/jobs/run-now`` is the same runner for a signed-in staff
+member, scoped to their own clinic. The runner mirrors the dashboard's
+``jobs.server.js`` retry policy (3 attempts, backoff 5m → 30m → 2h;
+unknown kinds are cancelled as ``module_disabled``). Sending a reminder
+queues the outbound template message through
+``ConversationService.add_message`` — exactly like a staff reply — so
+delivery still depends on the outbox worker (see API-CONTRACT.md §Jobs).
+"""
+
+from __future__ import annotations
+
+import hmac
+import re
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+from sqlalchemy import delete as sa_delete
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.audit import AuditLog
+from app.core.config import get_settings
+from app.core.db import SessionLocal
+from app.core.security import (
+    create_access_token,
+    create_password_reset_token,
+    decode_token,
+    hash_password,
+    hash_reset_token,
+    verify_password,
+)
+from app.modules.ai.agents.clinic.models import (
+    Appointment,
+    Clinic,
+    ClinicAgentJob,
+    ClinicKnowledgeItem,
+    ClinicService,
+    Doctor,
+    LlmUsage,
+    Patient,
+    WaitlistEntry,
+)
+from app.modules.conversations.models import Conversation, Message
+from app.modules.conversations.policy import OutboundBlockedError
+from app.modules.conversations.service import ConversationService
+from app.modules.customers.models import Customer
+from app.modules.customers.service import CustomerService
+from app.modules.identity.models import Tenant, TenantUser, User
+from app.modules.platform.models import WebhookEvent
+
+router = APIRouter(prefix="/api", tags=["dashboard"])
+
+APPOINTMENT_STATUSES = ("requested", "confirmed", "cancelled", "completed", "no_show")
+STAFF_ROLES = ("manager", "reception")
+KNOWN_MODULES = (
+    "booking_link", "live_booking", "self_service", "reminders", "waitlist",
+    "recall", "multi_doctor", "treatment_plans", "reviews", "reports",
+    "full_dashboard", "instagram_channel",
+)
+JOB_RETRY_DELAYS_MIN = (5, 30, 120)
+MAX_JOB_ATTEMPTS = 3
+SESSION_TTL_SECONDS = 12 * 3600
+
+
+# ------------------------------------------------------------------ helpers
+
+async def _get_session():
+    async with SessionLocal() as session:
+        yield session
+
+
+def _s(value):
+    """JSON-safe scalar (UUID / datetime / Decimal → str)."""
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    return value
+
+
+def _parse_uuid(raw: str | None) -> uuid.UUID | None:
+    if not raw:
+        return None
+    try:
+        return uuid.UUID(str(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+def _today_str(timezone: str | None) -> str:
+    try:
+        tz = ZoneInfo(timezone) if timezone else ZoneInfo("Asia/Riyadh")
+    except Exception:
+        tz = ZoneInfo("Asia/Riyadh")
+    return datetime.now(tz).date().isoformat()
+
+
+def _clinic_day_range(date_str: str, timezone: str | None = None) -> tuple[datetime, datetime]:
+    """UTC range for one clinic-local calendar day."""
+    try:
+        tz = ZoneInfo(timezone) if timezone else ZoneInfo("Asia/Riyadh")
+    except Exception:
+        tz = ZoneInfo("Asia/Riyadh")
+    day = datetime.fromisoformat(date_str).date()
+    start = datetime(day.year, day.month, day.day, tzinfo=tz).astimezone(UTC)
+    return start, start + timedelta(days=1)
+
+
+@dataclass
+class DashboardAuth:
+    user: User
+    tenant_id: uuid.UUID
+    role_code: str  # "admin" | "owner" | "manager" | "reception"
+    clinic: Clinic | None = None
+
+    @property
+    def is_admin(self) -> bool:
+        return self.role_code == "admin"
+
+    @property
+    def can_manage(self) -> bool:
+        """Dashboard canManage: platform admin or clinic manager/owner."""
+        return self.role_code in ("admin", "owner", "manager")
+
+
+async def _load_clinic(session: AsyncSession, tenant_id: uuid.UUID) -> Clinic | None:
+    return (
+        await session.execute(
+            select(Clinic).where(Clinic.tenant_id == tenant_id)
+        )
+    ).scalar_one_or_none()
+
+
+async def get_current_auth(
+    request: Request, session: AsyncSession = Depends(_get_session)
+) -> DashboardAuth:
+    """Verify the Bearer session token and load the caller (DB-backed)."""
+    auth_header = request.headers.get("authorization") or ""
+    if not auth_header.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="missing bearer token")
+    try:
+        payload = decode_token(auth_header[7:].strip())
+    except ValueError:
+        raise HTTPException(status_code=401, detail="invalid or expired token")
+    if payload.get("type") != "access":
+        raise HTTPException(status_code=401, detail="invalid token type")
+    user_id = _parse_uuid(payload.get("sub"))
+    tenant_id = _parse_uuid(payload.get("tenant_id"))
+    if user_id is None or tenant_id is None:
+        raise HTTPException(status_code=401, detail="invalid token claims")
+    user = (
+        await session.execute(select(User).where(User.id == user_id))
+    ).scalar_one_or_none()
+    if user is None or not user.is_active:
+        raise HTTPException(status_code=401, detail="user not found or inactive")
+    if int(payload.get("auth_version") or 0) != int(user.auth_version or 0):
+        raise HTTPException(status_code=401, detail="session revoked — sign in again")
+    if user.is_admin:
+        role_code = "admin"
+    else:
+        membership = (
+            await session.execute(
+                select(TenantUser).where(
+                    TenantUser.tenant_id == tenant_id,
+                    TenantUser.user_id == user_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if membership is None:
+            raise HTTPException(status_code=403, detail="no membership in this tenant")
+        role_code = membership.role_code or "reception"
+    clinic = await _load_clinic(session, tenant_id)
+    return DashboardAuth(user=user, tenant_id=tenant_id, role_code=role_code, clinic=clinic)
+
+
+Auth = Depends(get_current_auth)
+
+
+def _require_manage(auth: DashboardAuth) -> None:
+    if not auth.can_manage:
+        raise HTTPException(status_code=403, detail="manager or admin only")
+
+
+def _require_admin(auth: DashboardAuth) -> None:
+    if not auth.is_admin:
+        raise HTTPException(status_code=403, detail="platform admin only")
+
+
+async def _resolve_clinic(
+    session: AsyncSession, auth: DashboardAuth, clinic_id: str | None = None
+) -> Clinic:
+    """The clinic this caller may touch (P0-1: never another tenant's).
+
+    ``clinic_id`` is honoured only for platform admins; anyone else must
+    ask for their own clinic (or omit it) or gets 403.
+    """
+    if clinic_id:
+        wanted = _parse_uuid(clinic_id)
+        if wanted is None:
+            raise HTTPException(status_code=404, detail="clinic not found")
+        clinic = (
+            await session.execute(select(Clinic).where(Clinic.id == wanted))
+        ).scalar_one_or_none()
+        if clinic is None:
+            raise HTTPException(status_code=404, detail="clinic not found")
+        if not auth.is_admin and clinic.tenant_id != auth.tenant_id:
+            raise HTTPException(status_code=403, detail="not your clinic")
+        return clinic
+    if auth.clinic is not None:
+        return auth.clinic
+    if auth.is_admin:
+        raise HTTPException(
+            status_code=400, detail="admin must pass clinic_id"
+        )
+    raise HTTPException(
+        status_code=404, detail="no clinic configured for this tenant"
+    )
+
+
+async def _audit(
+    session: AsyncSession, auth: DashboardAuth, *, action: str, resource_type: str,
+    resource_id: str, details: str | None = None,
+) -> None:
+    session.add(
+        AuditLog(
+            tenant_id=auth.tenant_id,
+            actor_user_id=auth.user.id,
+            action=action,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            details=details,
+        )
+    )
+
+
+async def _faq_items(session: AsyncSession, clinic: Clinic) -> list[dict]:
+    rows = (
+        await session.execute(
+            select(ClinicKnowledgeItem)
+            .where(
+                ClinicKnowledgeItem.tenant_id == clinic.tenant_id,
+                ClinicKnowledgeItem.clinic_id == clinic.id,
+                ClinicKnowledgeItem.source_type == "faq",
+            )
+            .order_by(ClinicKnowledgeItem.created_at)
+        )
+    ).scalars().all()
+    return [{"q": r.title, "a": r.content} for r in rows]
+
+
+async def _services_of(session: AsyncSession, clinic: Clinic) -> list[dict]:
+    rows = (
+        await session.execute(
+            select(ClinicService)
+            .where(
+                ClinicService.tenant_id == clinic.tenant_id,
+                ClinicService.clinic_id == clinic.id,
+            )
+            .order_by(ClinicService.created_at)
+        )
+    ).scalars().all()
+    return [
+        {
+            "id": str(r.id), "name": r.name, "description": r.description,
+            "price": _s(r.price), "duration_minutes": r.duration_minutes,
+            "prep_instructions": r.prep_instructions, "aftercare": r.aftercare,
+            "doctor_ids": r.doctor_ids or [], "is_active": r.is_active,
+        }
+        for r in rows
+    ]
+
+
+async def _doctors_of(session: AsyncSession, clinic: Clinic) -> list[dict]:
+    rows = (
+        await session.execute(
+            select(Doctor)
+            .where(
+                Doctor.tenant_id == clinic.tenant_id,
+                Doctor.clinic_id == clinic.id,
+            )
+            .order_by(Doctor.created_at)
+        )
+    ).scalars().all()
+    return [
+        {
+            "id": str(r.id), "name": r.name, "title": r.title,
+            "specialty": r.specialty, "working_hours": r.working_hours or [],
+            "days_off": r.days_off or [], "is_active": r.is_active,
+        }
+        for r in rows
+    ]
+
+
+async def clinic_public(session: AsyncSession, clinic: Clinic) -> dict:
+    """The dashboard's public clinic shape — never a WhatsApp token."""
+    return {
+        "id": str(clinic.id), "name": clinic.name, "specialty": clinic.specialty,
+        "timezone": clinic.timezone, "currency": clinic.currency,
+        "dialect": clinic.dialect, "response_language": clinic.response_language,
+        "greeting": clinic.greeting, "agent_persona": clinic.persona_prompt,
+        "show_prices": clinic.show_prices, "handoff_enabled": clinic.handoff_enabled,
+        "deposit_policy": clinic.deposit_policy,
+        "working_hours": clinic.working_hours or [],
+        "branches": clinic.branches or [], "insurance": clinic.insurance or [],
+        "payment_methods": clinic.payment_methods or [],
+        "policies": clinic.policies or {}, "status": clinic.status,
+        "whatsapp_phone_number_id": clinic.whatsapp_phone_number_id,
+        "whatsapp_display": clinic.whatsapp_display,
+        "booking_link_url": clinic.booking_link_url,
+        "review_link": clinic.review_link,
+        "retention_days": clinic.retention_days,
+        "group_name": clinic.group_name, "size": clinic.size,
+        "plan": clinic.plan, "slug": clinic.slug,
+        "modules": clinic.modules or [],
+        "module_settings": clinic.module_settings or {},
+        "limits": clinic.limits or {},
+        "sheet_id": clinic.sheet_id, "storage_adapter": clinic.storage_adapter,
+        "services": await _services_of(session, clinic),
+        "doctors": await _doctors_of(session, clinic),
+        "faq": await _faq_items(session, clinic),
+        "created_at": _s(clinic.created_at), "updated_at": _s(clinic.updated_at),
+    }
+
+
+def _appointment_out(a: Appointment) -> dict:
+    return {
+        "id": str(a.id), "clinic_id": str(a.clinic_id),
+        "patient_phone": a.patient_phone, "patient_name": a.patient_name,
+        "doctor_id": _s(a.doctor_id), "doctor_name": a.doctor_name,
+        "service_id": _s(a.service_id), "service_name": a.service_name,
+        "price": _s(a.price), "starts_at": _s(a.starts_at), "ends_at": _s(a.ends_at),
+        "status": a.status, "source": a.source, "notes": a.notes,
+        "conversation_id": _s(a.conversation_id),
+        "preferred_time": a.preferred_time,
+        "created_at": _s(a.created_at), "updated_at": _s(a.updated_at),
+    }
+
+
+def _job_out(j: ClinicAgentJob) -> dict:
+    return {
+        "id": str(j.id), "clinic_id": str(j.clinic_id),
+        "type": j.kind, "kind": j.kind,
+        "appointment_id": _s(j.appointment_id), "patient_phone": j.patient_phone,
+        "run_at": _s(j.run_at), "status": j.status, "payload": j.payload or {},
+        "attempts": j.attempts or 0, "last_error": j.last_error,
+        "created_at": _s(j.created_at),
+    }
+
+
+def _user_out(u: User, tenant_id: uuid.UUID, role_code: str | None) -> dict:
+    return {
+        "id": str(u.id), "email": u.email, "full_name": u.full_name,
+        "role": "admin" if u.is_admin else (role_code or "reception"),
+        "is_admin": bool(u.is_admin),
+    }
+
+
+def _token_for(auth_user: User, tenant_id: uuid.UUID, role_code: str) -> str:
+    return create_access_token(
+        auth_user.id, tenant_id, role=role_code,
+        auth_version=int(auth_user.auth_version or 0),
+        expires_in=SESSION_TTL_SECONDS,
+    )
+
+
+async def _enqueue_appointment_jobs(
+    session: AsyncSession, clinic: Clinic, appt: Appointment
+) -> None:
+    """Confirmation (now) + 24h/2h reminders for a confirmed appointment."""
+    from app.modules.ai.agents.clinic.jobs import (
+        enqueue_booking_confirmation as _enqueue_confirmation,
+    )
+    from app.modules.ai.agents.clinic.jobs import (
+        schedule_reminders as _schedule_reminders,
+    )
+    from app.modules.ai.agents.clinic.tools._shared import ToolContext
+
+    ctx = ToolContext(
+        session=session, tenant_id=clinic.tenant_id, clinic=clinic,
+        conversation_id=appt.conversation_id or uuid.uuid4(),
+        patient_phone=appt.patient_phone, patient_name=appt.patient_name,
+    )
+    await _enqueue_confirmation(session, ctx, appt)
+    await _schedule_reminders(session, ctx, appt)
+
+
+async def _offer_waitlist_on_cancel(
+    session: AsyncSession, clinic: Clinic, appt: Appointment
+) -> None:
+    """Dashboard ``slot.freed`` parity: offer the freed slot to the first
+    waiting entry (the job runner sends the message)."""
+    entry = (
+        await session.execute(
+            select(WaitlistEntry)
+            .where(
+                WaitlistEntry.tenant_id == clinic.tenant_id,
+                WaitlistEntry.clinic_id == clinic.id,
+                WaitlistEntry.status == "waiting",
+            )
+            .order_by(WaitlistEntry.created_at)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if entry is None:
+        return
+    session.add(
+        ClinicAgentJob(
+            tenant_id=clinic.tenant_id, clinic_id=clinic.id,
+            kind="waitlist_offer", appointment_id=appt.id,
+            patient_phone=entry.patient_phone, run_at=datetime.now(UTC),
+            status="pending",
+            payload={"entry_id": str(entry.id), "phone": entry.patient_phone,
+                     "starts_at": appt.starts_at.isoformat() if appt.starts_at else None},
+        )
+    )
+
+
+# ---------------------------------------------------------------------- auth
+
+class RegisterRequest(BaseModel):
+    email: str
+    password: str = Field(min_length=8, max_length=128)
+    full_name: str | None = None
+    clinic_name: str | None = None
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class ForgotRequest(BaseModel):
+    email: str
+
+
+class ResetRequest(BaseModel):
+    token: str
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+def _normalize_email(raw: str) -> str:
+    email = (raw or "").strip().lower()
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+        raise HTTPException(status_code=422, detail="invalid email address")
+    return email
+
+
+@router.post("/auth/register", status_code=201)
+async def register(body: RegisterRequest, session: AsyncSession = Depends(_get_session)):
+    """Create a user + tenant + clinic and sign in (first user is owner).
+
+    One clinic per tenant (v1): registration provisions the tenant and
+    its clinic in the same transaction, so a fresh account can use the
+    dashboard immediately. ``is_admin`` is never settable here.
+    """
+    email = _normalize_email(body.email)
+    existing = (
+        await session.execute(select(User).where(User.email == email))
+    ).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(status_code=409, detail="email already registered")
+    tenant = Tenant(name=body.clinic_name or "My Clinic", lifecycle_state="active")
+    session.add(tenant)
+    await session.flush()
+    user = User(
+        email=email, full_name=(body.full_name or "").strip() or None,
+        password_hash=hash_password(body.password), is_active=True, auth_version=0,
+    )
+    session.add(user)
+    await session.flush()
+    session.add(TenantUser(tenant_id=tenant.id, user_id=user.id, role_code="owner"))
+    clinic = Clinic(
+        tenant_id=tenant.id, name=body.clinic_name or "My Clinic",
+        specialty="dental", timezone="Asia/Riyadh", currency="SAR",
+    )
+    session.add(clinic)
+    await session.commit()
+    token = _token_for(user, tenant.id, "owner")
+    return {
+        "access_token": token, "token_type": "bearer",
+        "user": _user_out(user, tenant.id, "owner"),
+        "tenant_id": str(tenant.id), "clinic": await clinic_public(session, clinic),
+    }
+
+
+@router.post("/auth/login")
+async def login(body: LoginRequest, session: AsyncSession = Depends(_get_session)):
+    """Email + password sign-in. Wrong credentials are always 401 (no
+    enumeration: unknown email and wrong password answer identically)."""
+    email = _normalize_email(body.email)
+    user = (
+        await session.execute(select(User).where(User.email == email))
+    ).scalar_one_or_none()
+    if user is None or not user.is_active or not verify_password(body.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="invalid email or password")
+    membership = (
+        await session.execute(
+            select(TenantUser).where(TenantUser.user_id == user.id)
+            .order_by(TenantUser.created_at)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if membership is None and not user.is_admin:
+        raise HTTPException(status_code=403, detail="account has no clinic membership")
+    tenant_id = membership.tenant_id if membership else uuid.UUID(get_settings().default_tenant_id)
+    role_code = "admin" if user.is_admin else (membership.role_code or "reception")
+    token = _token_for(user, tenant_id, role_code)
+    return {
+        "access_token": token, "token_type": "bearer",
+        "user": _user_out(user, tenant_id, role_code),
+        "tenant_id": str(tenant_id),
+    }
+
+
+@router.post("/auth/logout")
+async def logout(auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    """Invalidate every token for this user (bumps ``auth_version``)."""
+    auth.user.auth_version = int(auth.user.auth_version or 0) + 1
+    await session.commit()
+    return {"ok": True}
+
+
+@router.get("/auth/me")
+async def me(auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    clinic = auth.clinic
+    return {
+        "user": _user_out(auth.user, auth.tenant_id, auth.role_code),
+        "tenant_id": str(auth.tenant_id),
+        "role": auth.role_code,
+        "is_admin": auth.is_admin,
+        "can_manage": auth.can_manage,
+        "clinic": await clinic_public(session, clinic) if clinic else None,
+    }
+
+
+@router.post("/auth/forgot-password")
+async def forgot_password(body: ForgotRequest, session: AsyncSession = Depends(_get_session)):
+    """Request a password reset. Always ``{ok: true}`` (no enumeration).
+
+    The reset token is stored as its SHA-256 hash with a 1-hour expiry.
+    There is no mailer wired in this assembly (no SMTP settings), so in
+    ``DEV_MODE`` the token is returned in the response for the dashboard
+    to deliver; in production the response carries no token and the
+    operator must add an email sender — see API-CONTRACT.md §Auth.
+    """
+    email = _normalize_email(body.email)
+    user = (
+        await session.execute(select(User).where(User.email == email))
+    ).scalar_one_or_none()
+    result: dict = {"ok": True}
+    if user is not None and user.is_active:
+        token = create_password_reset_token()
+        user.reset_token_hash = hash_reset_token(token)
+        user.reset_expires_at = datetime.now(UTC) + timedelta(hours=1)
+        await session.commit()
+        if get_settings().dev_mode:
+            result["reset_token"] = token
+    return result
+
+
+@router.post("/auth/reset-password")
+async def reset_password(body: ResetRequest, session: AsyncSession = Depends(_get_session)):
+    """Consume a reset token: set the new password and revoke all sessions."""
+    token_hash = hash_reset_token(body.token)
+    user = (
+        await session.execute(
+            select(User).where(User.reset_token_hash == token_hash)
+        )
+    ).scalar_one_or_none()
+    expires_at = user.reset_expires_at if user else None
+    if expires_at is not None and expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)  # SQLite returns naive
+    if user is None or expires_at is None or datetime.now(UTC) > expires_at:
+        raise HTTPException(status_code=400, detail="invalid or expired reset token")
+    user.password_hash = hash_password(body.new_password)
+    user.reset_token_hash = None
+    user.reset_expires_at = None
+    user.auth_version = int(user.auth_version or 0) + 1
+    await session.commit()
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------- session
+
+@router.get("/session")
+async def session_context(auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    """Dashboard ``getSessionContext``: who I am, what I may manage, my clinics."""
+    if auth.is_admin:
+        clinics = (
+            await session.execute(select(Clinic).order_by(Clinic.created_at.desc()).limit(50))
+        ).scalars().all()
+    elif auth.clinic is not None:
+        clinics = [auth.clinic]
+    else:
+        clinics = []
+    return {
+        "user": {
+            "id": str(auth.user.id), "email": auth.user.email,
+            "full_name": auth.user.full_name or auth.user.email,
+            "role": auth.role_code,
+            "clinic_id": str(clinics[0].id) if clinics else None,
+            "staff_role": auth.role_code if not auth.is_admin else None,
+        },
+        "isAdmin": auth.is_admin,
+        "canManage": auth.can_manage,
+        "clinics": [await clinic_public(session, c) for c in clinics],
+    }
+
+
+# -------------------------------------------------------------------- clinics
+
+class ClinicCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    specialty: str = "dental"
+    timezone: str = "Asia/Riyadh"
+    currency: str = "SAR"
+
+
+@router.get("/clinics")
+async def list_clinics(auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    """Admin: all clinics (50). Anyone else: just their own clinic."""
+    if auth.is_admin:
+        clinics = (
+            await session.execute(select(Clinic).order_by(Clinic.created_at.desc()).limit(50))
+        ).scalars().all()
+    elif auth.clinic is not None:
+        clinics = [auth.clinic]
+    else:
+        clinics = []
+    return {"clinics": [await clinic_public(session, c) for c in clinics]}
+
+
+@router.post("/clinics", status_code=201)
+async def create_clinic(
+    body: ClinicCreateRequest, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """Platform-admin clinic provisioning (dashboard ``createClinic``).
+
+    Creates a fresh tenant + clinic with the dashboard's seed services
+    and doctor for the specialty. Staff are linked afterwards via
+    ``POST /api/staff``.
+    """
+    _require_admin(auth)
+    if body.specialty not in ("dental", "derma"):
+        raise HTTPException(status_code=422, detail="specialty must be dental or derma")
+    tenant = Tenant(name=body.name, lifecycle_state="active")
+    session.add(tenant)
+    await session.flush()
+    clinic = Clinic(
+        tenant_id=tenant.id, name=body.name, specialty=body.specialty,
+        timezone=body.timezone, currency=body.currency,
+    )
+    session.add(clinic)
+    await session.flush()
+    seeds = {
+        "dental": ([("تنظيف وتلميع", 250), ("حشو تجميلي", 350), ("استشارة زراعة", 150)],
+                   "د. شيرين العتيبي"),
+        "derma": ([("استشارة جلدية", 200), ("جلسة ليزر", 600), ("تقشير كيميائي", 450)],
+                  "د. لمى الحربي"),
+    }[body.specialty]
+    for name, price in seeds[0]:
+        session.add(ClinicService(
+            tenant_id=tenant.id, clinic_id=clinic.id, name=name,
+            price=price, duration_minutes=30,
+        ))
+    session.add(Doctor(tenant_id=tenant.id, clinic_id=clinic.id, name=seeds[1]))
+    await _audit(session, auth, action="clinic.created", resource_type="clinic",
+                 resource_id=str(clinic.id), details=f"{clinic.name} · {body.specialty}")
+    await session.commit()
+    return await clinic_public(session, clinic)
+
+
+@router.get("/clinics/{clinic_id}")
+async def get_clinic(clinic_id: str, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    return await clinic_public(session, clinic)
+
+
+_CLINIC_SCALARS = (
+    "name", "specialty", "timezone", "currency", "dialect",
+    "response_language", "greeting", "persona_prompt", "show_prices",
+    "handoff_enabled", "deposit_policy", "working_hours", "branches",
+    "insurance", "payment_methods", "policies", "status",
+    "whatsapp_phone_number_id", "whatsapp_display", "booking_link_url",
+    "review_link", "retention_days", "group_name", "size", "plan", "slug",
+    "modules", "module_settings", "limits", "sheet_id", "storage_adapter",
+)
+
+
+class ClinicPatchRequest(BaseModel):
+    patch: dict = Field(default_factory=dict)
+
+
+@router.patch("/clinics/{clinic_id}")
+async def update_clinic(
+    clinic_id: str, body: ClinicPatchRequest, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """Dashboard ``updateClinic`` (manager+). ``patch.whatsapp_token`` is
+    rejected outright (P0-6); ``services`` / ``doctors`` / ``faq`` lists
+    replace the clinic's rows; everything else is an allow-listed scalar.
+    """
+    _require_manage(auth)
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    patch = body.patch or {}
+    if "whatsapp_token" in patch:
+        raise HTTPException(
+            status_code=422,
+            detail="whatsapp_token is never stored on the clinic — set it as a server secret",
+        )
+    if patch.get("specialty") not in (None, "dental", "derma"):
+        raise HTTPException(status_code=422, detail="specialty must be dental or derma")
+    if patch.get("status") not in (None, "active", "paused", "draft"):
+        raise HTTPException(status_code=422, detail="status must be active, paused or draft")
+    changed: list[str] = []
+    for key in _CLINIC_SCALARS:
+        if key in patch:
+            setattr(clinic, key, patch[key])
+            changed.append(key)
+    if "services" in patch:
+        await session.execute(
+            sa_delete(ClinicService).where(
+                ClinicService.tenant_id == clinic.tenant_id,
+                ClinicService.clinic_id == clinic.id,
+            )
+        )
+        for item in patch.get("services") or []:
+            if not isinstance(item, dict) or not str(item.get("name") or "").strip():
+                raise HTTPException(status_code=422, detail="every service needs a name")
+            session.add(ClinicService(
+                tenant_id=clinic.tenant_id, clinic_id=clinic.id,
+                name=str(item["name"]).strip(),
+                description=item.get("description"),
+                price=item.get("price"),
+                duration_minutes=int(item.get("duration_minutes") or 30),
+                is_active=bool(item.get("is_active", True)),
+            ))
+        changed.append("services")
+    if "doctors" in patch:
+        await session.execute(
+            sa_delete(Doctor).where(
+                Doctor.tenant_id == clinic.tenant_id,
+                Doctor.clinic_id == clinic.id,
+            )
+        )
+        for item in patch.get("doctors") or []:
+            if not isinstance(item, dict) or not str(item.get("name") or "").strip():
+                raise HTTPException(status_code=422, detail="every doctor needs a name")
+            session.add(Doctor(
+                tenant_id=clinic.tenant_id, clinic_id=clinic.id,
+                name=str(item["name"]).strip(), title=item.get("title"),
+                specialty=item.get("specialty"),
+                is_active=bool(item.get("is_active", True)),
+            ))
+        changed.append("doctors")
+    if "faq" in patch:
+        await session.execute(
+            sa_delete(ClinicKnowledgeItem).where(
+                ClinicKnowledgeItem.tenant_id == clinic.tenant_id,
+                ClinicKnowledgeItem.clinic_id == clinic.id,
+                ClinicKnowledgeItem.source_type == "faq",
+            )
+        )
+        for item in patch.get("faq") or []:
+            if not isinstance(item, dict) or not str(item.get("q") or "").strip():
+                continue
+            session.add(ClinicKnowledgeItem(
+                tenant_id=clinic.tenant_id, clinic_id=clinic.id,
+                title=str(item["q"]).strip(), content=str(item.get("a") or ""),
+                source_type="faq", visibility="customer_facing",
+            ))
+        changed.append("faq")
+    # ``agent_persona`` is the dashboard's name for ``persona_prompt``.
+    if "agent_persona" in patch:
+        clinic.persona_prompt = patch["agent_persona"]
+        changed.append("agent_persona")
+    await _audit(session, auth, action="clinic.updated", resource_type="clinic",
+                 resource_id=str(clinic.id), details=", ".join(changed))
+    await session.commit()
+    return await clinic_public(session, clinic)
+
+
+class ModulesRequest(BaseModel):
+    modules: list[str] = Field(default_factory=list)
+    storage_adapter: str | None = None
+    plan: str | None = None
+
+
+@router.post("/clinics/{clinic_id}/modules")
+async def save_modules(
+    clinic_id: str, body: ModulesRequest, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """Dashboard ``saveModules`` (admin only). Unknown module ids are
+    refused (``{ok: false, refused}``) instead of stored; the storage
+    adapter is validated against the two the dashboard knows."""
+    _require_admin(auth)
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    modules = list(dict.fromkeys(body.modules or []))
+    refused = [{"module": m, "missing": ["unknown module"]} for m in modules if m not in KNOWN_MODULES]
+    adapter = body.storage_adapter or clinic.storage_adapter or "embedded"
+    if adapter not in ("embedded", "google_sheets"):
+        refused.append({"module": "storage", "missing": ["unknown storage adapter"]})
+    if refused:
+        return {"ok": False, "refused": refused}
+    clinic.modules = modules
+    clinic.storage_adapter = adapter
+    if body.plan in ("starter", "standard", "premium"):
+        clinic.plan = body.plan
+    clinic.status = "active"
+    await _audit(session, auth, action="modules.updated", resource_type="clinic",
+                 resource_id=str(clinic.id), details=", ".join(modules))
+    await session.commit()
+    return {"ok": True, "clinic": await clinic_public(session, clinic)}
+
+
+# ------------------------------------------------------- services & doctors
+
+class ServiceRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    description: str | None = None
+    price: float | None = None
+    duration_minutes: int = 30
+    prep_instructions: str | None = None
+    aftercare: str | None = None
+    doctor_ids: list[str] = Field(default_factory=list)
+    is_active: bool = True
+
+
+@router.get("/clinics/{clinic_id}/services")
+async def list_services(clinic_id: str, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    return {"services": await _services_of(session, clinic)}
+
+
+@router.post("/clinics/{clinic_id}/services", status_code=201)
+async def create_service(clinic_id: str, body: ServiceRequest, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    _require_manage(auth)
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    row = ClinicService(
+        tenant_id=clinic.tenant_id, clinic_id=clinic.id, name=body.name,
+        description=body.description, price=body.price,
+        duration_minutes=body.duration_minutes,
+        prep_instructions=body.prep_instructions, aftercare=body.aftercare,
+        doctor_ids=body.doctor_ids, is_active=body.is_active,
+    )
+    session.add(row)
+    await session.commit()
+    return {"id": str(row.id), "name": row.name, "price": _s(row.price),
+            "duration_minutes": row.duration_minutes, "is_active": row.is_active}
+
+
+@router.patch("/services/{service_id}")
+async def update_service(service_id: str, body: dict, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    _require_manage(auth)
+    sid = _parse_uuid(service_id)
+    row = (await session.execute(select(ClinicService).where(ClinicService.id == sid))).scalar_one_or_none() if sid else None
+    if row is None or (not auth.is_admin and row.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="service not found")
+    for key in ("name", "description", "price", "duration_minutes", "prep_instructions",
+                "aftercare", "doctor_ids", "is_active"):
+        if key in body:
+            setattr(row, key, body[key])
+    await session.commit()
+    return {"id": str(row.id), "name": row.name, "price": _s(row.price),
+            "duration_minutes": row.duration_minutes, "is_active": row.is_active}
+
+
+@router.delete("/services/{service_id}")
+async def delete_service(service_id: str, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    _require_manage(auth)
+    sid = _parse_uuid(service_id)
+    row = (await session.execute(select(ClinicService).where(ClinicService.id == sid))).scalar_one_or_none() if sid else None
+    if row is None or (not auth.is_admin and row.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="service not found")
+    await session.delete(row)
+    await session.commit()
+    return {"ok": True}
+
+
+class DoctorRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    title: str | None = None
+    specialty: str | None = None
+    working_hours: list = Field(default_factory=list)
+    days_off: list = Field(default_factory=list)
+    is_active: bool = True
+
+
+@router.get("/clinics/{clinic_id}/doctors")
+async def list_doctors(clinic_id: str, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    return {"doctors": await _doctors_of(session, clinic)}
+
+
+@router.post("/clinics/{clinic_id}/doctors", status_code=201)
+async def create_doctor(clinic_id: str, body: DoctorRequest, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    _require_manage(auth)
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    row = Doctor(
+        tenant_id=clinic.tenant_id, clinic_id=clinic.id, name=body.name,
+        title=body.title, specialty=body.specialty,
+        working_hours=body.working_hours, days_off=body.days_off,
+        is_active=body.is_active,
+    )
+    session.add(row)
+    await session.commit()
+    return {"id": str(row.id), "name": row.name, "title": row.title, "is_active": row.is_active}
+
+
+@router.patch("/doctors/{doctor_id}")
+async def update_doctor(doctor_id: str, body: dict, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    _require_manage(auth)
+    did = _parse_uuid(doctor_id)
+    row = (await session.execute(select(Doctor).where(Doctor.id == did))).scalar_one_or_none() if did else None
+    if row is None or (not auth.is_admin and row.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="doctor not found")
+    for key in ("name", "title", "specialty", "working_hours", "days_off", "is_active"):
+        if key in body:
+            setattr(row, key, body[key])
+    await session.commit()
+    return {"id": str(row.id), "name": row.name, "title": row.title, "is_active": row.is_active}
+
+
+@router.delete("/doctors/{doctor_id}")
+async def delete_doctor(doctor_id: str, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    _require_manage(auth)
+    did = _parse_uuid(doctor_id)
+    row = (await session.execute(select(Doctor).where(Doctor.id == did))).scalar_one_or_none() if did else None
+    if row is None or (not auth.is_admin and row.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="doctor not found")
+    await session.delete(row)
+    await session.commit()
+    return {"ok": True}
+
+
+# ------------------------------------------------------------- appointments
+
+class AppointmentCreateRequest(BaseModel):
+    patient_phone: str = Field(min_length=3, max_length=31)
+    patient_name: str | None = None
+    doctor_id: str | None = None
+    doctor_name: str | None = None
+    service_id: str | None = None
+    service_name: str | None = None
+    price: float | None = None
+    starts_at: datetime | None = None
+    ends_at: datetime | None = None
+    status: str = "confirmed"
+    source: str = "staff"
+    notes: str | None = None
+    conversation_id: str | None = None
+    preferred_time: str | None = None
+
+
+@router.get("/appointments")
+async def list_appointments(
+    date: str | None = None, status: str | None = None,
+    from_date: str | None = None, to_date: str | None = None,
+    limit: int = 100, clinic_id: str | None = None,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    """Dashboard ``listAppointments``: one day's items + open requests.
+
+    ``date`` returns that day's appointments plus ``requests`` (status
+    ``requested``, any date); without ``date`` it returns the filtered
+    list (``status`` / ``from_date`` / ``to_date``).
+    """
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    stmt = select(Appointment).where(
+        Appointment.tenant_id == clinic.tenant_id,
+        Appointment.clinic_id == clinic.id,
+    )
+    if status:
+        if status not in APPOINTMENT_STATUSES:
+            raise HTTPException(status_code=422, detail="invalid status")
+        stmt = stmt.where(Appointment.status == status)
+    if date:
+        start, end = _clinic_day_range(date, clinic.timezone)
+        stmt = stmt.where(Appointment.starts_at >= start, Appointment.starts_at < end)
+    if from_date:
+        start, _ = _clinic_day_range(from_date, clinic.timezone)
+        stmt = stmt.where(Appointment.starts_at >= start)
+    if to_date:
+        _, end = _clinic_day_range(to_date, clinic.timezone)
+        stmt = stmt.where(Appointment.starts_at < end)
+    rows = (
+        await session.execute(
+            stmt.order_by(Appointment.starts_at.asc().nullslast(),
+                          Appointment.created_at.desc()).limit(min(max(limit, 1), 500))
+        )
+    ).scalars().all()
+    out: dict = {"appointments": [_appointment_out(a) for a in rows]}
+    if date:
+        reqs = (
+            await session.execute(
+                select(Appointment).where(
+                    Appointment.tenant_id == clinic.tenant_id,
+                    Appointment.clinic_id == clinic.id,
+                    Appointment.status == "requested",
+                ).order_by(Appointment.created_at.desc()).limit(20)
+            )
+        ).scalars().all()
+        out["date"] = date
+        out["requests"] = [_appointment_out(a) for a in reqs]
+    return out
+
+
+@router.post("/appointments", status_code=201)
+async def create_appointment(
+    body: AppointmentCreateRequest, clinic_id: str | None = None,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    """Staff booking. A confirmed appointment with a start time enqueues
+    its confirmation + reminder jobs; a booking with no ``starts_at``
+    is a ``requested`` booking request (status forced to ``requested``).
+    A confirmed slot overlapping another confirmed appointment for the
+    same doctor is a 409 (the dashboard's write-race guard, server-side).
+    """
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    status = body.status if body.status in APPOINTMENT_STATUSES else "confirmed"
+    if body.starts_at is None:
+        status = "requested"
+    service = None
+    if body.service_id:
+        sid = _parse_uuid(body.service_id)
+        service = (await session.execute(
+            select(ClinicService).where(ClinicService.id == sid))).scalar_one_or_none() if sid else None
+        if service is None or service.clinic_id != clinic.id:
+            raise HTTPException(status_code=422, detail="unknown service for this clinic")
+    doctor = None
+    if body.doctor_id:
+        did = _parse_uuid(body.doctor_id)
+        doctor = (await session.execute(
+            select(Doctor).where(Doctor.id == did))).scalar_one_or_none() if did else None
+        if doctor is None or doctor.clinic_id != clinic.id:
+            raise HTTPException(status_code=422, detail="unknown doctor for this clinic")
+    starts_at = body.starts_at
+    ends_at = body.ends_at
+    if starts_at is not None and ends_at is None:
+        minutes = service.duration_minutes if service else 30
+        ends_at = starts_at + timedelta(minutes=minutes)
+    if status == "confirmed" and starts_at is not None:
+        clash = (
+            await session.execute(
+                select(Appointment).where(
+                    Appointment.tenant_id == clinic.tenant_id,
+                    Appointment.clinic_id == clinic.id,
+                    Appointment.status == "confirmed",
+                    Appointment.starts_at < ends_at,
+                    Appointment.ends_at > starts_at,
+                    Appointment.doctor_id == (doctor.id if doctor else None)
+                    if doctor else Appointment.doctor_id.is_(None),
+                ).limit(1)
+            )
+        ).scalar_one_or_none()
+        if clash is not None:
+            raise HTTPException(status_code=409, detail="slot already booked")
+    appt = Appointment(
+        tenant_id=clinic.tenant_id, clinic_id=clinic.id,
+        patient_phone=body.patient_phone, patient_name=body.patient_name,
+        doctor_id=doctor.id if doctor else None,
+        doctor_name=body.doctor_name or (doctor.name if doctor else None),
+        service_id=service.id if service else None,
+        service_name=body.service_name or (service.name if service else None),
+        price=body.price if body.price is not None else (service.price if service else None),
+        starts_at=starts_at, ends_at=ends_at, status=status,
+        source=body.source or "staff", notes=body.notes,
+        conversation_id=_parse_uuid(body.conversation_id),
+        preferred_time=body.preferred_time,
+    )
+    session.add(appt)
+    await session.flush()
+    if status == "confirmed" and starts_at is not None:
+        await _enqueue_appointment_jobs(session, clinic, appt)
+    await _audit(session, auth, action="appointment.created", resource_type="appointment",
+                 resource_id=str(appt.id), details=status)
+    await session.commit()
+    return _appointment_out(appt)
+
+
+@router.get("/appointments/{appointment_id}")
+async def get_appointment(appointment_id: str, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    aid = _parse_uuid(appointment_id)
+    appt = (await session.execute(select(Appointment).where(Appointment.id == aid))).scalar_one_or_none() if aid else None
+    if appt is None or (not auth.is_admin and appt.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="appointment not found")
+    return _appointment_out(appt)
+
+
+@router.patch("/appointments/{appointment_id}")
+async def update_appointment(
+    appointment_id: str, body: dict, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """Dashboard ``setAppointmentStatus`` + reschedule (manager/admin only,
+    audit P0-1). Status ``no_show`` goes through ``mark_no_show`` so the
+    follow-up job is enqueued; ``cancelled`` offers the freed slot to the
+    waitlist and cancels pending reminder jobs for the appointment.
+    """
+    _require_manage(auth)
+    aid = _parse_uuid(appointment_id)
+    appt = (await session.execute(select(Appointment).where(Appointment.id == aid))).scalar_one_or_none() if aid else None
+    if appt is None or (not auth.is_admin and appt.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="appointment not found")
+    clinic = (await session.execute(select(Clinic).where(Clinic.id == appt.clinic_id))).scalar_one()
+    new_status = body.get("status")
+    if new_status is not None:
+        if new_status not in APPOINTMENT_STATUSES:
+            raise HTTPException(status_code=422, detail="invalid status")
+        if new_status == "no_show":
+            from app.modules.ai.agents.clinic.jobs import mark_no_show
+            await mark_no_show(session, appt.tenant_id, appt.clinic_id, appt.id)
+        else:
+            appt.status = new_status
+            if new_status == "cancelled":
+                await _offer_waitlist_on_cancel(session, clinic, appt)
+                await session.execute(
+                    sa_delete(ClinicAgentJob).where(
+                        ClinicAgentJob.tenant_id == appt.tenant_id,
+                        ClinicAgentJob.appointment_id == appt.id,
+                        ClinicAgentJob.status == "pending",
+                        ClinicAgentJob.kind.in_(("reminder_24h", "reminder_2h")),
+                    )
+                )
+        await _audit(session, auth, action=f"appointment.{new_status}",
+                     resource_type="appointment", resource_id=str(appt.id))
+    for key in ("starts_at", "ends_at", "notes", "patient_name", "service_name",
+                "doctor_name", "price", "preferred_time"):
+        if key in body and body[key] is not None:
+            setattr(appt, key, body[key])
+    if "doctor_id" in body:
+        did = _parse_uuid(body.get("doctor_id"))
+        doctor = (await session.execute(select(Doctor).where(Doctor.id == did))).scalar_one_or_none() if did else None
+        if did and (doctor is None or doctor.clinic_id != clinic.id):
+            raise HTTPException(status_code=422, detail="unknown doctor for this clinic")
+        appt.doctor_id = did
+    if "service_id" in body:
+        sid = _parse_uuid(body.get("service_id"))
+        service = (await session.execute(select(ClinicService).where(ClinicService.id == sid))).scalar_one_or_none() if sid else None
+        if sid and (service is None or service.clinic_id != clinic.id):
+            raise HTTPException(status_code=422, detail="unknown service for this clinic")
+        appt.service_id = sid
+    await session.commit()
+    return _appointment_out(appt)
+
+
+@router.post("/appointments/{appointment_id}/cancel")
+async def cancel_appointment(appointment_id: str, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    return await update_appointment(appointment_id, {"status": "cancelled"}, auth, session)
+
+
+# ------------------------------------------------------------------- patients
+
+class PatientCreateRequest(BaseModel):
+    phone: str = Field(min_length=3, max_length=31)
+    name: str | None = None
+    notes: str | None = None
+
+
+@router.get("/patients")
+async def list_patients(
+    q: str | None = None, limit: int = 50, clinic_id: str | None = None,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    stmt = select(Patient).where(
+        Patient.tenant_id == clinic.tenant_id, Patient.clinic_id == clinic.id,
+    )
+    if q:
+        like = f"%{q.strip()}%"
+        stmt = stmt.where((Patient.phone.like(like)) | (Patient.name.like(like)))
+    rows = (await session.execute(
+        stmt.order_by(Patient.created_at.desc()).limit(min(max(limit, 1), 200))
+    )).scalars().all()
+    return {"patients": [
+        {"id": str(p.id), "clinic_id": str(p.clinic_id) if p.clinic_id else None,
+         "phone": p.phone, "name": p.name, "visits": p.visits,
+         "last_visit": _s(p.last_visit), "notes": p.notes,
+         "created_at": _s(p.created_at)}
+        for p in rows
+    ]}
+
+
+@router.get("/patients/{patient_id}")
+async def get_patient(patient_id: str, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    pid = _parse_uuid(patient_id)
+    row = (await session.execute(select(Patient).where(Patient.id == pid))).scalar_one_or_none() if pid else None
+    if row is None or (not auth.is_admin and row.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="patient not found")
+    return {"id": str(row.id), "clinic_id": str(row.clinic_id) if row.clinic_id else None,
+            "phone": row.phone, "name": row.name, "visits": row.visits,
+            "last_visit": _s(row.last_visit), "notes": row.notes,
+            "created_at": _s(row.created_at)}
+
+
+@router.post("/patients", status_code=201)
+async def create_patient(
+    body: PatientCreateRequest, clinic_id: str | None = None,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    existing = (await session.execute(
+        select(Patient).where(Patient.tenant_id == clinic.tenant_id, Patient.phone == body.phone)
+    )).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(status_code=409, detail="patient with this phone already exists",
+                            headers={"X-Existing-Id": str(existing.id)})
+    row = Patient(tenant_id=clinic.tenant_id, clinic_id=clinic.id,
+                  phone=body.phone, name=body.name, notes=body.notes)
+    session.add(row)
+    await session.commit()
+    return {"id": str(row.id), "phone": row.phone, "name": row.name, "visits": 0}
+
+
+# ---------------------------------------------------------------------- staff
+
+class StaffAssignRequest(BaseModel):
+    email: str
+    clinic_id: str
+    staff_role: str = "reception"
+
+
+@router.get("/staff")
+async def list_staff(
+    clinic_id: str | None = None, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """Dashboard ``listStaff``: admin sees every membership; anyone else
+    sees their own clinic's team. Rows are ``tenant_users`` + user email,
+    rendered in the dashboard's Staff shape (``clinic_id`` is the clinic
+    of the member's tenant)."""
+    if auth.is_admin and clinic_id:
+        clinic = await _resolve_clinic(session, auth, clinic_id)
+        tenant_ids = [clinic.tenant_id]
+    elif auth.is_admin:
+        tenant_ids = [t for (t,) in (await session.execute(select(Tenant.id))).all()]
+    else:
+        tenant_ids = [auth.tenant_id]
+    rows = (await session.execute(
+        select(TenantUser, User)
+        .join(User, User.id == TenantUser.user_id)
+        .where(TenantUser.tenant_id.in_(tenant_ids))
+        .order_by(TenantUser.created_at.desc()).limit(200)
+    )).all()
+    clinics_by_tenant = {
+        str(c.tenant_id): str(c.id)
+        for c in (await session.execute(
+            select(Clinic).where(Clinic.tenant_id.in_(tenant_ids)))).scalars().all()
+    }
+    return [
+        {"id": str(tu.id), "user_id": str(u.id), "email": u.email,
+         "name": u.full_name, "clinic_id": clinics_by_tenant.get(str(tu.tenant_id)),
+         "staff_role": tu.role_code or "reception", "active": bool(u.is_active),
+         "created_at": _s(tu.created_at)}
+        for tu, u in rows
+    ]
+
+
+@router.post("/staff")
+async def assign_staff(body: StaffAssignRequest, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    """Dashboard ``assignStaff`` (admin only): link an already-registered
+    user to a clinic with a role. Unknown email → 404 (the user must
+    register first); existing membership is updated, not duplicated."""
+    _require_admin(auth)
+    email = _normalize_email(body.email)
+    if body.staff_role not in STAFF_ROLES:
+        raise HTTPException(status_code=422, detail="staff_role must be manager or reception")
+    clinic = await _resolve_clinic(session, auth, body.clinic_id)
+    target = (await session.execute(select(User).where(User.email == email))).scalar_one_or_none()
+    if target is None:
+        raise HTTPException(status_code=404, detail="no registered account with this email — invite them first")
+    existing = (await session.execute(
+        select(TenantUser).where(TenantUser.tenant_id == clinic.tenant_id, TenantUser.user_id == target.id)
+    )).scalar_one_or_none()
+    if existing is not None:
+        existing.role_code = body.staff_role
+    else:
+        session.add(TenantUser(tenant_id=clinic.tenant_id, user_id=target.id, role_code=body.staff_role))
+    await _audit(session, auth, action="staff.assigned", resource_type="staff",
+                 resource_id=email, details=f"{email} → {body.staff_role}")
+    await session.commit()
+    return {"ok": True}
+
+
+@router.patch("/staff/{user_id}")
+async def update_staff_role(
+    user_id: str, body: dict, clinic_id: str | None = None,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    """Change a member's role (admin only; manager may not promote)."""
+    _require_admin(auth)
+    if body.get("staff_role") not in STAFF_ROLES:
+        raise HTTPException(status_code=422, detail="staff_role must be manager or reception")
+    uid = _parse_uuid(user_id)
+    if uid is None:
+        raise HTTPException(status_code=404, detail="staff member not found")
+    stmt = select(TenantUser).where(TenantUser.user_id == uid)
+    if clinic_id:
+        clinic = await _resolve_clinic(session, auth, clinic_id)
+        stmt = stmt.where(TenantUser.tenant_id == clinic.tenant_id)
+    row = (await session.execute(stmt)).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="staff member not found")
+    row.role_code = body["staff_role"]
+    await session.commit()
+    return {"ok": True, "user_id": str(uid), "staff_role": row.role_code}
+
+
+@router.delete("/staff/{user_id}")
+async def remove_staff(user_id: str, clinic_id: str, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    """Remove a membership (admin only). The user account itself stays."""
+    _require_admin(auth)
+    uid = _parse_uuid(user_id)
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    if uid is None:
+        raise HTTPException(status_code=404, detail="staff member not found")
+    row = (await session.execute(
+        select(TenantUser).where(TenantUser.tenant_id == clinic.tenant_id, TenantUser.user_id == uid)
+    )).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="staff member not found")
+    await session.delete(row)
+    await session.commit()
+    return {"ok": True}
+
+
+# ----------------------------------------------------------- conversations
+
+def _conversation_out(c: Conversation, customer: Customer | None) -> dict:
+    paused = c.status == "waiting_human"
+    return {
+        "id": str(c.id), "clinic_id": None,
+        "patient_phone": customer.phone if customer else None,
+        "patient_name": customer.name if customer else None,
+        "channel": c.channel, "status": c.status,
+        "state": "handoff" if paused else ("closed" if c.status == "closed" else "active"),
+        "bot_paused": paused, "unread_count": c.unread_count or 0,
+        "last_message_at": _s(c.last_message_at),
+        "assignee_user_id": _s(c.assignee_user_id),
+        "created_at": _s(c.created_at), "updated_at": _s(c.updated_at),
+    }
+
+
+def _message_out(m: Message) -> dict:
+    sender = {"customer": "patient", "agent": "staff", "ai": "bot"}.get(m.sender_type, m.sender_type)
+    direction = "in" if m.direction == "inbound" else "out"
+    return {
+        "id": str(m.id), "conversation_id": str(m.conversation_id),
+        "direction": direction, "sender": sender, "sender_type": m.sender_type,
+        "body": m.body, "channel": m.channel, "status": m.status,
+        "content_type": m.content_type, "media_url": m.media_url,
+        "wa_message_id": (m.provider_metadata or {}).get("wamid") or m.channel_message_id,
+        "created_at": _s(m.created_at),
+    }
+
+
+@router.get("/conversations")
+async def list_conversations(
+    channel: str | None = None, status: str | None = None, limit: int = 60,
+    clinic_id: str | None = None, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """Dashboard ``listConversations`` (newest first, 60). Patient phone /
+    name come from the joined ``customers`` row — the inbox tables have
+    no ``patient_phone`` column of their own. For the full inbox feature
+    set (assign / close / read / reactions / SSE stream) use the reused
+    inbox router (``/conversations…``) — see API-CONTRACT.md §Reused."""
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    stmt = (
+        select(Conversation, Customer)
+        .join(Customer, Customer.id == Conversation.customer_id)
+        .where(Conversation.tenant_id == clinic.tenant_id,
+               Conversation.deleted_at.is_(None))
+        .order_by(Conversation.last_message_at.desc().nullslast(),
+                  Conversation.created_at.desc())
+        .limit(min(max(limit, 1), 200))
+    )
+    if channel:
+        stmt = stmt.where(Conversation.channel == channel)
+    if status:
+        stmt = stmt.where(Conversation.status == status)
+    rows = (await session.execute(stmt)).all()
+    out = []
+    for conv, customer in rows:
+        item = _conversation_out(conv, customer)
+        item["clinic_id"] = str(clinic.id)
+        out.append(item)
+    return {"conversations": out}
+
+
+@router.get("/conversations/{conversation_id}")
+async def get_conversation(conversation_id: str, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    cid = _parse_uuid(conversation_id)
+    conv = (await session.execute(select(Conversation).where(Conversation.id == cid))).scalar_one_or_none() if cid else None
+    if conv is None or (not auth.is_admin and conv.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="conversation not found")
+    customer = (await session.execute(select(Customer).where(Customer.id == conv.customer_id))).scalar_one_or_none()
+    clinic = await _load_clinic(session, conv.tenant_id)
+    item = _conversation_out(conv, customer)
+    item["clinic_id"] = str(clinic.id) if clinic else None
+    return item
+
+
+@router.get("/conversations/{conversation_id}/messages")
+async def get_thread(conversation_id: str, limit: int = 100, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    """Dashboard ``getThread``: last 100 messages, oldest first (P0-5)."""
+    cid = _parse_uuid(conversation_id)
+    conv = (await session.execute(select(Conversation).where(Conversation.id == cid))).scalar_one_or_none() if cid else None
+    if conv is None or (not auth.is_admin and conv.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="conversation not found")
+    messages = await ConversationService.list_messages(
+        session, conv.tenant_id, conv.id, limit=min(max(limit, 1), 200))
+    return {"messages": [_message_out(m) for m in messages]}
+
+
+class StaffReplyRequest(BaseModel):
+    body: str = Field(min_length=1, max_length=4000)
+
+
+@router.post("/conversations/{conversation_id}/messages", status_code=201)
+async def send_staff_reply(
+    conversation_id: str, body: StaffReplyRequest,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    """Dashboard ``sendStaffReply``: staff reply pauses the bot
+    (``waiting_human``) and assigns the thread to the replier. The
+    message is queued through the same ``add_message`` path as the
+    inbox send endpoint, so channel-window policy applies: outside the
+    24h window a plain-text reply is refused (403, template required)
+    instead of silently never arriving."""
+    cid = _parse_uuid(conversation_id)
+    conv = (await session.execute(select(Conversation).where(Conversation.id == cid))).scalar_one_or_none() if cid else None
+    if conv is None or (not auth.is_admin and conv.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="conversation not found")
+    text = body.body.strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="message is empty")
+    try:
+        message = await ConversationService.add_message(
+            session, conv.tenant_id, conversation_id=conv.id,
+            direction="outbound", sender_type="agent", body=text,
+            sender_user_id=auth.user.id,
+        )
+    except OutboundBlockedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    await ConversationService.assign(
+        session, conv.tenant_id, conv.id,
+        assigned_to_user_id=auth.user.id, assigned_by_user_id=auth.user.id,
+    )
+    await ConversationService.set_status(session, conv.tenant_id, conv.id, "waiting_human")
+    clinic = await _load_clinic(session, conv.tenant_id)
+    if clinic is not None:
+        await _audit(session, auth, action="staff.reply", resource_type="conversation",
+                     resource_id=str(conv.id), details="bot_paused = true")
+    await session.commit()
+    return {"message": _message_out(message)}
+
+
+class BotPausedRequest(BaseModel):
+    paused: bool
+
+
+@router.post("/conversations/{conversation_id}/bot-paused")
+async def set_bot_paused(
+    conversation_id: str, body: BotPausedRequest,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    """Dashboard ``setBotPaused``: pause → ``waiting_human`` (+ handover
+    row, reason ``manual_pause``); resume → ``open``."""
+    cid = _parse_uuid(conversation_id)
+    conv = (await session.execute(select(Conversation).where(Conversation.id == cid))).scalar_one_or_none() if cid else None
+    if conv is None or (not auth.is_admin and conv.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="conversation not found")
+    if body.paused:
+        from app.modules.ai.handover import request_human_takeover
+        await request_human_takeover(
+            session, conv.tenant_id, conversation_id=conv.id,
+            reason="manual_pause", note="paused by staff from the dashboard",
+        )
+        await ConversationService.set_status(session, conv.tenant_id, conv.id, "waiting_human")
+        action = "bot.paused"
+    else:
+        await ConversationService.set_status(session, conv.tenant_id, conv.id, "open")
+        action = "bot.resumed"
+    await _audit(session, auth, action=action, resource_type="conversation",
+                 resource_id=str(conv.id))
+    await session.commit()
+    return {"id": str(conv.id), "bot_paused": body.paused, "status": conv.status}
+
+
+# ---------------------------------------------------------------- agent config
+
+@router.get("/agent/config")
+async def get_agent_config(clinic_id: str | None = None, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    """Agent settings page: persona + limits + FAQ + today's spend."""
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    today = _today_str(clinic.timezone)
+    spend = (
+        await session.execute(
+            select(func.coalesce(func.sum(LlmUsage.cost_usd), 0)).where(
+                LlmUsage.tenant_id == clinic.tenant_id,
+                LlmUsage.clinic_id == clinic.id, LlmUsage.date == today,
+            )
+        )
+    ).scalar_one()
+    limits = clinic.limits or {}
+    return {
+        "clinic_id": str(clinic.id),
+        "agent_persona": clinic.persona_prompt, "persona_prompt": clinic.persona_prompt,
+        "greeting": clinic.greeting, "dialect": clinic.dialect,
+        "response_language": clinic.response_language,
+        "show_prices": clinic.show_prices, "handoff_enabled": clinic.handoff_enabled,
+        "limits": {
+            "max_bot_msgs_per_conversation_per_day": limits.get("max_bot_msgs_per_conversation_per_day", 40),
+            "llm_daily_budget_usd": limits.get("llm_daily_budget_usd", 3),
+        },
+        "spend_today_usd": float(spend or 0),
+        "faq": await _faq_items(session, clinic),
+    }
+
+
+@router.patch("/agent/config")
+async def update_agent_config(
+    body: dict, clinic_id: str | None = None,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    """Agent settings save (manager+). Accepts ``agent_persona`` (dashboard
+    name) or ``persona_prompt``; ``faq`` replaces the FAQ knowledge items."""
+    _require_manage(auth)
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    if "agent_persona" in body:
+        clinic.persona_prompt = body["agent_persona"]
+    if "persona_prompt" in body:
+        clinic.persona_prompt = body["persona_prompt"]
+    for key in ("greeting", "dialect", "response_language", "show_prices", "handoff_enabled"):
+        if key in body:
+            setattr(clinic, key, body[key])
+    if isinstance(body.get("limits"), dict):
+        merged = dict(clinic.limits or {})
+        merged.update(body["limits"])
+        clinic.limits = merged
+    if "faq" in body:
+        await session.execute(
+            sa_delete(ClinicKnowledgeItem).where(
+                ClinicKnowledgeItem.tenant_id == clinic.tenant_id,
+                ClinicKnowledgeItem.clinic_id == clinic.id,
+                ClinicKnowledgeItem.source_type == "faq",
+            )
+        )
+        for item in body.get("faq") or []:
+            if not isinstance(item, dict) or not str(item.get("q") or "").strip():
+                continue
+            session.add(ClinicKnowledgeItem(
+                tenant_id=clinic.tenant_id, clinic_id=clinic.id,
+                title=str(item["q"]).strip(), content=str(item.get("a") or ""),
+                source_type="faq", visibility="customer_facing",
+            ))
+    await _audit(session, auth, action="agent.config_updated", resource_type="clinic",
+                 resource_id=str(clinic.id))
+    await session.commit()
+    return await get_agent_config(clinic_id=str(clinic.id), auth=auth, session=session)
+
+
+class SimulateRequest(BaseModel):
+    phone: str = "+966500000000"
+    name: str | None = "مريض تجريبي"
+    text: str = Field(min_length=1, max_length=4000)
+    clinic_id: str | None = None
+
+
+@router.post("/agent/simulate")
+async def simulate_message(
+    body: SimulateRequest, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """Dashboard ``simulateMessage``: run one clinic-agent turn on the
+    ``simulator`` channel and persist the inbound + reply messages.
+    No LLM configured → 503 (never a fake reply). A paused thread
+    (``waiting_human``) answers ``{paused: true}`` without running the agent.
+    Usage is recorded in ``llm_usage`` (estimated cost) for the reports."""
+    from app.modules.ai.agents.clinic.turn import TurnInput, run_clinic_turn
+    from app.modules.ai.handover import request_human_takeover
+
+    clinic = await _resolve_clinic(session, auth, body.clinic_id)
+    phone = body.phone.strip()
+    customer = await CustomerService.get_or_create_by_identity(
+        session, clinic.tenant_id, channel="simulator",
+        external_id=phone, name=body.name,
+    )
+    conversation = await ConversationService.get_or_create(
+        session, clinic.tenant_id, customer_id=customer.id, channel="simulator",
+    )
+    await ConversationService.add_message(
+        session, clinic.tenant_id, conversation_id=conversation.id,
+        direction="inbound", sender_type="customer", body=body.text.strip(),
+    )
+    await session.flush()
+    if conversation.status == "waiting_human":
+        await session.commit()
+        return {"paused": True, "conversationId": str(conversation.id),
+                "reply": "البوت موقوف على المحادثة دي — الموظف هو اللي بيرد."}
+    agent_id = uuid.uuid5(uuid.NAMESPACE_DNS, f"clinic-agent:{clinic.tenant_id}")
+    outcome = await run_clinic_turn(
+        session,
+        TurnInput(
+            tenant_id=clinic.tenant_id, conversation_id=conversation.id,
+            agent_id=agent_id, patient_phone=phone, patient_name=body.name,
+            body=body.text.strip(), channel="simulator",
+            clinic_timezone=clinic.timezone,
+        ),
+    )
+    if outcome.blocked_reason == "model_not_configured":
+        await session.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail="no LLM model client configured — set LLM_BASE_URL, LLM_API_KEY and LLM_MODEL",
+        )
+    handed_over = False
+    if outcome.handover_reason is not None:
+        reason = outcome.handover_reason
+        if reason == "policy":
+            reason = "complex_problem"
+        await request_human_takeover(
+            session, clinic.tenant_id, conversation_id=conversation.id,
+            reason=reason, note=outcome.handover_note,
+        )
+        await ConversationService.set_status(
+            session, clinic.tenant_id, conversation.id, "waiting_human")
+        handed_over = True
+    if outcome.reply:
+        try:
+            await ConversationService.add_message(
+                session, clinic.tenant_id, conversation_id=conversation.id,
+                direction="outbound", sender_type="ai", body=outcome.reply,
+            )
+        except OutboundBlockedError:
+            pass  # guardrail refusal: the turn result is still returned
+    if outcome.tokens_in or outcome.tokens_out:
+        session.add(LlmUsage(
+            tenant_id=clinic.tenant_id, clinic_id=clinic.id,
+            date=_today_str(clinic.timezone), purpose="simulator",
+            model="automatic", tokens_in=outcome.tokens_in,
+            tokens_out=outcome.tokens_out,
+            cost_usd=round((outcome.tokens_in + outcome.tokens_out) * 0.0000006, 6),
+        ))
+    await session.commit()
+    messages = await ConversationService.list_messages(
+        session, clinic.tenant_id, conversation.id, limit=100)
+    return {
+        "paused": False, "conversationId": str(conversation.id),
+        "reply": outcome.reply, "handoff": handed_over,
+        "handoff_reason": outcome.handover_reason,
+        "grounding": outcome.grounding,
+        "toolCalls": [{"name": c.get("name"), "status": c.get("status")}
+                      for c in outcome.tool_calls_made],
+        "tokens_in": outcome.tokens_in, "tokens_out": outcome.tokens_out,
+        "messages": [_message_out(m) for m in messages],
+    }
+
+
+# -------------------------------------------------------------- reports/jobs
+
+@router.get("/reports")
+async def get_reports(
+    date: str | None = None, clinic_id: str | None = None,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    """Dashboard ``getReports`` + bookings-by-day. ``date`` selects the
+    spend day (default: the clinic's today)."""
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    day = date or _today_str(clinic.timezone)
+    status_rows = (await session.execute(
+        select(Appointment.status, func.count()).where(
+            Appointment.tenant_id == clinic.tenant_id,
+            Appointment.clinic_id == clinic.id,
+        ).group_by(Appointment.status)
+    )).all()
+    counts = {s: int(n) for s, n in status_rows}
+    total = sum(counts.values())
+    source_rows = (await session.execute(
+        select(Appointment.source, func.count()).where(
+            Appointment.tenant_id == clinic.tenant_id,
+            Appointment.clinic_id == clinic.id,
+        ).group_by(Appointment.source)
+    )).all()
+    sources = {s or "unknown": int(n) for s, n in source_rows}
+    from_bot = sources.get("bot", 0) + sources.get("agent", 0)
+    conversations = (await session.execute(
+        select(func.count()).select_from(Conversation).where(
+            Conversation.tenant_id == clinic.tenant_id)
+    )).scalar_one()
+    messages = (await session.execute(
+        select(func.count()).select_from(Message).where(
+            Message.tenant_id == clinic.tenant_id)
+    )).scalar_one()
+    handoffs = (await session.execute(
+        select(func.count()).select_from(Conversation).where(
+            Conversation.tenant_id == clinic.tenant_id,
+            Conversation.status == "waiting_human")
+    )).scalar_one()
+    spend = (await session.execute(
+        select(func.coalesce(func.sum(LlmUsage.cost_usd), 0)).where(
+            LlmUsage.tenant_id == clinic.tenant_id,
+            LlmUsage.clinic_id == clinic.id, LlmUsage.date == day,
+        )
+    )).scalar_one()
+    limits = clinic.limits or {}
+    budget = float(limits.get("llm_daily_budget_usd") or 3)
+    # Bookings by day, last 14 days (clinic-timezone dates).
+    since = datetime.now(ZoneInfo(clinic.timezone or "Asia/Riyadh")) - timedelta(days=13)
+    starts = (await session.execute(
+        select(Appointment.starts_at).where(
+            Appointment.tenant_id == clinic.tenant_id,
+            Appointment.clinic_id == clinic.id,
+            Appointment.starts_at.is_not(None),
+            Appointment.starts_at >= since.astimezone(UTC),
+        )
+    )).scalars().all()
+    by_day: dict[str, int] = {}
+    tz = ZoneInfo(clinic.timezone or "Asia/Riyadh")
+    for s in starts:
+        key = (s if s.tzinfo else s.replace(tzinfo=UTC)).astimezone(tz).date().isoformat()
+        by_day[key] = by_day.get(key, 0) + 1
+    jobs = (await session.execute(
+        select(ClinicAgentJob).where(
+            ClinicAgentJob.tenant_id == clinic.tenant_id,
+            ClinicAgentJob.clinic_id == clinic.id,
+        ).order_by(ClinicAgentJob.created_at.desc()).limit(25)
+    )).scalars().all()
+    no_show = counts.get("no_show", 0)
+    return {
+        "clinic": {"name": clinic.name, "modules": clinic.modules or []},
+        "date": day,
+        "totals": {
+            "appointments": total, "confirmed": counts.get("confirmed", 0),
+            "requested": counts.get("requested", 0),
+            "cancelled": counts.get("cancelled", 0),
+            "completed": counts.get("completed", 0), "noShow": no_show,
+            "fromBot": from_bot,
+            "noShowRate": round((no_show / total) * 100) if total else 0,
+            "botShare": round((from_bot / total) * 100) if total else 0,
+            "conversations": int(conversations), "messages": int(messages),
+            "handoffs": int(handoffs),
+            "spendToday": round(float(spend or 0), 4), "budget": budget,
+        },
+        "byStatus": [{"status": s, "value": counts.get(s, 0)}
+                     for s in ("requested", "confirmed", "completed", "cancelled", "no_show")],
+        "bySource": [{"source": s, "value": sources.get(s, 0)}
+                     for s in ("bot", "staff", "form")],
+        "bookingsByDay": [{"date": d, "value": by_day.get(d, 0)}
+                          for d in sorted(by_day)],
+        "jobs": [_job_out(j) for j in jobs],
+        "modules": clinic.modules or [],
+    }
+
+
+@router.get("/reports/platform")
+async def get_platform_stats(auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    """Dashboard ``getPlatformStats`` (admin only)."""
+    _require_admin(auth)
+    today = _today_str("Asia/Riyadh")
+    clinics = (await session.execute(
+        select(Clinic).order_by(Clinic.created_at.desc()).limit(50))).scalars().all()
+    spend = (await session.execute(
+        select(func.coalesce(func.sum(LlmUsage.cost_usd), 0)).where(LlmUsage.date == today)
+    )).scalar_one()
+    audit_logs = (await session.execute(
+        select(AuditLog).order_by(AuditLog.created_at.desc()).limit(25))).scalars().all()
+    webhook_events = (await session.execute(
+        select(WebhookEvent).order_by(WebhookEvent.created_at.desc()).limit(20))).scalars().all()
+    pending_jobs = (await session.execute(
+        select(func.count()).select_from(ClinicAgentJob).where(ClinicAgentJob.status == "pending")
+    )).scalar_one()
+    per_clinic = []
+    for clinic in clinics[:12]:
+        convs = (await session.execute(
+            select(func.count()).select_from(Conversation).where(
+                Conversation.tenant_id == clinic.tenant_id))).scalar_one()
+        appts = (await session.execute(
+            select(func.count()).select_from(Appointment).where(
+                Appointment.tenant_id == clinic.tenant_id))).scalar_one()
+        per_clinic.append({
+            "id": str(clinic.id), "name": clinic.name, "plan": clinic.plan,
+            "modules": len(clinic.modules or []), "conversations": int(convs),
+            "appointments": int(appts), "adapter": clinic.storage_adapter,
+            "status": clinic.status, "size": clinic.size,
+            "specialty": clinic.specialty,
+        })
+    return {
+        "clinics": per_clinic,
+        "totals": {
+            "clinics": len(clinics), "spendToday": round(float(spend or 0), 4),
+            "pendingJobs": int(pending_jobs),
+            "conversations": sum(c["conversations"] for c in per_clinic),
+            "appointments": sum(c["appointments"] for c in per_clinic),
+        },
+        "auditLogs": [_audit_out(a) for a in audit_logs],
+        "webhookEvents": [_webhook_event_out(w) for w in webhook_events],
+    }
+
+
+def _audit_out(a: AuditLog) -> dict:
+    return {"id": str(a.id), "actor_user_id": _s(a.actor_user_id),
+            "action": a.action, "resource_type": a.resource_type,
+            "resource_id": a.resource_id, "details": a.details,
+            "created_at": _s(a.created_at)}
+
+
+def _webhook_event_out(w: WebhookEvent) -> dict:
+    payload = w.payload or {}
+    preview = ""
+    try:
+        preview = str(payload)[:120]
+    except Exception:
+        preview = ""
+    return {"id": str(w.id), "provider": w.provider,
+            "event_type": w.event_type, "status": w.processing_status,
+            "attempts": w.attempts, "preview": preview,
+            "created_at": _s(w.created_at)}
+
+
+@router.get("/audit-logs")
+async def list_audit_logs(
+    limit: int = 40, clinic_id: str | None = None,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    """Dashboard ``listAuditLogs`` (own clinic; admin may pass clinic_id)."""
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    rows = (await session.execute(
+        select(AuditLog).where(AuditLog.tenant_id == clinic.tenant_id)
+        .order_by(AuditLog.created_at.desc()).limit(min(max(limit, 1), 100))
+    )).scalars().all()
+    out = []
+    for a in rows:
+        item = _audit_out(a)
+        item["clinic_id"] = str(clinic.id)
+        item["target"] = a.resource_id
+        out.append(item)
+    return {"logs": out}
+
+
+@router.get("/webhook-events")
+async def list_webhook_events(
+    limit: int = 20, clinic_id: str | None = None,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    rows = (await session.execute(
+        select(WebhookEvent).where(WebhookEvent.tenant_id == clinic.tenant_id)
+        .order_by(WebhookEvent.created_at.desc()).limit(min(max(limit, 1), 100))
+    )).scalars().all()
+    return {"events": [_webhook_event_out(w) for w in rows]}
+
+
+@router.get("/llm-usage")
+async def list_llm_usage(
+    date: str | None = None, clinic_id: str | None = None,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    day = date or _today_str(clinic.timezone)
+    rows = (await session.execute(
+        select(LlmUsage).where(
+            LlmUsage.tenant_id == clinic.tenant_id,
+            LlmUsage.clinic_id == clinic.id, LlmUsage.date == day,
+        ).order_by(LlmUsage.created_at.desc()).limit(200)
+    )).scalars().all()
+    return {"date": day, "usage": [
+        {"id": str(r.id), "purpose": r.purpose, "model": r.model,
+         "tokens_in": r.tokens_in, "tokens_out": r.tokens_out,
+         "cost_usd": _s(r.cost_usd), "created_at": _s(r.created_at)}
+        for r in rows
+    ]}
+
+
+# ---------------------------------------------------------------------- jobs
+
+@router.get("/jobs")
+async def list_jobs(
+    status: str | None = None, limit: int = 25, clinic_id: str | None = None,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    """Dashboard ``listJobs`` (own clinic, newest first)."""
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    stmt = select(ClinicAgentJob).where(
+        ClinicAgentJob.tenant_id == clinic.tenant_id,
+        ClinicAgentJob.clinic_id == clinic.id,
+    ).order_by(ClinicAgentJob.created_at.desc()).limit(min(max(limit, 1), 100))
+    if status:
+        stmt = stmt.where(ClinicAgentJob.status == status)
+    rows = (await session.execute(stmt)).scalars().all()
+    return {"jobs": [_job_out(j) for j in rows]}
+
+
+async def _send_job_message(
+    session: AsyncSession, clinic: Clinic, job: ClinicAgentJob,
+    body: str, template_name: str | None = None,
+    template_vars: dict | None = None,
+) -> None:
+    """Queue one job's outbound message (WhatsApp) through the same
+    policy-checked ``add_message`` path as a staff reply. The provider
+    send itself is the outbox worker's job — this only durably queues it."""
+    customer = await CustomerService.get_or_create_by_identity(
+        session, clinic.tenant_id, channel="whatsapp",
+        external_id=job.patient_phone,
+    )
+    conversation = await ConversationService.get_or_create(
+        session, clinic.tenant_id, customer_id=customer.id, channel="whatsapp",
+    )
+    await ConversationService.add_message(
+        session, clinic.tenant_id, conversation_id=conversation.id,
+        direction="outbound", sender_type="ai", body=body,
+        template_name=template_name, template_vars=template_vars or {},
+    )
+
+
+async def run_due_jobs_for_clinic(
+    session: AsyncSession, clinic: Clinic, *, limit: int = 25
+) -> dict:
+    """Run one clinic's due jobs (dashboard ``jobs.server.js`` parity).
+
+    Known kinds send their template/text message (queued via the outbox)
+    and are marked ``done``; ``waitlist_offer`` also flips the entry to
+    ``offered``. ``recall_sweep`` only counts stale patients — it sends
+    nothing (recall is marketing; sending needs consent + an approved
+    template, which this assembly does not automate). Unknown kinds are
+    ``cancelled`` (``module_disabled``). A failed job is retried with
+    backoff (5m → 30m → 2h) and only marked ``failed`` after 3 attempts.
+    """
+    from app.modules.ai.agents.clinic.jobs import (
+        build_booking_confirmation,
+        build_no_show_followup,
+        build_post_visit_followup,
+        build_reminder,
+        build_review_request,
+    )
+
+    now = datetime.now(UTC)
+    jobs = (await session.execute(
+        select(ClinicAgentJob).where(
+            ClinicAgentJob.tenant_id == clinic.tenant_id,
+            ClinicAgentJob.clinic_id == clinic.id,
+            ClinicAgentJob.status == "pending",
+            ClinicAgentJob.run_at <= now,
+        ).order_by(ClinicAgentJob.run_at).limit(limit)
+    )).scalars().all()
+    done = failed = skipped = retried = 0
+    for job in jobs:
+        attempts = (job.attempts or 0) + 1
+        job.attempts = attempts
+        try:
+            if job.kind not in (
+                "booking_confirmation", "reminder_24h", "reminder_2h",
+                "no_show_followup", "post_visit", "review_request",
+                "treatment_followup", "waitlist_offer", "recall_sweep",
+            ):
+                job.status = "cancelled"
+                job.last_error = "module_disabled"
+                skipped += 1
+                continue
+            if job.kind == "recall_sweep":
+                cutoff = now - timedelta(days=90)
+                stale = (await session.execute(
+                    select(func.count()).select_from(Patient).where(
+                        Patient.tenant_id == clinic.tenant_id,
+                        Patient.clinic_id == clinic.id,
+                        Patient.last_visit.is_not(None),
+                        Patient.last_visit < cutoff,
+                    )
+                )).scalar_one()
+                job.payload = {**(job.payload or {}), "stale_patients": int(stale),
+                               "sent": 0, "note": "recall sends are not automated"}
+                job.status = "done"
+                done += 1
+                continue
+            appt = None
+            if job.appointment_id:
+                appt = (await session.execute(
+                    select(Appointment).where(Appointment.id == job.appointment_id)
+                )).scalar_one_or_none()
+            if job.kind == "waitlist_offer":
+                entry = None
+                entry_id = _parse_uuid(str((job.payload or {}).get("entry_id") or ""))
+                if entry_id:
+                    entry = (await session.execute(
+                        select(WaitlistEntry).where(WaitlistEntry.id == entry_id)
+                    )).scalar_one_or_none()
+                if entry is None:
+                    raise ValueError("waitlist entry not found")
+                starts = str((job.payload or {}).get("starts_at") or "")[:16]
+                await _send_job_message(
+                    session, clinic, job,
+                    f"فاضي عندنا ميعاد {starts[11:16] if len(starts) > 11 else starts} — تحب نحجزه لك؟",
+                    template_name="waitlist_offer",
+                    template_vars={"time": starts[11:16] if len(starts) > 11 else starts},
+                )
+                entry.status = "offered"
+                job.status = "done"
+                done += 1
+                continue
+            if appt is None:
+                raise ValueError("appointment not found for job")
+            if job.kind == "booking_confirmation":
+                body = build_booking_confirmation(appt, clinic.name)
+                await _send_job_message(session, clinic, job, body)
+            elif job.kind in ("reminder_24h", "reminder_2h"):
+                hours = 24 if job.kind == "reminder_24h" else 2
+                body = build_reminder(appt, clinic.name, hours_before=hours)
+                await _send_job_message(
+                    session, clinic, job, body, template_name="appointment_reminder",
+                    template_vars={"clinic": clinic.name, "hours": str(hours),
+                                   "time": (appt.starts_at.isoformat()[11:16] if appt.starts_at else "")},
+                )
+            elif job.kind == "no_show_followup":
+                await _send_job_message(
+                    session, clinic, job, build_no_show_followup(appt, clinic.name))
+            elif job.kind == "post_visit":
+                await _send_job_message(
+                    session, clinic, job, build_post_visit_followup(appt, clinic.name))
+            elif job.kind == "review_request":
+                await _send_job_message(
+                    session, clinic, job, build_review_request(appt, clinic.name),
+                    template_name="review_request",
+                    template_vars={"clinic": clinic.name, "link": clinic.review_link or ""},
+                )
+            elif job.kind == "treatment_followup":
+                await _send_job_message(
+                    session, clinic, job,
+                    f"نتمنى تكون بخير بعد {appt.service_name or 'زيارتك'}. "
+                    "لو محتاج نراجع خطة العلاج مع الدكتور، رد علينا.",
+                    template_name="treatment_followup",
+                    template_vars={"service": appt.service_name or "زيارتك"},
+                )
+            job.status = "done"
+            job.last_error = None
+            done += 1
+        except Exception as exc:  # noqa: BLE001 — one job must not stop the batch
+            job.last_error = str(exc)[:200]
+            if attempts < MAX_JOB_ATTEMPTS:
+                minutes = JOB_RETRY_DELAYS_MIN[min(max(attempts, 1) - 1, len(JOB_RETRY_DELAYS_MIN) - 1)]
+                job.status = "pending"
+                job.run_at = datetime.now(UTC) + timedelta(minutes=minutes)
+                retried += 1
+            else:
+                job.status = "failed"
+                failed += 1
+        await session.flush()
+    await session.commit()
+    return {"total": len(jobs), "done": done, "failed": failed,
+            "skipped": skipped, "retried": retried}
+
+
+@router.post("/jobs/run-now")
+async def run_due_jobs(
+    clinic_id: str | None = None, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """Manual 'run jobs' button (dashboard ``runDueJobs``), own clinic."""
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    return await run_due_jobs_for_clinic(session, clinic)
+
+
+class JobsRunRequest(BaseModel):
+    clinic_id: str | None = None
+    tenant_id: str | None = None
+
+
+@router.post("/jobs/run")
+async def run_jobs_cron(
+    request: Request, body: JobsRunRequest | None = None,
+    session: AsyncSession = Depends(_get_session),
+):
+    """External-cron entry point (audit P0-3). No Bearer token — the
+    shared secret ``JOBS_RUN_SECRET`` in the ``x-jobs-secret`` header is
+    the only credential. Unset secret → 503; wrong secret → 401.
+    Runs due jobs for every clinic (max 100 per call), or one clinic
+    when ``clinic_id`` / ``tenant_id`` is given. One clinic failing
+    never stops the rest."""
+    expected = get_settings().jobs_run_secret
+    if not expected:
+        raise HTTPException(status_code=503, detail="JOBS_RUN_SECRET is not configured")
+    provided = (request.headers.get("x-jobs-secret") or "") if request else ""
+    if not hmac.compare_digest(provided.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="unauthorized")
+    if body and body.clinic_id:
+        cid = _parse_uuid(body.clinic_id)
+        clinic = (await session.execute(select(Clinic).where(Clinic.id == cid))).scalar_one_or_none() if cid else None
+        clinics = [clinic] if clinic else []
+    elif body and body.tenant_id:
+        tid = _parse_uuid(body.tenant_id)
+        clinics = []
+        if tid:
+            one = await _load_clinic(session, tid)
+            clinics = [one] if one else []
+    else:
+        clinics = (await session.execute(
+            select(Clinic).order_by(Clinic.created_at.desc()).limit(100))).scalars().all()
+    results = []
+    for clinic in clinics:
+        try:
+            summary = await run_due_jobs_for_clinic(session, clinic)
+            results.append({"clinic_id": str(clinic.id), **summary})
+        except Exception as exc:  # noqa: BLE001 — per-clinic isolation
+            results.append({"clinic_id": str(clinic.id), "error": str(exc)[:200]})
+    return {"ok": True, "clinics": len(results), "results": results}
+
+
+# ------------------------------------------------------------------- waitlist
+
+@router.get("/waitlist")
+async def list_waitlist(
+    status: str | None = None, limit: int = 50, clinic_id: str | None = None,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    stmt = select(WaitlistEntry).where(
+        WaitlistEntry.tenant_id == clinic.tenant_id,
+        WaitlistEntry.clinic_id == clinic.id,
+    ).order_by(WaitlistEntry.created_at).limit(min(max(limit, 1), 200))
+    if status:
+        stmt = stmt.where(WaitlistEntry.status == status)
+    rows = (await session.execute(stmt)).scalars().all()
+    return {"entries": [
+        {"id": str(e.id), "clinic_id": str(e.clinic_id),
+         "patient_phone": e.patient_phone, "patient_name": e.patient_name,
+         "service_id": _s(e.service_id), "doctor_id": _s(e.doctor_id),
+         "preferred_date": _s(e.preferred_date), "status": e.status,
+         "created_at": _s(e.created_at)}
+        for e in rows
+    ]}
+
+
+class WaitlistCreateRequest(BaseModel):
+    patient_phone: str = Field(min_length=3, max_length=31)
+    patient_name: str | None = None
+    service_id: str | None = None
+    doctor_id: str | None = None
+    preferred_date: str | None = None
+
+
+@router.post("/waitlist", status_code=201)
+async def create_waitlist_entry(
+    body: WaitlistCreateRequest, clinic_id: str | None = None,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    preferred = None
+    if body.preferred_date:
+        try:
+            preferred = datetime.fromisoformat(body.preferred_date).date()
+        except ValueError:
+            raise HTTPException(status_code=422, detail="preferred_date must be YYYY-MM-DD")
+    entry = WaitlistEntry(
+        tenant_id=clinic.tenant_id, clinic_id=clinic.id,
+        patient_phone=body.patient_phone, patient_name=body.patient_name,
+        service_id=_parse_uuid(body.service_id), doctor_id=_parse_uuid(body.doctor_id),
+        preferred_date=preferred, status="waiting",
+    )
+    session.add(entry)
+    await session.commit()
+    return {"id": str(entry.id), "patient_phone": entry.patient_phone, "status": "waiting"}
+
+
+@router.patch("/waitlist/{entry_id}")
+async def update_waitlist_entry(entry_id: str, body: dict, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
+    if body.get("status") not in ("waiting", "offered", "booked", "cancelled"):
+        raise HTTPException(status_code=422, detail="invalid status")
+    eid = _parse_uuid(entry_id)
+    entry = (await session.execute(select(WaitlistEntry).where(WaitlistEntry.id == eid))).scalar_one_or_none() if eid else None
+    if entry is None or (not auth.is_admin and entry.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="waitlist entry not found")
+    entry.status = body["status"]
+    await session.commit()
+    return {"id": str(entry.id), "status": entry.status}

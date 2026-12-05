@@ -1,14 +1,13 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
 import { ArrowLeft, Play, ShieldCheck, Loader2 } from "lucide-react";
 import PageHeader from "@/components/app/PageHeader";
 import StatCard from "@/components/app/StatCard";
 import { useClinic } from "@/components/app/ClinicContext";
 import { useLang } from "@/lib/i18n";
-import { getReports } from "@/lib/server/reports";
-import { listAppointments, runDueJobs } from "@/lib/server/agent";
+import { getReports } from "@/lib/api";
+import { listAppointments, runDueJobs } from "@/lib/api";
 import { MODULE_MAP, MODULE_LABELS_EN, STATUS_LABELS, STATUS_LABELS_EN } from "@/lib/catalog";
 import { dateStr, timeLabel } from "@/lib/core/time";
 
@@ -19,9 +18,9 @@ export const Route = createFileRoute("/_authed/dashboard")({
 function DashboardPage() {
   const { clinic, canManage } = useClinic();
   const { lang, t } = useLang();
-  const fetchReports = useServerFn(getReports);
-  const fetchAppointments = useServerFn(listAppointments);
-  const runJobs = useServerFn(runDueJobs);
+  const fetchReports = getReports;
+  const fetchAppointments = listAppointments;
+  const runJobs = runDueJobs;
   const qc = useQueryClient();
   const today = dateStr();
 

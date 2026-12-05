@@ -81,6 +81,28 @@ class Clinic(TenantMixin, TimestampMixin, Base):
     # Policy texts: {"cancellation": "...", "no_show": "...", ...}.
     policies: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     status: Mapped[str] = mapped_column(String(15), nullable=False, default="active")
+    # --- dashboard settings (Base44 Clinic fields ported, P0-6) ---------
+    # WhatsApp routing only: the phone-number id + display name. The
+    # access TOKEN is never stored here (or returned by any endpoint) —
+    # it lives in the channel Integration credentials / env secrets.
+    whatsapp_phone_number_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    whatsapp_display: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    booking_link_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    review_link: Mapped[str | None] = mapped_column(Text, nullable=True)
+    retention_days: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
+    group_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    size: Mapped[str] = mapped_column(String(15), nullable=False, default="solo")
+    plan: Mapped[str] = mapped_column(String(15), nullable=False, default="standard")
+    slug: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Enabled dashboard modules (registry ids, e.g. reminders/waitlist)
+    # and per-module settings, e.g. {"live_booking": {"slot_minutes": 30}}.
+    modules: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    module_settings: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    # Agent usage limits, e.g. {"max_bot_msgs_per_conversation_per_day":
+    # 40, "llm_daily_budget_usd": 3} — the dashboard's LLM budget guardrail.
+    limits: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    sheet_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    storage_adapter: Mapped[str] = mapped_column(String(31), nullable=False, default="embedded")
 
 
 class ClinicService(TenantMixin, TimestampMixin, Base):
@@ -289,3 +311,31 @@ class ClinicAgentJob(AppendOnlyCreatedAtMixin, TenantMixin, Base):
     run_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     status: Mapped[str] = mapped_column(String(31), nullable=False, default="pending")
     payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    # Retry bookkeeping (dashboard jobs.server.js parity: 3 attempts, then
+    # failed; backoff 5m → 30m → 2h). ``attempts`` counts runs, not enqueues.
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class LlmUsage(TenantMixin, AppendOnlyCreatedAtMixin, Base):
+    """One LLM usage record (dashboard ``LlmUsage`` entity).
+
+    The dashboard's daily-spend guardrail and reports read today's rows
+    for the clinic (``spend_today`` = SUM(cost_usd) WHERE date = today).
+    ``cost_usd`` is an estimate from the token counts (same 6e-7/token
+    factor the dashboard's orchestrator used for characters); it is a
+    budget signal, not a provider invoice.
+    """
+
+    __tablename__ = "llm_usage"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    clinic_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("clinics.id", ondelete="CASCADE"), nullable=True
+    )
+    date: Mapped[str] = mapped_column(String(10), nullable=False)  # YYYY-MM-DD
+    purpose: Mapped[str] = mapped_column(String(63), nullable=False, default="chat")
+    model: Mapped[str | None] = mapped_column(String(127), nullable=True)
+    tokens_in: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    tokens_out: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cost_usd: Mapped[float] = mapped_column(Numeric(14, 6), nullable=False, default=0)

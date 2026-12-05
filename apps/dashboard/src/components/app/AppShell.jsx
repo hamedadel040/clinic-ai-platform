@@ -16,7 +16,7 @@ import {
   PanelLeftOpen,
 } from "lucide-react";
 import ProfileMenu from "@/components/app/ProfileMenu";
-import { useAuth } from "@/lib/AuthContext";
+import { useAuth } from "@/lib/auth";
 import { useClinic } from "@/components/app/ClinicContext";
 import { useLang } from "@/lib/i18n";
 import { PACKAGE_MAP } from "@/lib/catalog";

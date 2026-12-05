@@ -1,12 +1,11 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
 import { Check, X, UserX, CheckCheck, Loader2 } from "lucide-react";
 import PageHeader from "@/components/app/PageHeader";
 import { useClinic } from "@/components/app/ClinicContext";
-import { listAppointments, setAppointmentStatus } from "@/lib/server/agent";
+import { listAppointments, setAppointmentStatus } from "@/lib/api";
 import { STATUS_LABELS } from "@/lib/catalog";
 import { dateStr, timeLabel } from "@/lib/core/time";
 
@@ -24,8 +23,8 @@ const ACTIONS = [
 function AppointmentsPage() {
   const { clinic } = useClinic();
   const [date, setDate] = useState(dateStr());
-  const fetchAppointments = useServerFn(listAppointments);
-  const setStatus = useServerFn(setAppointmentStatus);
+  const fetchAppointments = listAppointments;
+  const setStatus = setAppointmentStatus;
   const qc = useQueryClient();
 
   const query = useQuery({

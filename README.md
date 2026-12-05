@@ -7,10 +7,13 @@ types/constants.
 ## Layout
 
 ```text
-apps/dashboard/      Base44 TanStack Start dashboard (React 19, JS)
+apps/dashboard/      Vite static SPA dashboard (React 19, JS)
                      — clinic dashboard, appointments, inbox, agent settings,
-                       simulator, WhatsApp webhook. 7 P0 fixes from the
-                       2026-12-05 audit applied (see apps/dashboard/P0-FIXES.md).
+                       simulator, WhatsApp settings. Decoupled from the old
+                       platform 2026-12-05 (see apps/dashboard/BASE44-REMOVAL.md);
+                       data layer reconciled against services/backend/API-CONTRACT.md.
+                       7 P0 fixes from the 2026-12-05 audit applied
+                       (see apps/dashboard/P0-FIXES.md).
 services/backend/    FastAPI backend — unified inbox module (verbatim copy from
                      repo 7ari9aa-bot/system-sales @ a6771372) plus a NEW
                      clinic agent kind ("clinic") ported from the store
@@ -27,12 +30,14 @@ packages/shared/     Shared constants: appointment statuses, channels,
 ```bash
 cd apps/dashboard
 npm ci
-npm run build        # -> dist/client + dist/server (Cloudflare Worker)
-npm run dev          # local dev via Base44: base44 dev
+npm run dev          # Vite dev server; VITE_API_URL selects the backend (defaults to live Railway)
+npm run build        # -> dist/ (static, served by Vercel)
 ```
 
-The dashboard is a Base44 app: `base44 login` once per machine,
-`base44 link` once per clone, `base44 deploy` to publish.
+The dashboard is a plain Vite SPA with no server code: it calls the
+backend REST API (`VITE_API_URL`, default
+`https://backend-production-b97c4a17.up.railway.app`). See
+`apps/dashboard/README.md`.
 
 ### Backend
 
@@ -52,10 +57,9 @@ endpoint answers 503 instead of pretending to answer. See
 
 ## Deploy targets
 
-- **Dashboard** — Vercel, from this repo, root `apps/dashboard`.
-  Note: the dashboard was built for Base44/Cloudflare Workers
-  (`dist/server` is a Worker). On Vercel it builds and serves the
-  static client; server functions need a Vercel adapter to run there.
+- **Dashboard** — Vercel, from this repo, root `apps/dashboard`
+  (project `clinic-ai-platform`). Plain `vite build` → static `dist/`;
+  no server functions, no adapter needed.
 - **Backend** — Railway, from this repo, root `services/backend`.
   Needs `DATABASE_URL` (Supabase Postgres) and the `LLM_*` env vars.
 - **Database** — Supabase Postgres, project `hamedadel040's Project`
@@ -67,12 +71,14 @@ endpoint answers 503 instead of pretending to answer. See
 
 No secrets are committed anywhere in this repo. WhatsApp/Meta tokens,
 LLM keys and database passwords come from the platform secret stores
-(Base44 secrets, Vercel env vars, Railway variables, Supabase dashboard).
+(Vercel env vars, Railway variables, Supabase dashboard).
 
 ## History
 
-Assembled 2026-12-05 from three verbatim copies: the Base44 clinic
-dashboard (`exotic-clinic-flow-mate`), the production inbox module and
-the store customer agent (both from `7ari9aa-bot/system-sales` @
-`a6771372`). Audit: `~/workspace/dashboard-review/AUDIT.md`.
+Assembled 2026-12-05 from three verbatim copies: the clinic dashboard
+(`exotic-clinic-flow-mate`), the production inbox module and the store
+customer agent (both from `7ari9aa-bot/system-sales` @ `a6771372`).
+Audit: `~/workspace/dashboard-review/AUDIT.md`.
 Clinic-agent plan: `~/workspace/dashboard-review/AGENT-CLINIC-PLAN.md`.
+Decoupled from the old hosting platform 2026-12-05 (Phases 1–2); the
+removal inventory is `apps/dashboard/BASE44-REMOVAL.md`.

@@ -4,7 +4,6 @@ import AppShell from "@/components/app/AppShell";
 import { ClinicProvider } from "@/components/app/ClinicContext";
 
 export const Route = createFileRoute("/_authed")({
-  ssr: false,
   beforeLoad: requireSignedIn,
   errorComponent: AuthGateError,
   component: AuthedLayout,
