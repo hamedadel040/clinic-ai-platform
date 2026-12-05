@@ -183,6 +183,9 @@ _DASHBOARD_COLUMNS: tuple[tuple[str, str, str], ...] = (
     # 005_llm_key_and_reschedule: reschedule idempotency key (the new
     # clinic_llm_keys table is created by create_all in init_db()).
     ("appointments", "reschedule_idempotency_key", "VARCHAR(128)"),
+    # 006_claude_model: the clinic's own model choice (NULL = platform
+    # default); see llm.MODEL_OPTIONS for the verified ids.
+    ("clinics", "llm_model", "VARCHAR(128)"),
 )
 
 

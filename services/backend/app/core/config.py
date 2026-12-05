@@ -44,6 +44,16 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_model: str = ""
     llm_timeout_seconds: float = 45.0
+    # --- Anthropic (direct Messages API) --------------------------------
+    # Direct Claude access: set ANTHROPIC_API_KEY and the agent can call
+    # api.anthropic.com directly for claude-* models. Empty = no direct
+    # Anthropic client; Claude models then go through the gateway
+    # (LLM_BASE_URL) like any other model — the Vercel AI Gateway
+    # serves them under their anthropic/ ids.
+    anthropic_api_key: str = ""
+    anthropic_base_url: str = "https://api.anthropic.com"
+    # Max output tokens per model call (Anthropic requires max_tokens).
+    llm_max_tokens: int = 4096
 
     # --- settings the copied inbox code reads ---------------------------
     media_scanner_configured: bool = False

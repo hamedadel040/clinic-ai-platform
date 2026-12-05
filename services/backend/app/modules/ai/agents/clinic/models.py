@@ -69,6 +69,11 @@ class Clinic(TenantMixin, TimestampMixin, Base):
     persona_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
     show_prices: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     handoff_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # The clinic's own model choice (PATCH /api/agent/config): a model id
+    # from llm.ALLOWED_MODEL_IDS, e.g. "anthropic/claude-sonnet-5.5".
+    # NULL = platform default (LLM_MODEL env var). A Claude id with no
+    # direct Anthropic key still works — it goes through the gateway.
+    llm_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # Booking-deposit rule, same authority semantics as the store's
     # deposit_policy: null = unpublished (not zero); only type "none" is an
     # explicit no-deposit decision. Shape: {"deposit_type","deposit_value",
