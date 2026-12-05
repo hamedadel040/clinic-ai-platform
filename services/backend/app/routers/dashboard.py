@@ -1426,15 +1426,14 @@ async def update_appointment(
         else:
             appt.status = new_status
             if new_status == "cancelled":
+                # Cancel EVERY pending job for the appointment first
+                # (confirmation, reminders, post-visit, review, treatment
+                # and no-show follow-ups) — the old code hard-deleted only
+                # the two reminders and left the rest to fire. Only then
+                # offer the freed slot to the waitlist, so the fresh
+                # waitlist_offer job is not cancelled with the rest.
+                await cancel_pending_jobs(session, appt.id)
                 await _offer_waitlist_on_cancel(session, clinic, appt)
-                await session.execute(
-                    sa_delete(ClinicAgentJob).where(
-                        ClinicAgentJob.tenant_id == appt.tenant_id,
-                        ClinicAgentJob.appointment_id == appt.id,
-                        ClinicAgentJob.status == "pending",
-                        ClinicAgentJob.kind.in_(("reminder_24h", "reminder_2h")),
-                    )
-                )
         await _audit(session, auth, action=f"appointment.{new_status}",
                      resource_type="appointment", resource_id=str(appt.id))
     # Doctor / service resolution first: the slot check below needs the
@@ -3007,6 +3006,8 @@ async def run_due_jobs_for_clinic(
     template, which this assembly does not automate). Unknown kinds are
     ``cancelled`` (``module_disabled``). A failed job is retried with
     backoff (5m → 30m → 2h) and only marked ``failed`` after 3 attempts.
+    A job whose appointment was cancelled is never sent — it is marked
+    ``cancelled`` (``appointment_cancelled``) instead.
     """
     from app.modules.ai.agents.clinic.jobs import (
         build_booking_confirmation,
@@ -3081,6 +3082,15 @@ async def run_due_jobs_for_clinic(
                 continue
             if appt is None:
                 raise ValueError("appointment not found for job")
+            if appt.status == "cancelled":
+                # Belt and braces for any job a cancel path missed: never
+                # message a patient about an appointment that no longer
+                # exists. (waitlist_offer is handled above — its job is
+                # *about* a cancelled appointment by design.)
+                job.status = "cancelled"
+                job.last_error = "appointment_cancelled"
+                skipped += 1
+                continue
             if job.kind == "booking_confirmation":
                 body = build_booking_confirmation(appt, clinic.name)
                 await _send_job_message(session, clinic, job, body)

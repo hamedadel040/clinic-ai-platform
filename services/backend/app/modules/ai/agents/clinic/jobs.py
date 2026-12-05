@@ -166,7 +166,8 @@ async def mark_no_show(
     clinic_id: uuid.UUID,
     appointment_id: uuid.UUID,
 ) -> Appointment | None:
-    """Flip an appointment to ``no_show`` and enqueue its follow-up.
+    """Flip an appointment to ``no_show``, cancel its stale confirmation
+    and reminders, and enqueue its follow-up.
 
     The caller is staff-side (or a worker that detected the miss) — the
     agent never decides a no-show itself.
@@ -192,6 +193,15 @@ async def mark_no_show(
     if clinic is None:
         return appt
     appt.status = "no_show"
+    # The patient did not come: the confirmation and the 24h/2h reminders
+    # for the missed slot are stale — cancel them before arming the
+    # no-show follow-up, or the patient gets reminded about a visit
+    # they already missed.
+    await cancel_pending_jobs(
+        session,
+        appointment_id,
+        kinds=("reminder_24h", "reminder_2h", "booking_confirmation"),
+    )
     ctx = ToolContext(
         session=session,
         tenant_id=tenant_id,
