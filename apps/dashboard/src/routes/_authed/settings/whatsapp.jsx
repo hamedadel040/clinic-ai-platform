@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useEffect, useState } from "react";
 import useClinicForm from "@/components/app/settings/useClinicForm";
 import { Field, SectionCard, SettingsHead, inputClass } from "@/components/app/settings/fields";
+import { API_URL } from "@/lib/api";
 
 export const Route = createFileRoute("/_authed/settings/whatsapp")({
   component: WhatsappSettings,
@@ -9,15 +9,6 @@ export const Route = createFileRoute("/_authed/settings/whatsapp")({
 
 function WhatsappSettings() {
   const { form, set, canManage, saving, save } = useClinicForm();
-  const [origin, setOrigin] = useState("");
-  // مسودة التوكن المحلية بس — لا تُرسَل للسيرفر أبدًا ولا تُحفَظ في سجل العيادة.
-  // تُستخدم لتوليد أمر الحفظ في أسرار Base44 ونسخه (P0-6).
-  const [tokenDraft, setTokenDraft] = useState("");
-  const [copied, setCopied] = useState(false);
-
-  useEffect(() => {
-    setOrigin(window.location.origin);
-  }, []);
 
   if (!form) return null;
 
@@ -27,22 +18,9 @@ function WhatsappSettings() {
       whatsapp_display: form.whatsapp_display || "",
     });
 
-  const copySaveCommand = async () => {
-    const token = tokenDraft.trim();
-    if (!token) return;
-    try {
-      await navigator.clipboard.writeText(
-        `base44 secrets set WHATSAPP_ACCESS_TOKEN ${token}`,
-      );
-      setCopied(true);
-      setTokenDraft("");
-      setTimeout(() => setCopied(false), 3000);
-    } catch {
-      // النسخ التلقائي فشل — الأمر ظاهر تحت الحقل للنسخ اليدوي
-    }
-  };
-
-  const webhookUrl = `${origin}/api/whatsapp/webhook`;
+  // The webhook lives on the backend now (Railway), not on this dashboard:
+  // POST /webhooks/whatsapp (see services/backend/API-CONTRACT.md).
+  const webhookUrl = `${API_URL}/webhooks/whatsapp`;
 
   return (
     <div>
@@ -66,31 +44,6 @@ function WhatsappSettings() {
                 placeholder="1234567890"
               />
             </Field>
-            <Field
-              label="Access Token"
-              hint="التوكن لا يُحفَظ في سجل العيادة أبدًا — مكانه أسرار Base44 باسم WHATSAPP_ACCESS_TOKEN. الصق التوكن هنا لتوليد أمر الحفظ، ثم نفّذه في التيرمينال (أو ضعه من لوحة Base44 ← Settings ← Secrets). التوكن لا يغادر متصفحك."
-            >
-              <input
-                type="password"
-                className={inputClass}
-                dir="ltr"
-                value={tokenDraft}
-                onChange={(e) => setTokenDraft(e.target.value)}
-                placeholder="EAAG…"
-                autoComplete="off"
-              />
-              <button
-                type="button"
-                className="mt-2 rounded-md border px-3 py-1.5 text-xs font-medium disabled:opacity-50"
-                disabled={!tokenDraft.trim()}
-                onClick={copySaveCommand}
-              >
-                {copied ? "اتنسخ ✓ — نفّذ الأمر في التيرمينال" : "نسخ أمر الحفظ إلى أسرار Base44"}
-              </button>
-              <div className="mt-2 break-all rounded bg-muted p-2 font-mono text-[10.5px]" dir="ltr">
-                base44 secrets set WHATSAPP_ACCESS_TOKEN &lt;token&gt;
-              </div>
-            </Field>
             <Field label="اسم العرض">
               <input
                 className={inputClass}
@@ -98,6 +51,10 @@ function WhatsappSettings() {
                 onChange={(e) => set("whatsapp_display", e.target.value)}
               />
             </Field>
+            <div className="rounded-lg bg-black/[0.02] px-3 py-2 text-[11.5px] leading-6 text-muted-foreground">
+              توكن الوصول (Access Token) لا يظهر هنا أبدًا ولا يُحفَظ في المتصفح ولا على سجل العيادة —
+              مكانه متغير بيئة على سيرفر الباكند باسم WHATSAPP_ACCESS_TOKEN، ويُقرأ في السيرفر فقط.
+            </div>
           </div>
         </SectionCard>
 
@@ -108,7 +65,7 @@ function WhatsappSettings() {
               {webhookUrl}
             </code>
             <div className="mt-2 text-[10.5px] leading-6 text-muted-foreground">
-              الأسرار المطلوبة في Settings → Secrets: <b>WHATSAPP_APP_SECRET</b> (للتحقق من التوقيع) و
+              الأسرار المطلوبة على سيرفر الباكند: <b>WHATSAPP_APP_SECRET</b> (للتحقق من التوقيع) و
               <b> WHATSAPP_VERIFY_TOKEN</b> (للتحقق من الويبهوك) و<b> WHATSAPP_ACCESS_TOKEN</b>{" "}
               (توكن الإرسال — يُقرأ في السيرفر فقط). من غيرهم الطلبات بترجع 503 أو الرسايل بتتسجل
               not_configured.

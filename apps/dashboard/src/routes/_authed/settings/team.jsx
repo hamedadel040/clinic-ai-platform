@@ -1,11 +1,10 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
 import { Loader2, UserPlus, Users } from "lucide-react";
 import { useClinic } from "@/components/app/ClinicContext";
-import { assignStaff, listStaff } from "@/lib/server/clinic";
+import { assignStaff, listStaff } from "@/lib/api";
 import { Field, SectionCard, SettingsHead, inputClass } from "@/components/app/settings/fields";
 
 export const Route = createFileRoute("/_authed/settings/team")({
@@ -14,8 +13,8 @@ export const Route = createFileRoute("/_authed/settings/team")({
 
 function TeamSettings() {
   const { isAdmin, clinics, clinic } = useClinic();
-  const fetchStaff = useServerFn(listStaff);
-  const assign = useServerFn(assignStaff);
+  const fetchStaff = listStaff;
+  const assign = assignStaff;
   const qc = useQueryClient();
 
   const [staff, setStaff] = useState({

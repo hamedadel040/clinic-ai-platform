@@ -1,7 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import { AlertTriangle, Lock } from "lucide-react";
 import { useState } from "react";
-import { base44 } from "@/api/base44Client";
+import { authApi } from "@/lib/api";
 import { AuthLayout } from "@/components/auth/AuthLayout";
 import { AuthError, SubmitButton } from "@/components/auth/parts";
 import { Input } from "@/components/ui/input";
@@ -25,7 +25,7 @@ export function ResetPasswordPage() {
     }
     setBusy(true);
     try {
-      await base44.auth.resetPassword({ resetToken: token, newPassword: password });
+      await authApi.resetPassword({ token, newPassword: password });
       window.location.href = "/login";
     } catch (err) {
       setError(err.message || "Failed to reset password");

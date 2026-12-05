@@ -1,6 +1,6 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import useClinicForm from "@/components/app/settings/useClinicForm";
-import { Field, SectionCard, SettingsHead, inputClass } from "@/components/app/settings/fields";
+import { SectionCard, SettingsHead } from "@/components/app/settings/fields";
 import { ADAPTERS, ADAPTER_MAP } from "@/lib/catalog";
 
 export const Route = createFileRoute("/_authed/settings/data")({
@@ -13,8 +13,13 @@ function DataSettings() {
 
   const adapter = form.storage_adapter || "embedded";
   const info = ADAPTER_MAP[adapter];
+  // A clinic created on the old platform may still have google_sheets
+  // stored — the backend keeps the value but has no Sheets adapter, so
+  // nothing reads or writes the sheet. Offer the switch, don't offer
+  // the (dead) choice. See the removal doc §5.
+  const isLegacySheets = adapter === "google_sheets";
 
-  const submit = () => save({ storage_adapter: adapter, sheet_id: form.sheet_id || "" });
+  const submit = () => save({ storage_adapter: adapter });
 
   return (
     <div>
@@ -25,6 +30,21 @@ function DataSettings() {
         pending={saving}
         canManage={canManage}
       />
+
+      {isLegacySheets && (
+        <div className="mb-3 rounded-xl border border-gold/30 bg-gold-soft px-4 py-3 text-[12px] leading-6 text-[hsl(30_60%_32%)]">
+          مصدر البيانات الحالي Google Sheets — والخيار ده اتلغى: الباكند ماعندهوش ربط Sheets، فمفيش أي
+          قراءة أو كتابة بتحصل من الشيت. اختار «قاعدة البيانات المدمجة» واحفظ عشان الحجوزات ترجع
+          تتسجّل.
+          <button
+            onClick={() => canManage && set("storage_adapter", "embedded")}
+            disabled={!canManage}
+            className="ms-2 rounded-full bg-brand px-3 py-1 text-[11.5px] text-primary-foreground disabled:opacity-50"
+          >
+            التحويل لقاعدة البيانات المدمجة
+          </button>
+        </div>
+      )}
 
       <div className="grid gap-3 lg:grid-cols-2">
         <SectionCard title="المصدر الحالي" className="lg:col-span-2">
@@ -62,26 +82,6 @@ function DataSettings() {
             .
           </p>
         </SectionCard>
-
-        {adapter === "google_sheets" && (
-          <SectionCard title="ربط Google Sheets" className="lg:col-span-2">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <Field label="Sheet ID" hint="من رابط الشيت: ‎/spreadsheets/d/«الجزء ده»/edit">
-                <input
-                  className={inputClass}
-                  dir="ltr"
-                  value={form.sheet_id || ""}
-                  onChange={(e) => set("sheet_id", e.target.value)}
-                  placeholder="1AbC…"
-                />
-              </Field>
-            </div>
-            <p className="mt-3 rounded-lg bg-gold-soft px-3 py-2 text-[11px] leading-6 text-[hsl(30_60%_32%)]">
-              Google Sheets ماعندهوش transactions ولا locks: الحجز الحي بيشغّل طابور كتابة واحد وإعادة قراءة بعد الحفظ،
-              ولو حصل تعارض يعتذر ويعرض بديل. الربط بيتطلب حساب جوجل مربوط بالمنصة.
-            </p>
-          </SectionCard>
-        )}
       </div>
     </div>
   );

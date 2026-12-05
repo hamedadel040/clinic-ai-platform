@@ -1,39 +1,56 @@
-# Base44 App — TanStack Start
+# Clinic AI Dashboard — استقبال
 
-A full-stack Base44 app: [TanStack Start](https://tanstack.com/start) (React 19, plain JavaScript) with file-based routes, server functions and server routes, server-rendered and hosted by Base44.
+Clinic dashboard (React 19, plain JavaScript): appointments, inbox, agent
+settings, simulator, reports and the platform page for a WhatsApp AI
+receptionist. A static Vite SPA — all data comes from our own FastAPI
+backend, never from the browser directly.
 
-## What is in the starter
+## Stack
 
-| Route | File |
-| --- | --- |
-| `/` | `src/routes/index.jsx` — a placeholder home page, replaced by the app's own |
+- **Dashboard (this app)**: Vite + React, client-side routing
+  (`@tanstack/react-router`), TanStack Query. Static build in `dist/`,
+  served by Vercel.
+- **Backend**: FastAPI on Railway —
+  `https://backend-production-b97c4a17.up.railway.app`. Its API contract is
+  `services/backend/API-CONTRACT.md` (the source of truth for every
+  endpoint this app calls).
+- **Database**: Supabase Postgres, owned by the backend.
 
 ## Run locally
 
 ```bash
 npm ci
-base44 login   # one-time per machine
-base44 link    # one-time per clone
-base44 dev     # local backend + app together
+cp .env.example .env   # optional: VITE_API_URL defaults to the live Railway backend
+npm run dev            # Vite dev server, http://localhost:5173
+npm run build          # static output in dist/
+npm run lint           # eslint . --quiet
 ```
 
-## Build and publish
+`VITE_API_URL` is the backend origin (public config, not a secret). Point
+it at `http://localhost:8000` to run against a local backend. No `.env`
+file is committed.
 
-```bash
-npm run build         # -> dist/client (assets) + dist/server (the Worker)
-base44 deploy         # or publish from the Base44 builder
-```
+## Deploy
 
-There is no `index.html`: the HTML document is rendered on the server from `src/routes/__root.jsx`. The build runs through the [Cloudflare Vite plugin](https://developers.cloudflare.com/workers/vite-plugin/), so dev and build both execute server code in `workerd`.
+Vercel project `clinic-ai-platform`, root directory `apps/dashboard`,
+framework preset Vite. It runs `npm ci && npm run build` and serves `dist/`
+statically. Set `VITE_API_URL` in the Vercel project env vars if the
+dashboard should point at anything other than the default Railway URL.
 
 ## How the pieces fit
 
-- **Pages** are files in `src/routes/`. A route's `loader` runs on the server for a document request and in the browser for a client navigation; `Route.useLoaderData()` gives the component the resolved data.
-- **Server functions** (in `src/lib/server-fns.js`, created with the first one) are RPCs created with `createServerFn`. `src/start.js` runs every one of them through `authMiddleware`, which sends the visitor's token along, so `context.getBase44()` returns a client acting as that visitor and entity access rules apply. `context.getBase44().asServiceRole` bypasses them, so use it only after authenticating the caller (`.middleware([requireUser])`) and checking they may access the records involved: server functions and server routes are public endpoints anyone can call with any input. See **Server Security** in `AGENTS.md`. Call it only in handlers that need Base44: it reads the platform headers, and a handler that never calls it works without them.
-- **Secrets** are read in server code with `import { secrets } from "base44:runtime"` → `secrets.get("NAME")`, inside a handler. Never `process.env`.
-- **Server routes** (`src/routes/api/*.js`) are raw HTTP endpoints for URLs something other than the app's own code requests (webhooks, downloads, feeds); the app's pages call server functions. `src/start.js` runs every request through `base44RequestMiddleware`, so their `server.handlers` receive the same `context.getBase44()` (`({ request, params, context }) => …`).
-- **Server-only code** lives in `*.server.js` files (TanStack refuses to bundle them for the browser).
-- **Auth** is resolved client-side after hydration (`useAuth()`); the server is anonymous on a document request, so give per-user pages `ssr: false`.
-- **Sign-in and gated pages** are not wired in the starter: `src/components/auth/` holds the pages (login, register, password reset, MCP consent) and a login gate for `src/routes/_authed/`, to add when the app needs them. See **Adding Authentication** in `AGENTS.md`.
-- **AI**: TanStack AI is installed and runs on the Base44 AI gateway, with no API key and usage billed to the app's AI credits. `gatewayModel(context.getBase44())` in `src/lib/ai.server.js` builds the adapter; `AGENTS.md` has a streaming chat example (a server function plus `useChat`).
-- **Caching**: the platform caches only what a route opts into via `headers()` (`Cache-Control: public, s-maxage=…`). Everything else is served fresh.
+- **Pages** are files in `src/routes/` (gated pages under
+  `src/routes/_authed/`). The route tree is hand-maintained in
+  `src/routeTree.js` — update it when a route file is added, renamed or
+  moved.
+- **Data layer**: `src/lib/api.js` — one export per backend call, plus
+  `apiFetch` (Bearer token from `localStorage`, JSON errors → `ApiError`
+  with `.status`). Auth lives in `src/lib/auth.jsx` (`useAuth()`), the
+  current clinic in `src/components/app/ClinicContext.jsx` (`useClinic()`).
+- **Auth**: email + password only (`POST /api/auth/login|register`,
+  `GET /api/auth/me`). No MFA, no Google sign-in — the backend has no
+  endpoints for them. The WhatsApp token never appears in this app; it
+  lives as a Railway env var on the backend.
+- **Docs**: `AGENTS.md` (working notes for agents), `BASE44-REMOVAL.md`
+  (decoupling inventory + reconciled endpoint map + open gaps),
+  `P0-FIXES.md` (2026-12-05 audit fixes and where they live now).

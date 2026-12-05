@@ -1,13 +1,12 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
-import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
 import { Loader2, Check, AlertTriangle, Lock } from "lucide-react";
 import PageHeader from "@/components/app/PageHeader";
 import ModuleIcon from "@/components/ModuleIcon";
 import { useClinic } from "@/components/app/ClinicContext";
-import { saveModules } from "@/lib/server/clinic";
+import { saveModules } from "@/lib/api";
 import {
   ADAPTER_MAP,
   MODULES,
@@ -23,7 +22,7 @@ export const Route = createFileRoute("/_authed/modules")({
 
 function ModulesPage() {
   const { clinic, isAdmin, refetch } = useClinic();
-  const save = useServerFn(saveModules);
+  const save = saveModules;
 
   const [plan, setPlan] = useState(clinic?.plan || "standard");
   const [selected, setSelected] = useState(clinic?.modules || []);
@@ -34,7 +33,7 @@ function ModulesPage() {
     setPlan(clinic.plan || "standard");
     setSelected(clinic.modules || []);
     setRefused([]);
-  }, [clinic?.id, clinic?.updated_date]);
+  }, [clinic?.id, clinic?.updated_at]);
 
   const adapter = clinic?.storage_adapter || "embedded";
 

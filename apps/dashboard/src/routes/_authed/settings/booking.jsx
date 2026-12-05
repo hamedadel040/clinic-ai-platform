@@ -11,12 +11,31 @@ function BookingSettings() {
   const { form, set, canManage, saving, save } = useClinicForm();
   if (!form) return null;
 
+  // The backend agent reads `weekday` (Python: Monday = 0) from
+  // working_hours; the editor's day picker is JS-indexed (Sunday = 0).
+  // Convert at the boundary so a saved "الأحد" is really Sunday.
+  const hoursForEditor = (form.working_hours || []).map((r) => ({
+    ...r,
+    day: r.weekday != null ? (r.weekday + 1) % 7 : (r.day ?? 0),
+  }));
+  const setHoursFromEditor = (rows) =>
+    set(
+      "working_hours",
+      rows.map((r) => ({ weekday: (Number(r.day ?? 0) + 6) % 7, open: r.open || "", close: r.close || "" })),
+    );
+
   const submit = () =>
     save({
-      services: form.services || [],
-      doctors: form.doctors || [],
+      // The backend replaces the whole list and 422s if any row has no
+      // name — drop blank rows the editor added instead of failing the save.
+      services: (form.services || []).filter((s) => String(s.name || "").trim()),
+      doctors: (form.doctors || []).filter((d) => String(d.name || "").trim()),
       branches: form.branches || [],
-      working_hours: form.working_hours || [],
+      working_hours: (form.working_hours || []).map((r) => ({
+        weekday: r.weekday != null ? r.weekday : (Number(r.day ?? 0) + 6) % 7,
+        open: r.open || "",
+        close: r.close || "",
+      })),
       booking_link_url: form.booking_link_url || "",
       review_link: form.review_link || "",
     });
@@ -58,8 +77,8 @@ function BookingSettings() {
 
         <SectionCard title="ساعات العمل">
           <ListEditor
-            items={form.working_hours || []}
-            onChange={(v) => set("working_hours", v)}
+            items={hoursForEditor}
+            onChange={setHoursFromEditor}
             fields={[
               { key: "day", type: "day" },
               { key: "open", type: "time" },

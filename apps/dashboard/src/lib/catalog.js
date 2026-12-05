@@ -187,22 +187,14 @@ export const ADAPTERS = [
       "patients.write",
     ],
   },
-  {
-    id: "google_sheets",
-    label: "Google Sheets",
-    note: "بدون transactions — طابور كتابة واحد وإعادة قراءة",
-    atomic: false,
-    capabilities: [
-      "services.read",
-      "doctors.read",
-      "appointments.query_by_date",
-      "appointments.create",
-      "appointments.update",
-      "patients.read",
-      "patients.write",
-    ],
-  },
 ];
+// Google Sheets was removed as a data-source choice in Phase 2
+// (2026-12-05): the backend has no Sheets endpoint — `storage_adapter:
+// google_sheets` is stored but inert (see API-CONTRACT.md §Gaps 5 and
+// the removal doc §5). The only adapter the dashboard offers is
+// `embedded`. A clinic whose stored adapter is still `google_sheets`
+// (from the old platform) sees a notice on the data settings page
+// asking it to switch to the embedded database.
 
 export const ADAPTER_MAP = Object.fromEntries(ADAPTERS.map((a) => [a.id, a]));
 

@@ -1,15 +1,14 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
 import { Loader2, Plus, Building2, ArrowLeft } from "lucide-react";
 import PageHeader from "@/components/app/PageHeader";
 import StatCard from "@/components/app/StatCard";
 import { useClinic } from "@/components/app/ClinicContext";
-import { createClinic } from "@/lib/server/clinic";
-import { getPlatformStats } from "@/lib/server/reports";
-import { PACKAGE_MAP } from "@/lib/catalog";
+import { createClinic, saveModules, updateClinic } from "@/lib/api";
+import { getPlatformStats } from "@/lib/api";
+import { PACKAGE_MAP, packageModules } from "@/lib/catalog";
 
 export const Route = createFileRoute("/_authed/platform")({
   component: PlatformPage,
@@ -20,8 +19,8 @@ const inputClass =
 
 function PlatformPage() {
   const { isAdmin, clinics, refetch } = useClinic();
-  const fetchStats = useServerFn(getPlatformStats);
-  const create = useServerFn(createClinic);
+  const fetchStats = getPlatformStats;
+  const create = createClinic;
   const qc = useQueryClient();
 
   const [form, setForm] = useState({ name: "", specialty: "dental", size: "solo", plan: "standard", groupName: "" });
@@ -33,7 +32,18 @@ function PlatformPage() {
   });
 
   const createMutation = useMutation({
-    mutationFn: () => create({ data: form }),
+    // POST /api/clinics only takes name/specialty — size and group_name
+    // are not settable at creation, and neither is the plan. Apply them
+    // with the follow-up calls so the form's choices actually take effect:
+    // PATCH for size/group_name, POST /modules for plan + package modules.
+    mutationFn: async () => {
+      const clinic = await create({ data: form });
+      await updateClinic({ data: { clinicId: clinic.id, patch: { size: form.size, group_name: form.groupName || "" } } });
+      await saveModules({
+        data: { clinicId: clinic.id, plan: form.plan, modules: packageModules(form.plan), storageAdapter: "embedded" },
+      });
+      return clinic;
+    },
     onSuccess: async () => {
       setForm({ name: "", specialty: "dental", size: "solo", plan: "standard", groupName: "" });
       await refetch();
@@ -170,7 +180,7 @@ function PlatformPage() {
                   <div className="font-mono text-[11px]">{log.action}</div>
                   <div className="text-[10.5px] text-muted-foreground">{log.details || "—"}</div>
                 </div>
-                <span className="shrink-0 text-[10px] text-muted-foreground">{String(log.created_date || "").slice(0, 16).replace("T", " ")}</span>
+                <span className="shrink-0 text-[10px] text-muted-foreground">{String(log.created_at || "").slice(0, 16).replace("T", " ")}</span>
               </li>
             ))}
             {(stats.data?.auditLogs || []).length === 0 && (
@@ -185,8 +195,11 @@ function PlatformPage() {
             {(stats.data?.webhookEvents || []).map((ev) => (
               <li key={ev.id} className="flex items-center justify-between gap-2 border-b border-black/5 pb-2 last:border-0">
                 <div className="min-w-0">
-                  <div className="truncate font-mono text-[10.5px]">{ev.wa_message_id}</div>
-                  <div className="truncate text-[10.5px] text-muted-foreground">{ev.preview || ev.error || "—"}</div>
+                  <div className="truncate font-mono text-[10.5px]">
+                    {ev.event_type}
+                    {ev.provider ? ` · ${ev.provider}` : ""}
+                  </div>
+                  <div className="truncate text-[10.5px] text-muted-foreground">{ev.preview || "—"}</div>
                 </div>
                 <span className="shrink-0 rounded-full bg-black/[0.04] px-2 py-0.5 text-[9.5px]">{ev.status}</span>
               </li>
