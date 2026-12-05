@@ -173,6 +173,25 @@ export const listAppointments = ({ data }) => {
 export const setAppointmentStatus = ({ data }) =>
   apiFetch(`/api/appointments/${data.id}`, { method: "PATCH", body: { status: data.status } });
 
+// POST /api/appointments/{id}/reschedule {starts_at, ends_at?, doctor_id?,
+// service_id?, idempotency_key?, notes?} -> <Appointment> (manager+).
+// Validates the new slot like the booking path: a past slot is 422, a
+// slot outside working hours or already taken is 409, an unknown
+// appointment is 404. A retry carrying the same idempotency_key returns
+// the already-moved row (200, no second move).
+export const rescheduleAppointment = ({ data }) =>
+  apiFetch(`/api/appointments/${data.id}/reschedule`, {
+    method: "POST",
+    body: {
+      starts_at: data.startsAt,
+      ends_at: data.endsAt,
+      doctor_id: data.doctorId,
+      service_id: data.serviceId,
+      idempotency_key: data.idempotencyKey,
+      notes: data.notes,
+    },
+  });
+
 // --- Inbox ------------------------------------------------------------------
 // GET /api/conversations?clinic_id= -> {conversations: [...]}.
 // Note: the contract has no `last_preview` — the list shows "—" until the
@@ -198,8 +217,8 @@ export const setBotPaused = ({ data }) =>
 // GET /api/agent/config?clinic_id= -> {clinic_id, agent_persona,
 // persona_prompt, greeting, dialect, response_language, show_prices,
 // handoff_enabled, limits, spend_today_usd, faq}. The LLM key itself is
-// NOT in this response (and no endpoint returns it): it lives as a
-// server env var (LLM_API_KEY) on the backend.
+// NOT in this response — it is set/read through the dedicated key
+// endpoints below (contract §Settings — LLM key).
 export const getAgentConfig = ({ data }) =>
   apiFetch(`/api/agent/config?clinic_id=${encodeURIComponent(data.clinicId)}`);
 
@@ -220,6 +239,32 @@ export const simulateMessage = ({ data }) =>
   apiFetch("/api/agent/simulate", {
     method: "POST",
     body: { phone: data.phone, text: data.text, name: data.name, clinic_id: data.clinicId },
+  });
+
+// --- Settings — LLM key (contract §Settings — LLM key) ----------------------
+// PUT /api/settings/llm-key {api_key, clinic_id?} -> {clinic_id,
+// configured: true, source: "clinic", hint: "••••" + last 4 chars,
+// updated_at}. The key is stored encrypted on the server; the full key
+// is never returned, never logged, never displayed — only the masked
+// hint ever comes back.
+// GET /api/settings/llm-key/status?clinic_id= -> {clinic_id, configured,
+// source: "clinic" | "environment" | "none", hint, updated_at}. `hint`
+// is the masked last 4 of the STORED key only (null when the effective
+// key comes from the environment — env secrets are never exposed).
+// DELETE /api/settings/llm-key?clinic_id= -> {ok: true, configured:
+// false}. Clears the stored key; the agent falls back to the env key.
+export const getLlmKeyStatus = ({ data }) =>
+  apiFetch(`/api/settings/llm-key/status${data?.clinicId ? `?clinic_id=${encodeURIComponent(data.clinicId)}` : ""}`);
+
+export const setLlmKey = ({ data }) =>
+  apiFetch("/api/settings/llm-key", {
+    method: "PUT",
+    body: { api_key: data.apiKey, clinic_id: data.clinicId },
+  });
+
+export const clearLlmKey = ({ data }) =>
+  apiFetch(`/api/settings/llm-key${data?.clinicId ? `?clinic_id=${encodeURIComponent(data.clinicId)}` : ""}`, {
+    method: "DELETE",
   });
 
 // POST /api/jobs/run-now?clinic_id= -> {total, done, failed, skipped, retried}.

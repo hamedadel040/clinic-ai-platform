@@ -26,6 +26,22 @@ export function isoAt(date, time) {
   return `${date}T${time.length === 5 ? `${time}:00` : time}${TZ_OFFSET}`;
 }
 
+// Split an ISO instant into the clinic-local [date, time] ("YYYY-MM-DD",
+// "HH:MM"). The backend serializes datetimes UTC-aware, so a raw slice
+// would read as UTC — three hours behind clinic time.
+export function localDateTime(iso) {
+  if (!iso) return ["", ""];
+  const s = new Date(new Date(iso).getTime() + SHIFT).toISOString();
+  return [s.slice(0, 10), s.slice(11, 16)];
+}
+
+// Shift an ISO instant by `minutes` and return it in clinic-local form
+// ("YYYY-MM-DDTHH:MM:SS+03:00").
+export function shiftIsoMinutes(iso, minutes) {
+  const ms = new Date(iso).getTime() + minutes * 60 * 1000;
+  return new Date(ms + SHIFT).toISOString().slice(0, 19) + TZ_OFFSET;
+}
+
 export function toMinutes(t) {
   const [h, m] = String(t || "00:00").split(":").map(Number);
   return h * 60 + (m || 0);

@@ -2,12 +2,24 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { Check, ChevronLeft, ChevronRight, Loader2, UserX, CheckCheck } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, CalendarClock, Loader2, UserX, X, CheckCheck } from "lucide-react";
 import PageHeader from "@/components/app/PageHeader";
 import { useClinic } from "@/components/app/ClinicContext";
-import { listAppointments, setAppointmentStatus } from "@/lib/api";
+import { listAppointments, rescheduleAppointment, setAppointmentStatus } from "@/lib/api";
+import { inputClass } from "@/components/app/settings/fields";
 import { STATUS_LABELS, STATUS_LABELS_EN } from "@/lib/catalog";
-import { DAY_NAMES, DAY_NAMES_EN, addDays, dateStr, timeLabel, weekdayOf } from "@/lib/core/time";
+import {
+  DAY_NAMES,
+  DAY_NAMES_EN,
+  addDays,
+  dateStr,
+  isoAt,
+  isPast,
+  localDateTime,
+  shiftIsoMinutes,
+  timeLabel,
+  weekdayOf,
+} from "@/lib/core/time";
 import { useLang } from "@/lib/i18n";
 
 export const Route = createFileRoute("/_authed/appointments")({
@@ -39,6 +51,109 @@ const STATUS_DOT = {
 };
 
 const VIEWS = ["month", "week", "day"];
+
+// Inline move-an-appointment form in the expanded day-panel row.
+// Submits POST /api/appointments/{id}/reschedule with a fresh
+// idempotency key per attempt; the new time is picked in clinic-local
+// time (isoAt) and the end keeps the original duration. Backend errors
+// are translated to plain language by status: 409 slot taken / outside
+// hours, 422 past slot, 404 appointment gone.
+function RescheduleForm({ appointment, clinic, onMoved }) {
+  const { t } = useLang();
+  const qc = useQueryClient();
+  const [initialDate, initialTime] = localDateTime(appointment.starts_at);
+  const [date, setDate] = useState(initialDate);
+  const [time, setTime] = useState(initialTime);
+  const [error, setError] = useState(null);
+
+  const mutation = useMutation({
+    mutationFn: () => {
+      const startsAt = isoAt(date, time);
+      let endsAt;
+      if (appointment.starts_at && appointment.ends_at) {
+        const durationMin =
+          (new Date(appointment.ends_at).getTime() - new Date(appointment.starts_at).getTime()) / 60000;
+        if (durationMin > 0) endsAt = shiftIsoMinutes(startsAt, durationMin);
+      }
+      return rescheduleAppointment({
+        data: {
+          id: appointment.id,
+          startsAt,
+          endsAt,
+          doctorId: appointment.doctor_id || undefined,
+          serviceId: appointment.service_id || undefined,
+          idempotencyKey:
+            typeof crypto !== "undefined" && crypto.randomUUID
+              ? crypto.randomUUID()
+              : `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        },
+      });
+    },
+    onSuccess: () => {
+      // Refresh the calendar grid (range query) and the selected day's
+      // panel, so the moved appointment shows at its new time.
+      qc.invalidateQueries({ queryKey: ["appointments-range", clinic.id] });
+      qc.invalidateQueries({ queryKey: ["appointments", clinic.id] });
+      qc.invalidateQueries({ queryKey: ["reports", clinic.id] });
+      toast.success(t("appt.rescheduled"));
+      onMoved();
+    },
+    onError: (e) => {
+      const status = e?.status;
+      if (status === 409) setError(t("appt.reschedule_slot_taken"));
+      else if (status === 422) setError(t("appt.reschedule_past"));
+      else if (status === 404) setError(t("appt.reschedule_not_found"));
+      else setError(e?.message || t("appt.reschedule_failed"));
+    },
+  });
+
+  const submit = () => {
+    if (!date || !time) return;
+    if (isPast(date, time)) {
+      setError(t("appt.reschedule_past"));
+      return;
+    }
+    setError(null);
+    mutation.mutate();
+  };
+
+  return (
+    <div className="mt-3 rounded-xl bg-muted/60 p-3">
+      <div className="text-[13px] font-medium">{t("appt.reschedule")}</div>
+      <div className="mt-2 flex flex-wrap items-end gap-2">
+        <label className="block">
+          <span className="mb-1 block text-[13px] text-muted-foreground">{t("appt.reschedule_date")}</span>
+          <input
+            type="date"
+            value={date}
+            onChange={(e) => setDate(e.target.value)}
+            disabled={mutation.isPending}
+            className={inputClass}
+          />
+        </label>
+        <label className="block">
+          <span className="mb-1 block text-[13px] text-muted-foreground">{t("appt.reschedule_time")}</span>
+          <input
+            type="time"
+            value={time}
+            onChange={(e) => setTime(e.target.value)}
+            disabled={mutation.isPending}
+            className={inputClass}
+          />
+        </label>
+        <button
+          onClick={submit}
+          disabled={mutation.isPending || !date || !time}
+          className="inline-flex items-center gap-1 rounded-full bg-brand px-3 py-2 text-[13px] font-medium text-primary-foreground disabled:opacity-50"
+        >
+          {mutation.isPending ? <Loader2 className="h-3 w-3 animate-spin" /> : <CalendarClock className="h-3 w-3" />}
+          {mutation.isPending ? t("appt.reschedule_moving") : t("appt.reschedule_btn")}
+        </button>
+      </div>
+      {error && <p className="mt-2 text-[13px] font-medium text-destructive">{error}</p>}
+    </div>
+  );
+}
 
 // "YYYY-MM-01" of the visible month.
 function shiftMonth(cursor, delta) {
@@ -124,6 +239,7 @@ function AppointmentsPage() {
   const mutation = useMutation({
     mutationFn: (payload) => setStatus({ data: { clinicId: clinic.id, ...payload } }),
     onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["appointments-range", clinic.id] });
       qc.invalidateQueries({ queryKey: ["appointments", clinic.id] });
       qc.invalidateQueries({ queryKey: ["reports", clinic.id] });
       toast.success(t("toast.appt_updated"));
@@ -214,6 +330,9 @@ function AppointmentsPage() {
                 </button>
               ))}
             </div>
+            {(a.status === "confirmed" || a.status === "requested") && a.starts_at && (
+              <RescheduleForm appointment={a} clinic={clinic} onMoved={() => setExpandedId(null)} />
+            )}
           </div>
         )}
       </li>
