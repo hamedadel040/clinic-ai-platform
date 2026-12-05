@@ -18,7 +18,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, Integer, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, DateTime, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -44,6 +44,16 @@ class WebhookEvent(TenantMixin, TimestampMixin, Base):
     """One provider webhook delivery and its processing state."""
 
     __tablename__ = "webhook_events"
+    # S10 replay guard: the (provider, external_event_id) pair is the
+    # identity of one signed delivery. Declared here so create_all builds
+    # it on fresh databases (and the SQLite test DB); migration 012
+    # creates the same-named unique index on existing databases.
+    __table_args__ = (
+        UniqueConstraint(
+            "provider", "external_event_id",
+            name="uq_webhook_events_provider_external",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     provider: Mapped[str] = mapped_column(String(63), nullable=False)
@@ -56,6 +66,14 @@ class WebhookEvent(TenantMixin, TimestampMixin, Base):
     # column was missing from the model/migration, so any failed webhook
     # event crashed its own quarantine path — the worker drain needs it.
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # S10 replay guard (see routers/webhooks.py _ingest_one): sha256 of the
+    # signed delivery bytes. NULL for rows written before this column
+    # existed; the unique index treats NULLs as distinct, so old rows never
+    # collide with each other or with a real digest.
+    external_event_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Whether the provider signature verified. Always True for stored rows:
+    # an invalid signature is refused before the insert ever runs.
+    signature_valid: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
 
 class IdempotencyKey(AppendOnlyCreatedAtMixin, Base):

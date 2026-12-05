@@ -386,6 +386,10 @@ async def _ingest_one(session, channel: str, adapter, payload: dict, digest: str
         logger.info("webhook.replay_ignored channel=%s digest=%s", channel, digest[:12])
         # Acknowledge: providers retry on non-2xx, and a retry is exactly what
         # a replay is. Reprocessing would double-write.
+        # Commit: the transport-health stamp above is the only pending write
+        # on this path, and the request session never commits on its own
+        # (get_db_session just closes it) — without this the stamp is lost.
+        await session.commit()
         return {"ok": True, "duplicate": True}
 
     # §22: the request path ENDS here. The long ingest block (parse → customer
@@ -404,4 +408,11 @@ async def _ingest_one(session, channel: str, adapter, payload: dict, digest: str
         tenant_id=tenant_id,
         payload={"webhook_event_id": str(inserted)},
     )
+    # The request session never commits on its own (get_db_session just
+    # closes it), so without this commit the ingress row and the outbox
+    # event above would roll back on return — the endpoint would answer
+    # {"ok": true, "queued": true} while persisting nothing, and the
+    # worker would never see the delivery. One commit covers both writes,
+    # which is the atomicity §22 relies on.
+    await session.commit()
     return {"ok": True, "queued": True}
