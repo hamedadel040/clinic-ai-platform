@@ -99,9 +99,14 @@ class Clinic(TenantMixin, TimestampMixin, Base):
     policies: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     status: Mapped[str] = mapped_column(String(15), nullable=False, default="active")
     # --- dashboard settings (Base44 Clinic fields ported, P0-6) ---------
-    # WhatsApp routing only: the phone-number id + display name. The
-    # access TOKEN is never stored here (or returned by any endpoint) —
-    # it lives in the channel Integration credentials / env secrets.
+    # WhatsApp routing AND the worker's send number (review-2 item 6):
+    # the phone-number id saved here is what the delivery worker sends
+    # from (``worker.whatsapp_connection_status``) — it is not display
+    # metadata the worker ignores. The access TOKEN is never stored
+    # here (or returned by any endpoint) — it lives in the channel
+    # Integration credentials / env secrets. If this number disagrees
+    # with the number those credentials carry, the channel reports
+    # ``number_mismatch`` and the worker sends nothing until they agree.
     whatsapp_phone_number_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     whatsapp_display: Mapped[str | None] = mapped_column(String(255), nullable=True)
     booking_link_url: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -43,7 +43,12 @@ Safety rules, all deliberate:
 * **No credentials, no send, no failure.** A tenant without WhatsApp
   credentials (no Integration row, no env fallback) keeps its rows
   ``queued`` and is reported as ``no_credentials``. A missing key must
-  never burn retries or mark a customer's reply failed.
+  never burn retries or mark a customer's reply failed. The number
+  the settings screen saved on the clinic is the send number
+  (``whatsapp_connection_status``); if it disagrees with the number
+  the connected credentials carry, the channel is a mismatch and
+  nothing is sent until the numbers agree — never silently from a
+  number the dashboard does not show.
 * **One message failing never stops the batch**, and a drain failure
   never fails the ``/api/jobs/run`` response that triggered it.
 """
@@ -134,32 +139,132 @@ def _retry_delay_seconds(attempts: int) -> int:
     return RETRY_DELAYS_SECONDS[index]
 
 
+async def whatsapp_connection_status(
+    session: AsyncSession, tenant_id: uuid.UUID
+) -> dict:
+    """One unified answer to "is WhatsApp connected for this tenant?".
+
+    The number the settings screen saves (``clinic.whatsapp_phone_number_id``)
+    is the source of truth for the SEND number: the worker sends from
+    that number when it is set, and falls back to the number carried by
+    the connected Integration row / env vars only when the screen has
+    none saved (legacy setups that connected before the screen existed).
+    The access token always comes from the Integration credentials or
+    the env vars — it is never stored on the clinic and never returned
+    by any endpoint.
+
+    ``connected`` is true only when a number AND a token are present
+    AND they agree: if the screen saves one number while the
+    Integration / env credentials carry a different one, the channel
+    is ``number_mismatch`` — the worker must not silently send from a
+    number the dashboard does not show, so it sends nothing until the
+    numbers agree. ``reason`` is one of ``connected`` / ``no_number`` /
+    ``no_token`` / ``number_mismatch``; no value here is a secret
+    (phone-number ids are routing data, already returned by
+    ``clinic_public``).
+    """
+    from app.modules.ai.agents.clinic.models import Clinic
+    from app.modules.platform.services.channel_access import channel_credentials_config
+
+    clinic = (
+        await session.execute(
+            select(Clinic)
+            .where(Clinic.tenant_id == tenant_id)
+            .order_by(Clinic.created_at)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    saved_number = (clinic.whatsapp_phone_number_id or "").strip() if clinic else ""
+    display_name = (clinic.whatsapp_display or "").strip() if clinic else ""
+
+    config = await channel_credentials_config(session, tenant_id, "whatsapp")
+    integration_number = str(config.get("phone_number_id") or "").strip() if config else ""
+    integration_token = str(config.get("access_token") or "").strip() if config else ""
+    settings = get_settings()
+    env_number = (settings.whatsapp_phone_number_id or "").strip()
+    env_token = (settings.whatsapp_access_token or "").strip()
+
+    credential_number = integration_number or env_number
+    if integration_token:
+        token_source = "integration"
+        token = integration_token
+    elif env_token:
+        token_source = "env"
+        token = env_token
+    else:
+        token_source = None
+        token = ""
+
+    if saved_number:
+        effective_number = saved_number
+        number_source = "clinic"
+    elif credential_number:
+        effective_number = credential_number
+        number_source = "integration" if integration_number else "env"
+    else:
+        effective_number = ""
+        number_source = None
+
+    mismatch = bool(saved_number and credential_number and saved_number != credential_number)
+    if mismatch:
+        reason = "number_mismatch"
+    elif not effective_number:
+        reason = "no_number"
+    elif not token:
+        reason = "no_token"
+    else:
+        reason = "connected"
+    return {
+        "connected": reason == "connected",
+        "reason": reason,
+        "phone_number_id": effective_number or None,
+        "saved_phone_number_id": saved_number or None,
+        "credential_phone_number_id": credential_number or None,
+        "token_source": token_source,
+        "number_source": number_source,
+        "display_name": display_name or None,
+    }
+
+
 async def resolve_whatsapp_credentials(
     session: AsyncSession, tenant_id: uuid.UUID
 ) -> ProviderCredentials | None:
     """The WhatsApp credentials for one tenant, or None.
 
-    Order: the tenant's connected WhatsApp Integration row first (the
-    platform path — seeded in the DB, never in code), then the
-    single-clinic env fallback (``WHATSAPP_PHONE_NUMBER_ID`` +
-    ``WHATSAPP_ACCESS_TOKEN``). Both halves of a source must be
-    present; a token without a number (or vice versa) is not a
-    credential.
+    One unified source (see ``whatsapp_connection_status``): the
+    number the settings screen saved on the clinic drives the send
+    (Integration / env number only when the screen saved none), the
+    token comes from the Integration row or the env vars, and a
+    mismatch between the saved number and the credential number is
+    NOT a credential — the worker sends nothing until they agree.
+    Both halves of a source must be present; a token without a number
+    (or vice versa) is not a credential.
     """
+    status = await whatsapp_connection_status(session, tenant_id)
+    if not status["connected"]:
+        if status["reason"] == "number_mismatch":
+            logger.warning(
+                "worker.whatsapp_number_mismatch tenant=%s saved=%s credential=%s",
+                tenant_id, status["saved_phone_number_id"],
+                status["credential_phone_number_id"],
+            )
+        return None
+    # The status answers the number question; the token itself is
+    # re-read here (Integration first, env second) and never leaves
+    # this function except inside the credentials object the adapter
+    # sends with — the status dict carries no token value.
     from app.modules.platform.services.channel_access import channel_credentials_config
 
     config = await channel_credentials_config(session, tenant_id, "whatsapp")
-    if config and config.get("phone_number_id") and config.get("access_token"):
-        return ProviderCredentials(config)
-    settings = get_settings()
-    if settings.whatsapp_phone_number_id and settings.whatsapp_access_token:
-        return ProviderCredentials(
-            {
-                "phone_number_id": settings.whatsapp_phone_number_id,
-                "access_token": settings.whatsapp_access_token,
-            }
-        )
-    return None
+    token = str((config or {}).get("access_token") or "").strip()
+    if not token:
+        token = (get_settings().whatsapp_access_token or "").strip()
+    return ProviderCredentials(
+        {
+            "phone_number_id": status["phone_number_id"],
+            "access_token": token,
+        }
+    )
 
 
 async def _customer_ref(
@@ -370,9 +475,18 @@ async def drain_outbound_whatsapp(
     credentials = await resolve_whatsapp_credentials(session, tenant_id)
     if credentials is None:
         # Nothing to send with. The rows stay queued — a missing key is
-        # a configuration state, not a per-message failure.
+        # a configuration state, not a per-message failure. The reason
+        # comes from the same unified status the settings screen shows
+        # (no number / no token / saved number disagrees with the
+        # connected credentials), so the worker never pretends a
+        # disconnected channel is connected.
+        status = await whatsapp_connection_status(session, tenant_id)
         result["skipped_no_credentials"] = True
-        logger.info("worker.no_credentials tenant=%s queued=%d", tenant_id, len(due))
+        result["connection_reason"] = status["reason"]
+        logger.info(
+            "worker.no_credentials tenant=%s queued=%d reason=%s",
+            tenant_id, len(due), status["reason"],
+        )
         return result
 
     owned_client = http_client is None
@@ -697,4 +811,5 @@ __all__ = [
     "drain_webhook_events",
     "resolve_whatsapp_credentials",
     "run_worker_cycle",
+    "whatsapp_connection_status",
 ]
