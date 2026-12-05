@@ -69,7 +69,17 @@ def get_engine():
     global _engine
     if _engine is None:
         url = get_settings().database_url or _default_database_url()
-        connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
+        # Postgres (e.g. Supabase) requires TLS. asyncpg takes an SSLContext
+        # via connect_args; keep the DATABASE_URL itself scheme-only
+        # (postgresql+asyncpg://...) so no duplicate ssl kwarg is passed.
+        if url.startswith("sqlite"):
+            connect_args = {"check_same_thread": False}
+        elif url.startswith("postgresql"):
+            import ssl
+
+            connect_args = {"ssl": ssl.create_default_context()}
+        else:
+            connect_args = {}
         _engine = create_async_engine(url, connect_args=connect_args)
     return _engine
 
