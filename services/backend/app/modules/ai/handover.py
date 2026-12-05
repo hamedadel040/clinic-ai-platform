@@ -220,8 +220,14 @@ async def build_handover_packet(
     phone = patient_phone or ""
     name = None
     if conversation is not None:
-        phone = patient_phone or str(conversation.customer_ref or "")
-        name = conversation.customer_name
+        # The Conversation row carries no identity columns — the
+        # patient's name/phone live on the Customer row it points to.
+        from app.modules.customers.models import Customer
+
+        customer = await session.get(Customer, conversation.customer_id)
+        if customer is not None:
+            phone = phone or customer.phone or ""
+            name = customer.name
     if phone:
         packet["patient"] = {"phone": phone, "name": name}
         patient = (

@@ -447,6 +447,52 @@ class TestHandoverPacket(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(packet["priority"], "high")
         self.assertEqual(packet["verification_status"], "phone_only")
 
+    async def test_packet_with_conversation_and_transcript(self):
+        # Regression: the Conversation row has no customer_ref /
+        # customer_name columns — the packet must read identity from
+        # the Customer row, and a conversation WITH messages must not
+        # break the build (live: the packet came back JSON null).
+        from app.modules.conversations.models import Conversation, Message
+        from app.modules.customers.models import Customer
+
+        customer = Customer(
+            tenant_id=TENANT_ID, name="أحمد محمد", phone=PATIENT_PHONE
+        )
+        self.session.add(customer)
+        await self.session.flush()
+        conversation = Conversation(
+            tenant_id=TENANT_ID,
+            customer_id=customer.id,
+            channel="whatsapp",
+            status="open",
+        )
+        self.session.add(conversation)
+        await self.session.flush()
+        self.session.add(
+            Message(
+                tenant_id=TENANT_ID,
+                conversation_id=conversation.id,
+                direction="inbound",
+                sender_type="customer",
+                body="ضرسي بيوجعني آخد إيه؟",
+            )
+        )
+        await self.session.commit()
+        packet = await build_handover_packet(
+            self.session,
+            TENANT_ID,
+            conversation_id=conversation.id,
+            reason="medical",
+            note="text:medical",
+            channel="whatsapp",
+            patient_phone=PATIENT_PHONE,
+        )
+        self.assertEqual(packet["patient"]["phone"], PATIENT_PHONE)
+        self.assertEqual(packet["patient"]["name"], "أحمد محمد")
+        self.assertEqual(len(packet["transcript"]), 1)
+        self.assertIn("ضرسي بيوجعني", packet["transcript"][0]["body"])
+        self.assertTrue(packet["window_open"])
+
     async def test_business_hours(self):
         # Seed hours are Mon-Sat 09:00-17:00 Riyadh. The check must not
         # crash on a missing clinic either.
