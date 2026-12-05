@@ -526,7 +526,11 @@ async def register(body: RegisterRequest, session: AsyncSession = Depends(_get_s
 
     One clinic per tenant (v1): registration provisions the tenant and
     its clinic in the same transaction, so a fresh account can use the
-    dashboard immediately. ``is_admin`` is never settable here.
+    dashboard immediately. ``is_admin`` is never settable here. The new
+    clinic is seeded with the default services catalog (see
+    ``_seed_default_catalog``) so the agent has something to quote and
+    book from day one; seeding happens once here, at creation — never
+    on login, and never over an existing catalog.
     """
     email = _normalize_email(body.email)
     existing = (
@@ -549,6 +553,8 @@ async def register(body: RegisterRequest, session: AsyncSession = Depends(_get_s
         specialty="dental", timezone="Asia/Riyadh", currency="SAR",
     )
     session.add(clinic)
+    await session.flush()
+    await _seed_default_catalog(session, tenant.id, clinic.id, "dental")
     await session.commit()
     token = _token_for(user, tenant.id, "owner")
     return {
@@ -691,6 +697,66 @@ class ClinicCreateRequest(BaseModel):
     currency: str = "SAR"
 
 
+# Default services catalog seeded for every newly created clinic, so the
+# agent has something to quote and book from day one. Single source of
+# truth for both provisioning paths: POST /api/clinics (admin) and
+# POST /api/auth/register both seed from here — keep them identical.
+# Prices are in the clinic currency (SAR for the v1 dental default),
+# durations in minutes. The owner can edit/delete these afterwards in
+# settings; seeding never touches an existing catalog.
+DEFAULT_CATALOG = {
+    "dental": {
+        "services": (
+            ("تنظيف وتلميع", 250, 30),
+            ("حشو تجميلي", 350, 30),
+            ("استشارة زراعة", 150, 30),
+        ),
+        "doctor": "د. شيرين العتيبي",
+    },
+    "derma": {
+        "services": (
+            ("استشارة جلدية", 200, 30),
+            ("جلسة ليزر", 600, 30),
+            ("تقشير كيميائي", 450, 30),
+        ),
+        "doctor": "د. لمى الحربي",
+    },
+}
+
+
+async def _seed_default_catalog(session, tenant_id, clinic_id, specialty):
+    """Seed the default services catalog (+ default doctor) for a new clinic.
+
+    Runs once, at clinic creation only. If the clinic already has
+    services (e.g. the owner edited the catalog in settings), this is a
+    no-op — seeding never overwrites anything, and never runs on login.
+    The default doctor is seeded alongside the services: a service with
+    no ``doctor_ids`` means "every active doctor", and with zero doctors
+    the agent could quote a price but never offer a booking slot.
+    """
+    already = (
+        await session.execute(
+            select(func.count())
+            .select_from(ClinicService)
+            .where(
+                ClinicService.tenant_id == tenant_id,
+                ClinicService.clinic_id == clinic_id,
+            )
+        )
+    ).scalar_one()
+    if already:
+        return
+    catalog = DEFAULT_CATALOG[specialty]
+    for name, price, duration in catalog["services"]:
+        session.add(ClinicService(
+            tenant_id=tenant_id, clinic_id=clinic_id, name=name,
+            price=price, duration_minutes=duration,
+        ))
+    session.add(Doctor(
+        tenant_id=tenant_id, clinic_id=clinic_id, name=catalog["doctor"],
+    ))
+
+
 @router.get("/clinics")
 async def list_clinics(auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
     """Admin: all clinics (50). Anyone else: just their own clinic."""
@@ -728,18 +794,7 @@ async def create_clinic(
     )
     session.add(clinic)
     await session.flush()
-    seeds = {
-        "dental": ([("تنظيف وتلميع", 250), ("حشو تجميلي", 350), ("استشارة زراعة", 150)],
-                   "د. شيرين العتيبي"),
-        "derma": ([("استشارة جلدية", 200), ("جلسة ليزر", 600), ("تقشير كيميائي", 450)],
-                  "د. لمى الحربي"),
-    }[body.specialty]
-    for name, price in seeds[0]:
-        session.add(ClinicService(
-            tenant_id=tenant.id, clinic_id=clinic.id, name=name,
-            price=price, duration_minutes=30,
-        ))
-    session.add(Doctor(tenant_id=tenant.id, clinic_id=clinic.id, name=seeds[1]))
+    await _seed_default_catalog(session, tenant.id, clinic.id, body.specialty)
     await _audit(session, auth, action="clinic.created", resource_type="clinic",
                  resource_id=str(clinic.id), details=f"{clinic.name} · {body.specialty}")
     await session.commit()

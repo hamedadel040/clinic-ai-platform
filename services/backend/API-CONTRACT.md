@@ -81,7 +81,15 @@ under `/api`. Base URL (production): `https://backend-production-b97c4a17.up.rai
 ### `POST /api/auth/register` — 201
 Request: `{email, password (≥8), full_name?, clinic_name?}`.
 Creates user + tenant + clinic (one clinic per tenant, v1) with the
-caller as `owner`, and signs in. Duplicate email → **409**.
+caller as `owner`, and signs in. Duplicate email → **409**. The new
+clinic (always `dental` in v1) is seeded with the default services
+catalog — تنظيف وتلميع 250, حشو تجميلي 350, استشارة زراعة 150 (SAR,
+30 min each) plus the default doctor — the same catalog `POST
+/api/clinics` seeds for a dental clinic (see §Clinics); the owner can
+edit/delete the seeded rows in settings. Seeding happens once, at
+creation: it never runs on login and never overwrites an existing
+catalog. Response shape is unchanged; `clinic.services` is now
+populated instead of empty.
 Response: `{access_token, token_type: "bearer", user: {id, email,
 full_name, role: "owner", is_admin: false}, tenant_id, clinic: <Clinic>}`.
 
