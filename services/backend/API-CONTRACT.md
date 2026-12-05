@@ -27,8 +27,9 @@ under `/api`. Base URL (production): `https://backend-production-b97c4a17.up.rai
 - **Roles**: `admin` (platform) · `owner` · `manager` · `reception`.
   `canManage` = admin, owner or manager. Appointment **status changes**,
   clinic/agent settings, and service/doctor edits require `canManage`
-  (dashboard audit rule P0-1). Staff assignment/role changes require
-  `admin`.
+  (dashboard audit rule P0-1). Staff assignment/role changes and
+  invitations require **owner or admin** (an owner manages only their
+  own clinic's team; a manager may not promote anyone).
 - **Errors**: `{detail, code?, details?}`. `401` unauthenticated ·
   `403` forbidden (incl. wrong tenant, manager-only, template-required
   staff reply) · `404` not found · `409` conflict (duplicate email /
@@ -53,7 +54,8 @@ under `/api`. Base URL (production): `https://backend-production-b97c4a17.up.rai
 | `updateClinic` | `PATCH /api/clinics/{id}` (+ `GET /api/clinics/{id}`) |
 | `saveModules` | `POST /api/clinics/{id}/modules` |
 | `createClinic` | `POST /api/clinics` (admin) |
-| `assignStaff` / `listStaff` | `POST /api/staff`, `GET /api/staff`, `PATCH /api/staff/{user_id}`, `DELETE /api/staff/{user_id}` |
+| `assignStaff` / `listStaff` | `POST /api/staff`, `GET /api/staff`, `PATCH /api/staff/{user_id}`, `DELETE /api/staff/{user_id}` (owner or admin) |
+| (new) staff invitations | `POST` / `GET /api/invitations`, `POST /api/invitations/{id}/resend`, `DELETE /api/invitations/{id}`, `GET /api/invitations/lookup?token=`, `POST /api/invitations/accept` |
 | `listAppointments` | `GET /api/appointments?date=` (day items + `requests`) |
 | `setAppointmentStatus` | `PATCH /api/appointments/{id}` `{status}` / `POST /api/appointments/{id}/cancel` |
 | (new) staff booking | `POST /api/appointments` |
@@ -100,10 +102,12 @@ Response: `{user, tenant_id, role, is_admin, can_manage, clinic: <Clinic|null>}`
 
 ### `POST /api/auth/forgot-password` — 200 (always `{ok: true}`)
 Request: `{email}`. Stores only the SHA-256 of a random reset token,
-expiry 1 h. **No mailer is wired in this assembly (no SMTP settings)**,
-so in production the token cannot reach the user yet: in `DEV_MODE`
-only, the response also carries `reset_token` (for local dev / tests).
-Adding an email sender is a documented gap (§Gaps).
+expiry 1 h. The mailer module exists (`app/core/mailer.py`, plain SMTP
+via `SMTP_HOST` + `DASHBOARD_URL`) and the invitation flow sends
+through it, but `forgot-password` is not wired to it yet (branch
+`sale-ready-mailer`): in production the token cannot reach the user
+yet — in `DEV_MODE` only, the response also carries `reset_token` (for
+local dev / tests). See §Gaps 1.
 
 ### `POST /api/auth/reset-password` — 200
 Request: `{token, new_password (≥8)}`. Invalid/expired token → **400**.
@@ -158,8 +162,15 @@ Request: `{patch: {<allow-listed scalars…>, services?: […],
 doctors?: […], faq?: [{q, a}]}}`. `services`/`doctors`/`faq` lists
 **replace** the clinic's rows. `whatsapp_token` in the patch → **422**.
 `specialty` must be `dental|derma`; `status` must be
-`active|paused|draft`. Writes an audit row (`clinic.updated`).
-Response: `<Clinic>`.
+`active|paused|draft`. A service row needs a name; its
+`duration_minutes` is stored (the agent computes the appointment end
+from it) and defaults to 30. A doctor row needs a name; its
+`working_hours` (`[{weekday 0–6 Mon=0, open, close}]`) and `days_off`
+(`["YYYY-MM-DD"]`) are stored with the doctor — the replace used to
+drop them. Malformed hours (weekday outside 0–6, `open`/`close` not
+`HH:MM`) or days off (not `YYYY-MM-DD`) are **422**. Clinic-level
+`working_hours` in the patch goes through the same validation. Writes
+an audit row (`clinic.updated`). Response: `<Clinic>`.
 
 ### `POST /api/clinics/{clinic_id}/modules` — Bearer, admin
 Request: `{modules: [known ids…], storage_adapter?, plan?}`. Known
@@ -199,7 +210,11 @@ Request: `{patient_phone, patient_name?, doctor_id?, doctor_name?,
 service_id?, service_name?, price?, starts_at?, ends_at?, status?,
 source?=staff, notes?, conversation_id?, preferred_time?}`.
 `service_id`/`doctor_id` must belong to the clinic (**422**).
-No `starts_at` forces `status=requested`. A confirmed slot overlapping
+No `starts_at` forces `status=requested`. When `ends_at` is omitted
+it is derived from the service's `duration_minutes` (30 by default) —
+the dashboard's manual booking form on the calendar page uses this
+endpoint (same endpoint as the agent's booking path; no second booking
+endpoint exists). A confirmed slot overlapping
 another confirmed appointment for the same doctor → **409**. A
 confirmed appointment enqueues its confirmation job (now) + 24 h / 2 h
 reminder jobs (future ones only). Response: `<Appointment>`.
@@ -261,15 +276,65 @@ staff_role: manager|reception, active, created_at}`.
 
 - `GET /api/staff?clinic_id=` — Bearer. Admin: all memberships (or one
   clinic's); anyone else: their own clinic's team.
-- `POST /api/staff` — Bearer, **admin**. `{email, clinic_id,
-  staff_role}`. The user must already be registered → unknown email is
-  **404** (`no registered account with this email — invite them
-  first`). Existing membership is updated, not duplicated. Response
-  `{ok: true}`.
-- `PATCH /api/staff/{user_id}?clinic_id=` — Bearer, **admin**.
-  `{staff_role}`. Response `{ok: true, user_id, staff_role}`.
-- `DELETE /api/staff/{user_id}?clinic_id=` — Bearer, **admin**.
-  Removes the membership (the user account stays). `{ok: true}`.
+- `POST /api/staff` — Bearer, **clinic owner or platform admin**.
+  `{email, clinic_id, staff_role}`. The user must already be registered
+  → unknown email is **404** (`no registered account with this email —
+  invite them first`). Existing membership is updated, not duplicated.
+  Response `{ok: true}`. An owner may only link to their own clinic
+  and only to `manager` / `reception` — `owner` is **422**, another
+  clinic's id is **403**. `is_admin` is a DB flag no endpoint here
+  touches, so no one can escalate to platform admin through this API.
+- `PATCH /api/staff/{user_id}?clinic_id=` — Bearer, **clinic owner or
+  platform admin**. `{staff_role}`. Response `{ok: true, user_id,
+  staff_role}`. An owner may only change their own clinic's staff:
+  changing another owner's role or their own membership is **403**
+  (only a platform admin may do that); another clinic's member is
+  **404**.
+- `DELETE /api/staff/{user_id}?clinic_id=` — Bearer, **clinic owner or
+  platform admin**. Removes the membership (the user account stays).
+  `{ok: true}`. Same owner guards as the role change (own membership
+  and other owners are **403** for an owner caller).
+
+## Staff invitations
+
+`<Invitation>`: `{id, email, staff_role: manager|reception, clinic_id,
+clinic_name, status: pending|accepted|expired, expires_at,
+accepted_at, created_at}`. One pending invitation per (tenant, email);
+re-inviting refreshes the token instead of duplicating. Only the
+token's SHA-256 hash is stored (`staff_invitations`, migration 008);
+a pending invitation expires after 7 days.
+
+- `GET /api/invitations?clinic_id=` — Bearer, **clinic owner or
+  platform admin**. Newest first. `{invitations: […]}`.
+- `POST /api/invitations` — 201 · Bearer, **clinic owner or platform
+  admin**. `{email, staff_role, clinic_id?}`. Creates (or refreshes)
+  the invitation and emails the invitee a link to
+  `{DASHBOARD_URL}/register?invite=<token>` — when the mailer is
+  configured (`SMTP_HOST` + `DASHBOARD_URL`, see `app/core/mailer.py`).
+  Response: the invitation + `{email_sent, mailer_configured}`. When
+  the mailer is NOT configured no email goes out and the response
+  carries `invite_url` instead, so the owner can share the link by
+  hand. Already a member → **409**; `owner` role → **422**.
+- `POST /api/invitations/{id}/resend` — Bearer, **clinic owner or
+  platform admin**. Refreshes the token + expiry and re-sends the
+  email (the old link stops working). Same response shape as create.
+  An accepted invitation is **409**.
+- `DELETE /api/invitations/{id}` — Bearer, **clinic owner or platform
+  admin**. Revokes the invitation (the link stops working; the
+  invitee's account, if any, is untouched). `{ok: true}`.
+- `GET /api/invitations/lookup?token=` — public (no auth; the token
+  is the secret). `{email, clinic_name, staff_role, expires_at}` —
+  what the register page shows before the invitee sets a password.
+  Unknown token → **404**; expired or already accepted → **400**.
+- `POST /api/invitations/accept` — public (no auth). `{token,
+  password (≥8), full_name?}`. The invitation's email is fixed. If
+  that email already has an account, the password must match it
+  (wrong password → **401**; the account is linked, not recreated);
+  otherwise the account is created. Either way the caller leaves
+  signed in (`{access_token, token_type, user, tenant_id}`) as a
+  member of the clinic with the invited role — never owner, never
+  platform admin. Invalid / expired / already-accepted token → **400**;
+  already a member → **409**.
 
 ## Conversations & messages
 
@@ -282,7 +347,10 @@ derives them: `patient_phone`/`patient_name` from the joined
 `<Conversation>`: `{id, clinic_id, patient_phone, patient_name,
 channel, status: open|waiting_customer|waiting_human|waiting_ai|
 paused|closed, state, bot_paused, unread_count, last_message_at,
-assignee_user_id, created_at, updated_at}`.
+last_preview, assignee_user_id, created_at, updated_at}`.
+`last_preview` is the latest message body (truncated to 120
+characters), `null` when the conversation has no messages — the inbox
+list shows it as the conversation preview.
 `<Message>`: `{id, conversation_id, direction: in|out, sender:
 patient|staff|bot|system, sender_type, body, channel, status,
 content_type, media_url, wa_message_id, created_at}`.
@@ -585,10 +653,25 @@ backfills the column idempotently at startup, same as 005):
 - `clinics`: `llm_model VARCHAR(128)` — the clinic's own model choice
   (NULL = platform default); see §Models — Claude.
 
+`migrations/008_staff_invitations.sql` (apply to Supabase; the app
+also creates the table at startup via `Base.metadata.create_all`,
+so a deploy without the migration still boots, but run the migration
+as the source of truth):
+
+- New table `staff_invitations` (`tenant_id`, `clinic_id`, `email`,
+  `role_code`, `token_hash` = SHA-256 only, `expires_at`,
+  `accepted_at`, `invited_by_user_id`, `created_at`, `updated_at`;
+  unique on `(tenant_id, email)`; index on `token_hash`).
+
 Config: `JOBS_RUN_SECRET` added to `app/core/config.py` and
 `.env.example` (empty = `/api/jobs/run` answers 503). `ANTHROPIC_API_KEY`,
 `ANTHROPIC_BASE_URL`, `LLM_MAX_TOKENS` also in `app/core/config.py`
-and `.env.example` (see §Models — Claude).
+and `.env.example` (see §Models — Claude). `SMTP_HOST`, `SMTP_PORT`,
+`SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_USE_TLS`, `SMTP_FROM`,
+`DASHBOARD_URL` also in `app/core/config.py` and `.env.example` (see
+§Staff invitations — empty host or URL = mailer disabled; invitations
+still work, the email just does not go out).
+
 
 ## Tests
 
@@ -609,7 +692,26 @@ range/per-day calendar queries, slot-taken 409 + past-slot 422 +
 outside-hours 409, idempotent retry, wrong-clinic 404, cancelled
 rejection, doctor change + unknown doctor 422).
 
-Full suite: **185 tests pass** (163 pre-existing + 22 new),
+`tests/test_sale_ready_dash_gaps.py` — 12 tests (sale-readiness
+Section 2: `last_preview` incl. truncation + empty thread, service
+`duration_minutes` + doctor `working_hours`/`days_off` round-trip
+through the clinic patch incl. 422s on malformed rows, manual booking
+deriving `ends_at` from the service duration + double-book 409, owner
+staff management incl. the 403 guards, invitations end to end
+without a mailer + with a fake SMTP server + accept with an existing
+account + expired token).
+
+Full suite (2026-12-05, isolated SQLite DB): **229 tests, 197 pass,
+1 failure + 31 errors — none of them in this branch's code.** The
+failure is the pre-existing `test_evals` case `clin-emergency-43`
+(also failing on main HEAD); the 31 errors are all in test files
+that belong to other in-flight work (`test_whatsapp_worker`,
+`test_db_ssl`, `test_file_storage`) or `setUpClass` blocks that
+reference settings that do not exist on main
+(`agent_service_token`, …). The 12 tests in this file plus the
+updated `test_dashboard_api` staff test pass. Do not quote the old
+"185 tests pass" claim — the suite was not green on main HEAD
+either (180 tests, 1 failure + 18 errors there).
 `python -m unittest discover -s tests`.
 
 `tests/test_claude_provider.py` — 21 tests (Anthropic message/tool
@@ -631,9 +733,12 @@ normalised to UTC (Postgres behaviour unchanged).
 
 1. **No email sender for password reset.** `forgot-password` stores
    the token but cannot deliver it (DEV_MODE returns it in the
-   response for local use only). Needs an SMTP/transactional-mail
-   provider + a reset URL pointing at the dashboard's
-   `/reset-password?token=`.
+    response for local use only). The mailer itself now exists
+    (`app/core/mailer.py`, plain SMTP via `SMTP_HOST` + `DASHBOARD_URL`)
+    and the staff-invitation flow already sends through it — only the
+    `forgot-password` wiring is still open, on branch
+    `sale-ready-mailer`. Needs the SMTP env vars set on Railway plus
+    that branch's one call site.
 2. **No outbox / webhook worker.** Outbound messages (staff replies,
    job reminders) are durably queued as outbox events and inbound
    WhatsApp is queued as `webhook.ingest`, but no worker drains

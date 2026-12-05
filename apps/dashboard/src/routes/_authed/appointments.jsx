@@ -2,10 +2,10 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import { Check, ChevronLeft, ChevronRight, CalendarClock, Loader2, UserX, X, CheckCheck } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, CalendarClock, Loader2, UserX, X, CheckCheck, Plus } from "lucide-react";
 import PageHeader from "@/components/app/PageHeader";
 import { useClinic } from "@/components/app/ClinicContext";
-import { listAppointments, rescheduleAppointment, setAppointmentStatus } from "@/lib/api";
+import { createAppointment, listAppointments, rescheduleAppointment, setAppointmentStatus } from "@/lib/api";
 import { inputClass } from "@/components/app/settings/fields";
 import { STATUS_LABELS, STATUS_LABELS_EN } from "@/lib/catalog";
 import {
@@ -158,6 +158,165 @@ function RescheduleForm({ appointment, clinic, onMoved }) {
   );
 }
 
+// Inline manual-booking form above the calendar. Submits the same
+// POST /api/appointments the agent's booking path uses — no second
+// endpoint: the start is picked in clinic-local time (isoAt), the end
+// is the service's duration_minutes (30 when the service has none),
+// and the server answers 409 when the slot is already taken and 422
+// for a bad value, both translated to plain language below.
+function NewAppointmentForm({ clinic, selected, onClose, onBooked }) {
+  const { t } = useLang();
+  const qc = useQueryClient();
+  const tz = clinic?.timezone || TZ;
+  const services = (clinic?.services || []).filter((s) => s.is_active !== false);
+  const doctors = (clinic?.doctors || []).filter((d) => d.is_active !== false);
+  const [phone, setPhone] = useState("");
+  const [name, setName] = useState("");
+  const [serviceId, setServiceId] = useState("");
+  const [doctorId, setDoctorId] = useState("");
+  const [date, setDate] = useState(selected);
+  const [time, setTime] = useState("");
+  const [error, setError] = useState(null);
+
+  const service = services.find((s) => s.id === serviceId) || null;
+  const duration = service?.duration_minutes || 30;
+
+  const mutation = useMutation({
+    mutationFn: () => {
+      const startsAt = isoAt(date, time, tz);
+      return createAppointment({
+        data: {
+          patientPhone: phone.trim(),
+          patientName: name.trim() || undefined,
+          serviceId: serviceId || undefined,
+          doctorId: doctorId || undefined,
+          startsAt,
+          endsAt: shiftIsoMinutes(startsAt, duration, tz),
+          status: "confirmed",
+        },
+      });
+    },
+    onSuccess: (appt) => {
+      qc.invalidateQueries({ queryKey: ["appointments-range", clinic.id] });
+      qc.invalidateQueries({ queryKey: ["appointments", clinic.id] });
+      qc.invalidateQueries({ queryKey: ["reports", clinic.id] });
+      toast.success(t("appt.booked"));
+      onBooked(appt);
+    },
+    onError: (e) => {
+      const status = e?.status;
+      if (status === 409) setError(t("appt.booking_slot_taken"));
+      else if (status === 422) setError(e?.message || t("appt.booking_failed"));
+      else setError(e?.message || t("appt.booking_failed"));
+    },
+  });
+
+  const submit = () => {
+    if (!phone.trim() || !date || !time) return;
+    if (isPast(date, time, new Date(), tz)) {
+      setError(t("appt.reschedule_past"));
+      return;
+    }
+    setError(null);
+    mutation.mutate();
+  };
+
+  return (
+    <section className="mb-3 rounded-2xl border border-border bg-card p-4">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="font-heading text-base font-semibold">{t("appt.new_booking_title")}</h2>
+        <button
+          onClick={onClose}
+          title={t("common.go_back")}
+          aria-label={t("common.go_back")}
+          className="grid h-8 w-8 place-items-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+      <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <label className="block">
+          <span className="mb-1 block text-[13px] text-muted-foreground">{t("appt.patient_phone")}</span>
+          <input
+            type="tel"
+            dir="ltr"
+            value={phone}
+            onChange={(e) => setPhone(e.target.value)}
+            placeholder="+9665…"
+            disabled={mutation.isPending}
+            className={inputClass}
+          />
+        </label>
+        <label className="block">
+          <span className="mb-1 block text-[13px] text-muted-foreground">{t("appt.patient_name")}</span>
+          <input
+            type="text"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            disabled={mutation.isPending}
+            className={inputClass}
+          />
+        </label>
+        <label className="block">
+          <span className="mb-1 block text-[13px] text-muted-foreground">{t("appt.service")}</span>
+          <select value={serviceId} onChange={(e) => setServiceId(e.target.value)} disabled={mutation.isPending} className={inputClass}>
+            <option value="">{t("appt.no_service")}</option>
+            {services.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+                {s.price ? ` — ${s.price} ${clinic?.currency || "SAR"}` : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="block">
+          <span className="mb-1 block text-[13px] text-muted-foreground">{t("appt.doctor")}</span>
+          <select value={doctorId} onChange={(e) => setDoctorId(e.target.value)} disabled={mutation.isPending} className={inputClass}>
+            <option value="">{t("appt.any_doctor")}</option>
+            {doctors.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="block">
+          <span className="mb-1 block text-[13px] text-muted-foreground">{t("appt.reschedule_date")}</span>
+          <input
+            type="date"
+            value={date}
+            onChange={(e) => setDate(e.target.value)}
+            disabled={mutation.isPending}
+            className={inputClass}
+          />
+        </label>
+        <label className="block">
+          <span className="mb-1 block text-[13px] text-muted-foreground">{t("appt.reschedule_time")}</span>
+          <input
+            type="time"
+            value={time}
+            onChange={(e) => setTime(e.target.value)}
+            disabled={mutation.isPending}
+            className={inputClass}
+          />
+        </label>
+      </div>
+      <p className="mt-2 text-[13px] text-muted-foreground">{t("appt.booking_duration", { n: duration })}</p>
+      {error && <p className="mt-2 text-[13px] font-medium text-destructive">{error}</p>}
+      <div className="mt-3">
+        <button
+          onClick={submit}
+          disabled={mutation.isPending || !phone.trim() || !date || !time}
+          className="inline-flex items-center gap-1.5 rounded-full bg-brand px-4 py-2 text-[15px] font-medium text-primary-foreground disabled:opacity-50"
+        >
+          {mutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+          {mutation.isPending ? t("appt.booking") : t("appt.book_btn")}
+        </button>
+      </div>
+    </section>
+  );
+}
+
 // "YYYY-MM-01" of the visible month.
 function shiftMonth(cursor, delta) {
   const [y, m] = cursor.split("-").map(Number);
@@ -196,6 +355,7 @@ function AppointmentsPage() {
   const [cursor, setCursor] = useState(`${today.slice(0, 7)}-01`);
   const [selected, setSelected] = useState(today);
   const [expandedId, setExpandedId] = useState(null);
+  const [bookingOpen, setBookingOpen] = useState(false);
 
   // Grid data: ONE range query for the visible month (or week) — the
   // backend serves `from_date`/`to_date` with a 500-row cap, so a whole
@@ -509,6 +669,13 @@ function AppointmentsPage() {
         subtitle={t("appt.subtitle")}
         actions={
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={() => setBookingOpen((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-full bg-brand px-4 py-2 text-[15px] font-medium text-primary-foreground"
+            >
+              <Plus className="h-4 w-4" />
+              {t("appt.new_booking")}
+            </button>
             <div className="flex rounded-full border border-border bg-card p-0.5">
               {VIEWS.map((v) => (
                 <button
@@ -549,6 +716,21 @@ function AppointmentsPage() {
           </div>
         }
       />
+
+      {bookingOpen && (
+        <NewAppointmentForm
+          clinic={clinic}
+          selected={selected}
+          onClose={() => setBookingOpen(false)}
+          onBooked={(appt) => {
+            setBookingOpen(false);
+            if (appt?.starts_at) {
+              const [day] = localDateTime(appt.starts_at, tz);
+              if (day) pickDay(day);
+            }
+          }}
+        />
+      )}
 
       <div className="mb-3 flex items-center justify-between gap-3">
         <h2 className="font-heading text-lg font-semibold">{title}</h2>

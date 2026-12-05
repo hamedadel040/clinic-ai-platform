@@ -55,6 +55,25 @@ class Settings(BaseSettings):
     # Max output tokens per model call (Anthropic requires max_tokens).
     llm_max_tokens: int = 4096
 
+    # --- staff-invitation / password-reset mailer (SMTP) ----------------
+    # Plain SMTP, stdlib only — see app/core/mailer.py. Empty SMTP_HOST
+    # (or empty DASHBOARD_URL) = mailer disabled: invitations are still
+    # created and listed, but no email is sent and the API says so
+    # (``mailer_configured: false`` + the invite link to share by hand).
+    # SMTP_FROM defaults to SMTP_USERNAME when empty. Shared with the
+    # password-reset mailer on branch sale-ready-mailer — this block is
+    # the same on both branches so they merge cleanly.
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_use_tls: bool = True
+    smtp_from: str = ""
+    # Public base URL of the dashboard (no trailing slash), e.g.
+    # https://clinic-ai-platform-seven.vercel.app — invitation emails
+    # link to {dashboard_url}/register?invite=<token>.
+    dashboard_url: str = ""
+
     # --- settings the copied inbox code reads ---------------------------
     media_scanner_configured: bool = False
     media_scanner_host: str = "127.0.0.1"

@@ -69,3 +69,32 @@ class TenantUser(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
+
+
+class StaffInvitation(TimestampMixin, Base):
+    """An emailed invitation to join a clinic's staff.
+
+    Created by a clinic owner / platform admin; the invitee accepts it on
+    the dashboard's ``/register?invite=<token>`` page, which creates (or
+    links) their account and adds the ``tenant_users`` membership with the
+    invited role (manager/reception — never owner, never platform admin).
+    Only the token's SHA-256 is stored, never the token; a pending
+    invitation expires after 7 days. One pending invitation per
+    (tenant, email): re-inviting refreshes the token instead of duplicating.
+    """
+
+    __tablename__ = "staff_invitations"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "email", name="uq_staff_invitation_tenant_email"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
+    clinic_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
+    email: Mapped[str] = mapped_column(String(255), nullable=False)
+    role_code: Mapped[str] = mapped_column(String(63), nullable=False, default="reception")
+    # SHA-256 of the one-time token (see app.core.security.hash_reset_token).
+    token_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    invited_by_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)

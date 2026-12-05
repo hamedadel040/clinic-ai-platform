@@ -55,10 +55,16 @@ function InboxPage() {
     if (!activeId && conversations.length) setActiveId(conversations[0].id);
   }, [conversations, activeId]);
 
+  // The open thread re-fetches on its own clock (every 5 s) — the
+  // conversation list already polls every 15 s, but the open thread
+  // had no refresh at all, so a patient's new message only appeared
+  // after switching conversations. 5 s keeps the thread live without
+  // hammering the server; sending a reply invalidates immediately.
   const thread = useQuery({
     queryKey: ["thread", activeId],
     queryFn: () => fetchThread({ data: { clinicId: clinic.id, conversationId: activeId } }),
     enabled: !!clinic?.id && !!activeId,
+    refetchInterval: 5000,
   });
 
   const sendMutation = useMutation({

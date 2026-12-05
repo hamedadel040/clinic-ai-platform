@@ -68,6 +68,7 @@ from app.core.audit import AuditLog
 from app.core.config import get_settings
 from app.core.db import SessionLocal
 from app.core.security import (
+    create_invitation_token,
     create_access_token,
     create_password_reset_token,
     decode_token,
@@ -92,7 +93,7 @@ from app.modules.conversations.policy import OutboundBlockedError
 from app.modules.conversations.service import ConversationService
 from app.modules.customers.models import Customer
 from app.modules.customers.service import CustomerService
-from app.modules.identity.models import Tenant, TenantUser, User
+from app.modules.identity.models import StaffInvitation, Tenant, TenantUser, User
 from app.modules.platform.models import WebhookEvent
 
 router = APIRouter(prefix="/api", tags=["dashboard"])
@@ -259,6 +260,26 @@ def _require_manage(auth: DashboardAuth) -> None:
 def _require_admin(auth: DashboardAuth) -> None:
     if not auth.is_admin:
         raise HTTPException(status_code=403, detail="platform admin only")
+
+def _require_owner_or_admin(auth: DashboardAuth) -> None:
+    """Staff management: the clinic OWNER runs their own team, not just
+    the platform admin. Managers and reception staff may not."""
+    if not auth.is_admin and auth.role_code != "owner":
+        raise HTTPException(status_code=403, detail="clinic owner or platform admin only")
+
+
+def _guard_staff_target(auth: DashboardAuth, row: TenantUser) -> None:
+    """An owner may manage their own staff — but never another owner
+    and never themselves (demoting or removing an owner, or removing
+    their own membership, would lock the clinic out). A platform admin
+    is not bound by this (they own no clinic of their own)."""
+    if auth.is_admin:
+        return
+    if row.user_id == auth.user.id:
+        raise HTTPException(status_code=403, detail="you cannot change your own membership")
+    if (row.role_code or "") == "owner":
+        raise HTTPException(status_code=403, detail="only a platform admin can change an owner's membership")
+
 
 
 async def _resolve_clinic(
@@ -766,6 +787,60 @@ _CLINIC_SCALARS = (
 class ClinicPatchRequest(BaseModel):
     patch: dict = Field(default_factory=dict)
 
+_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def _validate_working_hours(value) -> list:
+    """Normalize a doctor/clinic ``working_hours`` list.
+
+    Rows are ``{weekday, open, close}`` with ``weekday`` in Python
+    numbering (Monday = 0) — the same shape the agent's
+    ``_slot_within_hours`` reads. ``open``/``close`` are ``HH:MM`` or
+    empty (no hours that day). Anything else is a 422: a malformed
+    row must never silently become "no hours" and block bookings.
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise HTTPException(status_code=422, detail="working_hours must be a list")
+    out = []
+    for row in value:
+        if not isinstance(row, dict):
+            raise HTTPException(status_code=422, detail="working_hours rows must be objects")
+        weekday = row.get("weekday")
+        if isinstance(weekday, bool) or weekday is None:
+            raise HTTPException(status_code=422, detail="working_hours weekday must be 0-6 (Monday=0)")
+        try:
+            weekday = int(weekday)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="working_hours weekday must be 0-6 (Monday=0)") from None
+        if not 0 <= weekday <= 6:
+            raise HTTPException(status_code=422, detail="working_hours weekday must be 0-6 (Monday=0)")
+        open_at = str(row.get("open") or "")
+        close_at = str(row.get("close") or "")
+        if (open_at and not _TIME_RE.match(open_at)) or (close_at and not _TIME_RE.match(close_at)):
+            raise HTTPException(status_code=422, detail="working_hours open/close must be HH:MM")
+        out.append({"weekday": weekday, "open": open_at, "close": close_at})
+    return out
+
+
+def _validate_days_off(value) -> list:
+    """Normalize a doctor ``days_off`` list of ``YYYY-MM-DD`` dates."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise HTTPException(status_code=422, detail="days_off must be a list")
+    out = []
+    for item in value:
+        text = str(item or "").strip()
+        try:
+            datetime.strptime(text, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(status_code=422, detail="days_off entries must be YYYY-MM-DD dates") from None
+        out.append(text)
+    return out
+
+
 
 @router.patch("/clinics/{clinic_id}")
 async def update_clinic(
@@ -788,6 +863,10 @@ async def update_clinic(
         raise HTTPException(status_code=422, detail="specialty must be dental or derma")
     if patch.get("status") not in (None, "active", "paused", "draft"):
         raise HTTPException(status_code=422, detail="status must be active, paused or draft")
+    # Clinic-level working hours go through the same validation as the
+    # per-doctor rows (a malformed row must 422, not silently drop).
+    if "working_hours" in patch:
+        patch["working_hours"] = _validate_working_hours(patch.get("working_hours"))
     changed: list[str] = []
     for key in _CLINIC_SCALARS:
         if key in patch:
@@ -825,6 +904,11 @@ async def update_clinic(
             session.add(Doctor(
                 tenant_id=clinic.tenant_id, clinic_id=clinic.id,
                 name=str(item["name"]).strip(), title=item.get("title"),
+                # The replace used to drop these two fields, so hours and
+                # days off edited in settings never reached the database
+                # (and the agent kept booking from the clinic hours).
+                working_hours=_validate_working_hours(item.get("working_hours")),
+                days_off=_validate_days_off(item.get("days_off")),
                 specialty=item.get("specialty"),
                 is_active=bool(item.get("is_active", True)),
             ))
@@ -976,7 +1060,8 @@ async def create_doctor(clinic_id: str, body: DoctorRequest, auth: DashboardAuth
     row = Doctor(
         tenant_id=clinic.tenant_id, clinic_id=clinic.id, name=body.name,
         title=body.title, specialty=body.specialty,
-        working_hours=body.working_hours, days_off=body.days_off,
+        working_hours=_validate_working_hours(body.working_hours),
+        days_off=_validate_days_off(body.days_off),
         is_active=body.is_active,
     )
     session.add(row)
@@ -993,7 +1078,12 @@ async def update_doctor(doctor_id: str, body: dict, auth: DashboardAuth = Auth, 
         raise HTTPException(status_code=404, detail="doctor not found")
     for key in ("name", "title", "specialty", "working_hours", "days_off", "is_active"):
         if key in body:
-            setattr(row, key, body[key])
+            if key == "working_hours":
+                row.working_hours = _validate_working_hours(body[key])
+            elif key == "days_off":
+                row.days_off = _validate_days_off(body[key])
+            else:
+                setattr(row, key, body[key])
     await session.commit()
     return {"id": str(row.id), "name": row.name, "title": row.title, "is_active": row.is_active}
 
@@ -1503,10 +1593,14 @@ async def list_staff(
 
 @router.post("/staff")
 async def assign_staff(body: StaffAssignRequest, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
-    """Dashboard ``assignStaff`` (admin only): link an already-registered
-    user to a clinic with a role. Unknown email → 404 (the user must
-    register first); existing membership is updated, not duplicated."""
-    _require_admin(auth)
+    """Dashboard ``assignStaff`` (clinic owner or platform admin): link
+    an already-registered user to a clinic with a role. Unknown email →
+    404 (the user must register first — or be invited, see
+    ``POST /api/invitations``); existing membership is updated, not
+    duplicated. An owner may only link to their own clinic and only to
+    ``manager`` / ``reception`` — never ``owner``, never platform admin
+    (``is_admin`` is a DB flag no endpoint here touches)."""
+    _require_owner_or_admin(auth)
     email = _normalize_email(body.email)
     if body.staff_role not in STAFF_ROLES:
         raise HTTPException(status_code=422, detail="staff_role must be manager or reception")
@@ -1517,6 +1611,9 @@ async def assign_staff(body: StaffAssignRequest, auth: DashboardAuth = Auth, ses
     existing = (await session.execute(
         select(TenantUser).where(TenantUser.tenant_id == clinic.tenant_id, TenantUser.user_id == target.id)
     )).scalar_one_or_none()
+    if existing is not None and (existing.role_code or "") == "owner" and not auth.is_admin:
+        raise HTTPException(
+            status_code=403, detail="only a platform admin can change an owner's membership")
     if existing is not None:
         existing.role_code = body.staff_role
     else:
@@ -1532,8 +1629,10 @@ async def update_staff_role(
     user_id: str, body: dict, clinic_id: str | None = None,
     auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
 ):
-    """Change a member's role (admin only; manager may not promote)."""
-    _require_admin(auth)
+    """Change a member's role (clinic owner or platform admin; a manager
+    may not promote). An owner may only touch their own clinic's staff —
+    never another owner and never themselves (see ``_guard_staff_target``)."""
+    _require_owner_or_admin(auth)
     if body.get("staff_role") not in STAFF_ROLES:
         raise HTTPException(status_code=422, detail="staff_role must be manager or reception")
     uid = _parse_uuid(user_id)
@@ -1543,9 +1642,15 @@ async def update_staff_role(
     if clinic_id:
         clinic = await _resolve_clinic(session, auth, clinic_id)
         stmt = stmt.where(TenantUser.tenant_id == clinic.tenant_id)
+    elif not auth.is_admin:
+        # No clinic given: an owner is scoped to their own tenant only.
+        stmt = stmt.where(TenantUser.tenant_id == auth.tenant_id)
     row = (await session.execute(stmt)).scalar_one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail="staff member not found")
+    _guard_staff_target(auth, row)
+    await _audit(session, auth, action="staff.role_changed", resource_type="staff",
+                 resource_id=str(uid), details=body["staff_role"])
     row.role_code = body["staff_role"]
     await session.commit()
     return {"ok": True, "user_id": str(uid), "staff_role": row.role_code}
@@ -1553,8 +1658,10 @@ async def update_staff_role(
 
 @router.delete("/staff/{user_id}")
 async def remove_staff(user_id: str, clinic_id: str, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
-    """Remove a membership (admin only). The user account itself stays."""
-    _require_admin(auth)
+    """Remove a membership (clinic owner or platform admin). The user
+    account itself stays. An owner may only remove their own clinic's
+    staff — never another owner and never themselves."""
+    _require_owner_or_admin(auth)
     uid = _parse_uuid(user_id)
     clinic = await _resolve_clinic(session, auth, clinic_id)
     if uid is None:
@@ -1564,9 +1671,335 @@ async def remove_staff(user_id: str, clinic_id: str, auth: DashboardAuth = Auth,
     )).scalar_one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail="staff member not found")
+    _guard_staff_target(auth, row)
+    await _audit(session, auth, action="staff.removed", resource_type="staff",
+                 resource_id=str(uid))
     await session.delete(row)
     await session.commit()
     return {"ok": True}
+
+
+# ------------------------------------------------------------ invitations
+
+INVITE_TTL_DAYS = 7
+
+
+class InvitationCreateRequest(BaseModel):
+    email: str
+    staff_role: str = "reception"
+    clinic_id: str | None = None
+
+
+class InvitationAcceptRequest(BaseModel):
+    token: str
+    password: str = Field(min_length=8, max_length=128)
+    full_name: str | None = None
+
+
+def _invitation_out(inv: StaffInvitation, clinic_name: str | None = None) -> dict:
+    expires = inv.expires_at
+    if expires is not None and expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)  # SQLite returns naive
+    if inv.accepted_at is not None:
+        status = "accepted"
+    elif expires is not None and expires <= datetime.now(UTC):
+        status = "expired"
+    else:
+        status = "pending"
+    return {
+        "id": str(inv.id), "email": inv.email, "staff_role": inv.role_code,
+        "clinic_id": str(inv.clinic_id), "clinic_name": clinic_name,
+        "status": status, "expires_at": _s(inv.expires_at),
+        "accepted_at": _s(inv.accepted_at), "created_at": _s(inv.created_at),
+    }
+
+
+async def _send_invitation_email(clinic: Clinic, email: str, token: str, role: str) -> bool:
+    """Send the invitation email off the event loop (never raises).
+
+    Returns False when the mailer is not configured (no SMTP_HOST or
+    DASHBOARD_URL) or the send fails — the caller reports that
+    plainly instead of pretending the email went out.
+    """
+    import anyio
+
+    from app.core.mailer import mailer_configured, send_staff_invitation_email
+
+    settings = get_settings()
+    if not mailer_configured(settings):
+        return False
+    return await anyio.to_thread.run_sync(
+        send_staff_invitation_email, settings, email, token, clinic.name, role
+    )
+
+
+def _invitation_result(
+    inv: StaffInvitation, clinic: Clinic, token: str, email_sent: bool,
+) -> dict:
+    """The create/resend response: the invitation plus delivery truth.
+
+    When the email did NOT go out, the response carries the invite
+    link so the owner can share it by hand (WhatsApp, etc.) instead —
+    the invitation is still valid; only the delivery failed. The link
+    is never returned once the email was sent (the invitee has it).
+    """
+    out = _invitation_out(inv, clinic.name)
+    out["email_sent"] = email_sent
+    out["mailer_configured"] = bool(
+        get_settings().smtp_host and get_settings().dashboard_url
+    )
+    if not email_sent:
+        from app.core.mailer import build_invitation_link
+
+        out["invite_url"] = build_invitation_link(get_settings().dashboard_url, token)
+    return out
+
+
+@router.get("/invitations")
+async def list_invitations(
+    clinic_id: str | None = None, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """List the clinic's invitations (owner or platform admin), newest
+    first. ``status`` is computed: ``pending`` / ``accepted`` / ``expired``."""
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    rows = (
+        await session.execute(
+            select(StaffInvitation)
+            .where(
+                StaffInvitation.tenant_id == clinic.tenant_id,
+                StaffInvitation.clinic_id == clinic.id,
+            )
+            .order_by(StaffInvitation.created_at.desc())
+        )
+    ).scalars().all()
+    return {"invitations": [_invitation_out(r, clinic.name) for r in rows]}
+
+
+@router.post("/invitations", status_code=201)
+async def create_invitation(
+    body: InvitationCreateRequest, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """Invite a staff member by email (clinic owner or platform admin).
+
+    Creates (or refreshes) the invitation, then emails the invitee a
+    link to ``/register?invite=<token>`` — when the mailer is
+    configured (``SMTP_HOST`` + ``DASHBOARD_URL``). When it is not,
+    the invitation is still created and the response carries
+    ``email_sent: false`` + ``invite_url`` so the owner can share the
+    link by hand. Re-inviting the same address refreshes the token
+    (the old link stops working) instead of duplicating the row.
+    Inviting someone who is already a member is a 409.
+    """
+    _require_owner_or_admin(auth)
+    email = _normalize_email(body.email)
+    if body.staff_role not in STAFF_ROLES:
+        raise HTTPException(status_code=422, detail="staff_role must be manager or reception")
+    clinic = await _resolve_clinic(session, auth, body.clinic_id)
+    target = (
+        await session.execute(select(User).where(User.email == email))
+    ).scalar_one_or_none()
+    if target is not None:
+        member = (
+            await session.execute(
+                select(TenantUser).where(
+                    TenantUser.tenant_id == clinic.tenant_id,
+                    TenantUser.user_id == target.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if member is not None:
+            raise HTTPException(
+                status_code=409, detail="this email is already a member of the clinic")
+    token = create_invitation_token()
+    expires = datetime.now(UTC) + timedelta(days=INVITE_TTL_DAYS)
+    existing = (
+        await session.execute(
+            select(StaffInvitation).where(
+                StaffInvitation.tenant_id == clinic.tenant_id,
+                StaffInvitation.email == email,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        existing.token_hash = hash_reset_token(token)
+        existing.expires_at = expires
+        existing.accepted_at = None
+        existing.role_code = body.staff_role
+        existing.invited_by_user_id = auth.user.id
+        inv = existing
+    else:
+        inv = StaffInvitation(
+            tenant_id=clinic.tenant_id, clinic_id=clinic.id, email=email,
+            role_code=body.staff_role, token_hash=hash_reset_token(token),
+            expires_at=expires, invited_by_user_id=auth.user.id,
+        )
+        session.add(inv)
+    await session.flush()
+    email_sent = await _send_invitation_email(clinic, email, token, body.staff_role)
+    await _audit(session, auth, action="invitation.created", resource_type="invitation",
+                 resource_id=str(inv.id),
+                 details=f"{email} → {body.staff_role} · email_sent={email_sent}")
+    await session.commit()
+    return _invitation_result(inv, clinic, token, email_sent)
+
+
+@router.post("/invitations/{invitation_id}/resend")
+async def resend_invitation(
+    invitation_id: str, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """Refresh a pending invitation's token + expiry and re-send the
+    email (owner or platform admin). The old link stops working."""
+    _require_owner_or_admin(auth)
+    iid = _parse_uuid(invitation_id)
+    inv = (
+        await session.execute(select(StaffInvitation).where(StaffInvitation.id == iid))
+    ).scalar_one_or_none() if iid else None
+    if inv is None or (not auth.is_admin and inv.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="invitation not found")
+    if inv.accepted_at is not None:
+        raise HTTPException(status_code=409, detail="invitation already accepted")
+    clinic = (
+        await session.execute(select(Clinic).where(Clinic.id == inv.clinic_id))
+    ).scalar_one()
+    token = create_invitation_token()
+    inv.token_hash = hash_reset_token(token)
+    inv.expires_at = datetime.now(UTC) + timedelta(days=INVITE_TTL_DAYS)
+    await session.flush()
+    email_sent = await _send_invitation_email(clinic, inv.email, token, inv.role_code)
+    await _audit(session, auth, action="invitation.resent", resource_type="invitation",
+                 resource_id=str(inv.id), details=f"email_sent={email_sent}")
+    await session.commit()
+    return _invitation_result(inv, clinic, token, email_sent)
+
+
+@router.delete("/invitations/{invitation_id}")
+async def revoke_invitation(
+    invitation_id: str, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """Revoke (delete) an invitation (owner or platform admin). The link
+    stops working immediately; the invitee's account (if any) is untouched."""
+    _require_owner_or_admin(auth)
+    iid = _parse_uuid(invitation_id)
+    inv = (
+        await session.execute(select(StaffInvitation).where(StaffInvitation.id == iid))
+    ).scalar_one_or_none() if iid else None
+    if inv is None or (not auth.is_admin and inv.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="invitation not found")
+    await session.delete(inv)
+    await _audit(session, auth, action="invitation.revoked", resource_type="invitation",
+                 resource_id=str(inv.id), details=inv.email)
+    await session.commit()
+    return {"ok": True}
+
+
+@router.get("/invitations/lookup")
+async def lookup_invitation(
+    token: str, session: AsyncSession = Depends(_get_session),
+):
+    """Public: what does this invite token open? (No auth — the token
+    itself is the secret.) The register page calls this to show the
+    clinic name and role before the invitee sets a password. Unknown
+    token → 404; expired → 400; already accepted → 400."""
+    inv = (
+        await session.execute(
+            select(StaffInvitation).where(
+                StaffInvitation.token_hash == hash_reset_token(token))
+        )
+    ).scalar_one_or_none()
+    if inv is None:
+        raise HTTPException(status_code=404, detail="invitation not found")
+    expires = inv.expires_at
+    if expires is not None and expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)  # SQLite returns naive
+    if inv.accepted_at is not None:
+        raise HTTPException(status_code=400, detail="invitation already accepted")
+    if expires is not None and expires <= datetime.now(UTC):
+        raise HTTPException(status_code=400, detail="invitation expired — ask for a new one")
+    clinic = (
+        await session.execute(select(Clinic).where(Clinic.id == inv.clinic_id))
+    ).scalar_one_or_none()
+    return {
+        "email": inv.email, "staff_role": inv.role_code,
+        "clinic_id": str(inv.clinic_id),
+        "clinic_name": clinic.name if clinic else None,
+        "expires_at": _s(inv.expires_at),
+    }
+
+
+@router.post("/invitations/accept")
+async def accept_invitation(
+    body: InvitationAcceptRequest, session: AsyncSession = Depends(_get_session),
+):
+    """Accept an invitation (public): set a password and join the team.
+
+    The invitation's email is fixed — the token decides who joins.
+    If that email already has an account, the password must match it
+    (the account is linked, not recreated); otherwise the account is
+    created. Either way the caller leaves signed in (``access_token``)
+    as a member of the clinic with the invited role (manager /
+    reception — never owner, never platform admin). A used or expired
+    token is a 400.
+    """
+    inv = (
+        await session.execute(
+            select(StaffInvitation).where(
+                StaffInvitation.token_hash == hash_reset_token(body.token))
+        )
+    ).scalar_one_or_none()
+    expires = inv.expires_at if inv else None
+    if expires is not None and expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)  # SQLite returns naive
+    if inv is None:
+        raise HTTPException(status_code=400, detail="invalid invitation")
+    if inv.accepted_at is not None:
+        raise HTTPException(status_code=400, detail="invitation already accepted")
+    if expires is not None and expires <= datetime.now(UTC):
+        raise HTTPException(status_code=400, detail="invitation expired — ask for a new one")
+    user = (
+        await session.execute(select(User).where(User.email == inv.email))
+    ).scalar_one_or_none()
+    if user is not None:
+        if not user.is_active:
+            raise HTTPException(status_code=403, detail="account is inactive")
+        if not user.password_hash or not verify_password(body.password, user.password_hash):
+            raise HTTPException(
+                status_code=401,
+                detail="this email already has an account — sign in with its password",
+            )
+    else:
+        user = User(
+            email=inv.email,
+            full_name=(body.full_name or "").strip() or None,
+            password_hash=hash_password(body.password),
+            is_active=True, auth_version=0,
+        )
+        session.add(user)
+        await session.flush()
+    member = (
+        await session.execute(
+            select(TenantUser).where(
+                TenantUser.tenant_id == inv.tenant_id,
+                TenantUser.user_id == user.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if member is not None:
+        raise HTTPException(
+            status_code=409, detail="this email is already a member of the clinic")
+    session.add(TenantUser(
+        tenant_id=inv.tenant_id, user_id=user.id, role_code=inv.role_code))
+    inv.accepted_at = datetime.now(UTC)
+    await session.commit()
+    token = _token_for(user, inv.tenant_id, inv.role_code)
+    return {
+        "access_token": token, "token_type": "bearer",
+        "user": _user_out(user, inv.tenant_id, inv.role_code),
+        "tenant_id": str(inv.tenant_id),
+    }
 
 
 # ----------------------------------------------------------- conversations
@@ -1599,6 +2032,44 @@ def _message_out(m: Message) -> dict:
     }
 
 
+PREVIEW_MAX_CHARS = 120
+
+
+async def _last_previews(
+    session: AsyncSession, tenant_id: uuid.UUID,
+    conversation_ids: list[uuid.UUID],
+) -> dict[str, str]:
+    """Latest message body per conversation (one query, newest first).
+
+    The inbox list shows this as the conversation preview; a
+    conversation with no messages has no preview (``None``). Bodies
+    are truncated to ``PREVIEW_MAX_CHARS`` so a long message cannot
+    blow up the list payload.
+    """
+    if not conversation_ids:
+        return {}
+    rows = (
+        await session.execute(
+            select(Message.conversation_id, Message.body, Message.created_at)
+            .where(
+                Message.tenant_id == tenant_id,
+                Message.conversation_id.in_(conversation_ids),
+            )
+            .order_by(Message.created_at.desc())
+        )
+    ).all()
+    previews: dict[str, str] = {}
+    for conv_id, body, _created in rows:
+        key = str(conv_id)
+        if key in previews:
+            continue
+        text = (body or "").strip()
+        if len(text) > PREVIEW_MAX_CHARS:
+            text = text[:PREVIEW_MAX_CHARS].rstrip() + "…"
+        previews[key] = text
+    return previews
+
+
 @router.get("/conversations")
 async def list_conversations(
     channel: str | None = None, status: str | None = None, limit: int = 60,
@@ -1625,9 +2096,12 @@ async def list_conversations(
     if status:
         stmt = stmt.where(Conversation.status == status)
     rows = (await session.execute(stmt)).all()
+    previews = await _last_previews(
+        session, clinic.tenant_id, [conv.id for conv, _ in rows])
     out = []
     for conv, customer in rows:
         item = _conversation_out(conv, customer)
+        item["last_preview"] = previews.get(str(conv.id))
         item["clinic_id"] = str(clinic.id)
         out.append(item)
     return {"conversations": out}
@@ -1642,6 +2116,8 @@ async def get_conversation(conversation_id: str, auth: DashboardAuth = Auth, ses
     customer = (await session.execute(select(Customer).where(Customer.id == conv.customer_id))).scalar_one_or_none()
     clinic = await _load_clinic(session, conv.tenant_id)
     item = _conversation_out(conv, customer)
+    previews = await _last_previews(session, conv.tenant_id, [conv.id])
+    item["last_preview"] = previews.get(str(conv.id))
     item["clinic_id"] = str(clinic.id) if clinic else None
     return item
 

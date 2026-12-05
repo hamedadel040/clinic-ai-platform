@@ -44,9 +44,10 @@ export default function ListEditor({ items = [], onChange, fields, addLabel, emp
                 </select>
               ) : (
                 <input
-                  type={field.type === "number" ? "number" : field.type === "time" ? "time" : "text"}
+                  type={field.type === "number" ? "number" : field.type === "time" ? "time" : field.type === "date" ? "date" : "text"}
                   value={row[field.key] ?? ""}
                   placeholder={field.placeholder}
+                  min={field.type === "number" ? field.min : undefined}
                   onChange={(e) =>
                     update(index, field.key, field.type === "number" ? Number(e.target.value) : e.target.value)
                   }

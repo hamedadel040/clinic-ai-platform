@@ -368,7 +368,11 @@ class TestDashboardApi(unittest.TestCase):
         self.assertEqual(listed.status_code, 200)
         self.assertTrue(any(s["email"] == "owner-a@example.com" for s in listed.json()))
 
-        denied = self.client.post("/api/staff", headers=self._owner_a, json={
+        # Staff management is owner-or-admin now (sale-ready §2 item 6):
+        # reception may not assign, but the clinic owner may assign their
+        # own staff. An owner still may not touch an existing owner
+        # membership of their own clinic (see test_sale_ready_dash_gaps).
+        denied = self.client.post("/api/staff", headers=self._reception_a, json={
             "email": "owner-b@example.com", "clinic_id": str(self.clinic_a_id),
             "staff_role": "manager"})
         self.assertEqual(denied.status_code, 403)
