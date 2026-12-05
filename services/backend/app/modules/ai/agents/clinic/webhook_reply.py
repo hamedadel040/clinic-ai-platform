@@ -106,6 +106,25 @@ async def _run(
         return "stored_media"
     phone = str(message.customer_ref or "")
     agent_id = uuid.uuid5(uuid.NAMESPACE_DNS, f"clinic-agent:{tenant_id}")
+    # Daily bot-message cap (audit review-2 item 7c): the stored
+    # ``max_bot_msgs_per_conversation_per_day`` is ENFORCED — at the cap
+    # the bot sends nothing and hands the thread to a human, before the
+    # turn spends a model call on a reply that could not be sent.
+    from app.modules.ai.agents.clinic.limits import bot_cap_state
+
+    cap = await bot_cap_state(session, clinic, conversation.id)
+    if cap["reached"]:
+        await request_human_takeover(
+            session, tenant_id, conversation_id=conversation.id,
+            reason="bot_message_cap_reached",
+            note=(
+                "bot message cap reached: "
+                f"{cap['sent_today']} of {cap['cap']} bot messages today"
+            ),
+        )
+        await ConversationService.set_status(
+            session, tenant_id, conversation.id, "waiting_human")
+        return "handoff"
     # The stored inbound row's id, so history excludes the message this
     # turn is answering (ingest stored it before fanning out).
     inbound_id = None

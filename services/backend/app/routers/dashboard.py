@@ -2348,6 +2348,22 @@ async def get_conversation(conversation_id: str, auth: DashboardAuth = Auth, ses
     previews = await _last_previews(session, conv.tenant_id, [conv.id])
     item["last_preview"] = previews.get(str(conv.id))
     item["clinic_id"] = str(clinic.id) if clinic else None
+    # Enforced-limit state for this thread (audit review-2 item 7c):
+    # how many bot messages it sent today and whether it hit the cap.
+    # Plus the customer's current marketing consent (7a) — the gate
+    # the promotional door checks before sending.
+    if clinic is not None:
+        from app.modules.ai.agents.clinic.limits import bot_cap_state
+
+        cap = await bot_cap_state(session, clinic, conv.id)
+        item["bot_msgs_today"] = cap["sent_today"]
+        item["bot_cap"] = cap["cap"]
+        item["bot_cap_reached"] = cap["reached"]
+    from app.core.consent import get_marketing_consent
+
+    item["marketing_consent"] = await get_marketing_consent(
+        session, conv.tenant_id, customer_id=conv.customer_id, channel=conv.channel
+    )
     return item
 
 
@@ -2438,6 +2454,57 @@ async def set_bot_paused(
     return {"id": str(conv.id), "bot_paused": body.paused, "status": conv.status}
 
 
+class ConsentRecordRequest(BaseModel):
+    """Record one marketing-consent event for the conversation's customer.
+
+    ``status`` is ``opt_in`` or ``opt_out``; ``channel`` defaults to the
+    conversation's channel (``null`` = every channel); ``source`` says
+    where the record came from (default ``dashboard`` — staff recording
+    what the patient asked for).
+    """
+
+    status: str = Field(pattern="^(opt_in|opt_out)$")
+    channel: str | None = None
+    purpose: str = "marketing"
+    source: str = "dashboard"
+
+
+@router.post("/conversations/{conversation_id}/consent", status_code=201)
+async def record_conversation_consent(
+    conversation_id: str, body: ConsentRecordRequest,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    """Record marketing consent for the conversation's customer (7a).
+
+    The operational door for the consent store: staff record an opt-out
+    the moment a patient asks to stop receiving offers, and the
+    promotional gate honors it immediately on the next send. Returns
+    the customer's current consent afterwards.
+    """
+    from app.core.consent import get_marketing_consent, record_consent
+
+    cid = _parse_uuid(conversation_id)
+    conv = (await session.execute(select(Conversation).where(Conversation.id == cid))).scalar_one_or_none() if cid else None
+    if conv is None or (not auth.is_admin and conv.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="conversation not found")
+    await record_consent(
+        session, conv.tenant_id, customer_id=conv.customer_id,
+        status=body.status, channel=body.channel or conv.channel,
+        purpose=body.purpose, source=body.source,
+    )
+    await _audit(session, auth, action=f"consent.{body.status}",
+                 resource_type="conversation", resource_id=str(conv.id),
+                 details=f"marketing consent {body.status} on {body.channel or conv.channel}")
+    await session.commit()
+    return {
+        "conversation_id": str(conv.id),
+        "customer_id": str(conv.customer_id),
+        "marketing_consent": await get_marketing_consent(
+            session, conv.tenant_id, customer_id=conv.customer_id, channel=conv.channel
+        ),
+    }
+
+
 # ---------------------------------------------------------------- agent config
 
 @router.get("/agent/config")
@@ -2449,8 +2516,19 @@ async def get_agent_config(clinic_id: str | None = None, auth: DashboardAuth = A
     every option id was verified on the Vercel AI Gateway model list.
     The dialect is NOT settable here: it follows the clinic's country
     (``country`` + ``country_options`` below) — see countries.py.
+
+    The daily limits are enforced, not just displayed (audit review-2
+    item 7): ``llm_budget_exceeded`` is True once today's spend hits
+    the budget (further turns hand over with no reply), and
+    ``bot_message_cap`` reports how many conversations hit the daily
+    bot-message cap today.
     """
     from app.modules.ai.agents.clinic.countries import COUNTRY_OPTIONS
+    from app.modules.ai.agents.clinic.limits import (
+        conversations_at_bot_cap_today,
+        llm_budget_state,
+        max_bot_msgs_per_conversation_per_day,
+    )
     from app.modules.ai.agents.clinic.llm import MODEL_OPTIONS
     from app.modules.ai.agents.clinic.llm_keys import effective_llm_model
 
@@ -2465,6 +2543,7 @@ async def get_agent_config(clinic_id: str | None = None, auth: DashboardAuth = A
         )
     ).scalar_one()
     limits = clinic.limits or {}
+    budget_state = await llm_budget_state(session, clinic, today)
     model, model_source = await effective_llm_model(session, clinic.tenant_id)
     return {
         "clinic_id": str(clinic.id),
@@ -2481,6 +2560,12 @@ async def get_agent_config(clinic_id: str | None = None, auth: DashboardAuth = A
             "llm_daily_budget_usd": limits.get("llm_daily_budget_usd", 3),
         },
         "spend_today_usd": float(spend or 0),
+        "llm_budget_usd": budget_state["budget_usd"],
+        "llm_budget_exceeded": budget_state["exceeded"],
+        "bot_message_cap": {
+            "max_per_conversation_per_day": max_bot_msgs_per_conversation_per_day(clinic),
+            "conversations_at_cap_today": await conversations_at_bot_cap_today(session, clinic, today),
+        },
         "faq": await _faq_items(session, clinic),
     }
 
@@ -2787,6 +2872,13 @@ async def get_reports(
     )).scalar_one()
     limits = clinic.limits or {}
     budget = float(limits.get("llm_daily_budget_usd") or 3)
+    # Enforced-limit state (audit review-2 item 7): whether today's
+    # spend already hit the budget, and how many conversations hit the
+    # daily bot-message cap — the same numbers the agent enforces on.
+    from app.modules.ai.agents.clinic.limits import conversations_at_bot_cap_today
+
+    budget_exceeded = float(spend or 0) >= budget
+    conversations_at_cap = await conversations_at_bot_cap_today(session, clinic, day)
     # Bookings by day, last 14 days (clinic-timezone dates).
     since = datetime.now(ZoneInfo(clinic.timezone or "Asia/Riyadh")) - timedelta(days=13)
     starts = (await session.execute(
@@ -2823,6 +2915,8 @@ async def get_reports(
             "conversations": int(conversations), "messages": int(messages),
             "handoffs": int(handoffs),
             "spendToday": round(float(spend or 0), 4), "budget": budget,
+            "budgetExceeded": budget_exceeded,
+            "conversationsAtBotCap": conversations_at_cap,
         },
         "byStatus": [{"status": s, "value": counts.get(s, 0)}
                      for s in ("requested", "confirmed", "completed", "cancelled", "no_show")],

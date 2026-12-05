@@ -589,6 +589,32 @@ async def run_clinic_turn(
     if clinic is None:
         return _out(reply=None, blocked_reason="no_clinic_configured")
 
+    # Daily LLM budget (audit review-2 item 7b): the spend recorded in
+    # ``llm_usage`` is ENFORCED — at/over budget the turn makes no model
+    # call at all (this check sits before the medical gate, the image
+    # gate and the runner, whose handover replies are themselves model
+    # calls) and hands over with NO patient reply: never a canned line
+    # (standing no-fixed-templates rule). The block is recorded as an
+    # outbox event; the caller records the handover row, as for every
+    # other handover.
+    from app.modules.ai.agents.clinic.limits import (
+        llm_budget_state,
+        record_llm_budget_block,
+    )
+
+    _budget = await llm_budget_state(session, clinic)
+    if _budget["exceeded"]:
+        await record_llm_budget_block(session, clinic, _budget)
+        return _out(
+            reply=None,
+            blocked_reason="llm_daily_budget_exceeded",
+            handover_reason="llm_daily_budget_exceeded",
+            handover_note=(
+                "llm daily budget exceeded: spent "
+                f"${_budget['spend_today_usd']:.4f} of ${_budget['budget_usd']:.2f}"
+            ),
+        )
+
     _t0 = time.monotonic()
     # The language the patient is served in — the caller's style
     # directive wins, else the clinic's stored response_language.
