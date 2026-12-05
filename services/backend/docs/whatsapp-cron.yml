@@ -5,18 +5,28 @@
 # delivery. Any ONE of the three options below is enough; they all hit
 # the same endpoint.
 #
-# ## Option A (recommended): GitHub Actions — lives in the repo
+# ## Option A (standby): GitHub Actions — lives in the repo
 #
-# Copy this file to `.github/workflows/whatsapp-cron.yml` at the repo
-# root, then set two repository secrets (Settings → Secrets and
-# variables → Actions):
+# The live copy is `.github/workflows/jobs-run.yml` at the repo root
+# (same content as the workflow below). It is STANDBY, not live: the
+# live scheduler is the Railway Cron service `jobs-cron` (every 5 min,
+# `*/5 * * * *`), verified in Railway logs 2026-12-05 — keep it and do
+# not replace it. This workflow exists so the drain keeps running if
+# `jobs-cron` is ever removed; running both at once is safe (the
+# worker claims each row atomically), just redundant.
+#
+# Two repository secrets must exist (Settings → Secrets and
+# variables → Actions) — the values live only in Railway / repo
+# secrets, never in this repo, and this file does not set them:
 #
 # - `BACKEND_URL` — e.g. https://backend-production-b97c4a17.up.railway.app
 # - `JOBS_RUN_SECRET` — the same value as the Railway variable
 #   `JOBS_RUN_SECRET` (the backend answers 503 while it is unset).
 #
 # No code runs in the workflow — it is a single curl. If the backend is
-# down the step fails and GitHub shows it; the next run retries.
+# down the step fails and GitHub shows it; the next run retries. If a
+# secret is missing the step fails too — set the secrets before
+# relying on this workflow.
 #
 # ## Option B: cron-job.org (no repo changes at all)
 #
@@ -32,6 +42,12 @@
 # when the tenant has no connected Integration row). This runs the
 # worker cycle without the HTTP layer or the job runner; the jobs
 # themselves still need Option A or B to run on schedule.
+#
+# Low-latency alternative: run `python scripts/run_worker.py --loop`
+# as a long-running service instead — one drain cycle every 20 s
+# (15–30 s), so an inbound message waits seconds, not up to 5 min,
+# for the agent fan-out and its reply. See `GET /api/jobs/health`
+# (API-CONTRACT.md §Jobs health) for monitoring the drain.
 #
 # ## What a run returns
 #

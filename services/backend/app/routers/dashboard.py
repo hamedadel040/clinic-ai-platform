@@ -3172,12 +3172,7 @@ async def run_jobs_cron(
     worker cycle per clinic (webhook drain + outbound drain) so the
     jobs' messages actually go out. One clinic failing never stops
     the rest."""
-    expected = get_settings().jobs_run_secret
-    if not expected:
-        raise HTTPException(status_code=503, detail="JOBS_RUN_SECRET is not configured")
-    provided = (request.headers.get("x-jobs-secret") or "") if request else ""
-    if not hmac.compare_digest(provided.encode(), expected.encode()):
-        raise HTTPException(status_code=401, detail="unauthorized")
+    _require_jobs_secret(request)
     if body and body.clinic_id:
         cid = _parse_uuid(body.clinic_id)
         clinic = (await session.execute(select(Clinic).where(Clinic.id == cid))).scalar_one_or_none() if cid else None
@@ -3200,6 +3195,186 @@ async def run_jobs_cron(
         except Exception as exc:  # noqa: BLE001 — per-clinic isolation
             results.append({"clinic_id": str(clinic.id), "error": str(exc)[:200]})
     return {"ok": True, "clinics": len(results), "results": results}
+
+
+# ------------------------------------------------------- jobs health
+
+#: ``GET /api/jobs/health`` thresholds (see API-CONTRACT.md §Jobs
+#: health). Degraded when the oldest still-pending work is older than
+#: one Railway jobs-cron interval (5 min), when any webhook event is
+#: dead or any job failed (both need a human), or when no drain has
+#: completed successfully in an hour — a silent scheduler looks
+#: healthy on empty queues, so the last-run age is the tripwire for it.
+JOBS_HEALTH_MAX_PENDING_AGE_SECONDS = 300
+JOBS_HEALTH_MAX_LAST_RUN_AGE_SECONDS = 3600
+
+
+def _require_jobs_secret(request: Request) -> None:
+    """Shared-secret gate for the cron surface (audit P0-3). Unset
+    secret → 503; wrong secret → 401 (constant-time compare)."""
+    expected = get_settings().jobs_run_secret
+    if not expected:
+        raise HTTPException(status_code=503, detail="JOBS_RUN_SECRET is not configured")
+    provided = (request.headers.get("x-jobs-secret") or "") if request else ""
+    if not hmac.compare_digest(provided.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+
+def _health_as_utc(value: datetime | None) -> datetime | None:
+    """Naive datetimes read back from SQLite are UTC by convention
+    (the worker module has the same rule); aware values pass through."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value
+
+
+async def get_jobs_health(
+    session: AsyncSession, *, now: datetime | None = None
+) -> dict:
+    """Queue-depth health of the worker drain, across all tenants.
+
+    ``status`` is ``healthy`` unless one of the thresholds above is
+    crossed. ``oldest_pending_age_seconds`` is the age of the oldest
+    still-unprocessed work (pending webhook event, due job, or queued
+    outbound WhatsApp message) — the inbound-wait latency a patient
+    is experiencing right now. ``last_successful_run`` is the latest
+    timestamp at which a drain demonstrably completed work (a webhook
+    event marked ``processed``, or its ``webhook.ingest`` outbox event
+    marked done); it is ``null`` until the first successful drain.
+    Counts are exact, not sampled.
+    """
+    from app.core.events.writer import OutboxEvent
+
+    now = _health_as_utc(now) or datetime.now(UTC)
+
+    async def _count(stmt) -> int:
+        return int((await session.execute(stmt)).scalar_one() or 0)
+
+    async def _min_ts(stmt):
+        return _health_as_utc((await session.execute(stmt)).scalar_one_or_none())
+
+    pending_webhook_oldest = await _min_ts(
+        select(func.min(WebhookEvent.created_at)).where(
+            WebhookEvent.processing_status == "pending"
+        )
+    )
+    due_job_oldest = await _min_ts(
+        select(func.min(ClinicAgentJob.run_at)).where(
+            ClinicAgentJob.status == "pending",
+            ClinicAgentJob.run_at <= now,
+        )
+    )
+    queued_message_oldest = await _min_ts(
+        select(func.min(Message.created_at)).where(
+            Message.direction == "outbound",
+            Message.channel == "whatsapp",
+            Message.status == "queued",
+        )
+    )
+    pending_oldest = min(
+        (ts for ts in (pending_webhook_oldest, due_job_oldest, queued_message_oldest)
+         if ts is not None),
+        default=None,
+    )
+    oldest_pending_age = (
+        max(0, int((now - pending_oldest).total_seconds()))
+        if pending_oldest is not None else None
+    )
+
+    last_processed = _health_as_utc(
+        (await session.execute(
+            select(func.max(WebhookEvent.updated_at)).where(
+                WebhookEvent.processing_status == "processed"
+            )
+        )).scalar_one_or_none()
+    )
+    last_outbox = _health_as_utc(
+        (await session.execute(
+            select(func.max(OutboxEvent.processed_at)).where(
+                OutboxEvent.event_type == "webhook.ingest",
+                OutboxEvent.processed_at.is_not(None),
+            )
+        )).scalar_one_or_none()
+    )
+    last_run = max(
+        (ts for ts in (last_processed, last_outbox) if ts is not None),
+        default=None,
+    )
+    last_run_age = (
+        max(0, int((now - last_run).total_seconds()))
+        if last_run is not None else None
+    )
+
+    pending = {
+        "webhook_events": await _count(
+            select(func.count(WebhookEvent.id)).where(
+                WebhookEvent.processing_status == "pending")),
+        "due_jobs": await _count(
+            select(func.count(ClinicAgentJob.id)).where(
+                ClinicAgentJob.status == "pending",
+                ClinicAgentJob.run_at <= now)),
+        "queued_messages": await _count(
+            select(func.count(Message.id)).where(
+                Message.direction == "outbound",
+                Message.channel == "whatsapp",
+                Message.status == "queued")),
+    }
+    failed = {
+        "webhook_events": await _count(
+            select(func.count(WebhookEvent.id)).where(
+                WebhookEvent.processing_status == "failed")),
+        "jobs": await _count(
+            select(func.count(ClinicAgentJob.id)).where(
+                ClinicAgentJob.status == "failed")),
+        "messages": await _count(
+            select(func.count(Message.id)).where(
+                Message.direction == "outbound",
+                Message.channel == "whatsapp",
+                Message.status == "failed")),
+    }
+    dead = {
+        "webhook_events": await _count(
+            select(func.count(WebhookEvent.id)).where(
+                WebhookEvent.processing_status == "dead")),
+    }
+    degraded = (
+        (oldest_pending_age is not None
+         and oldest_pending_age > JOBS_HEALTH_MAX_PENDING_AGE_SECONDS)
+        or dead["webhook_events"] > 0
+        or failed["jobs"] > 0
+        or (last_run_age is not None
+            and last_run_age > JOBS_HEALTH_MAX_LAST_RUN_AGE_SECONDS)
+    )
+    return {
+        "status": "degraded" if degraded else "healthy",
+        "checked_at": now.isoformat(),
+        "oldest_pending_age_seconds": oldest_pending_age,
+        "pending": pending,
+        "failed": failed,
+        "dead": dead,
+        "last_successful_run": last_run.isoformat() if last_run else None,
+        "last_successful_run_age_seconds": last_run_age,
+        "thresholds": {
+            "max_pending_age_seconds": JOBS_HEALTH_MAX_PENDING_AGE_SECONDS,
+            "max_last_run_age_seconds": JOBS_HEALTH_MAX_LAST_RUN_AGE_SECONDS,
+        },
+    }
+
+
+@router.get("/jobs/health")
+async def jobs_health(
+    request: Request, session: AsyncSession = Depends(_get_session),
+):
+    """Queue health for the worker drain — same shared secret as
+    ``POST /api/jobs/run`` (503 when ``JOBS_RUN_SECRET`` is unset,
+    401 on a wrong secret). Point an uptime monitor at it: ``healthy``
+    means the drain is keeping up; ``degraded`` means pending work is
+    older than 5 min, something is dead/failed, or no drain has
+    completed in an hour. See ``get_jobs_health`` for the fields."""
+    _require_jobs_secret(request)
+    return await get_jobs_health(session)
 
 
 # ------------------------------------------------------------------- waitlist

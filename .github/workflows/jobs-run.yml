@@ -1,0 +1,38 @@
+# WhatsApp worker cron — standby scheduler (see services/backend/docs/whatsapp-cron.yml).
+#
+# Calls POST /api/jobs/run every 10 minutes: due jobs → pending webhook
+# events (agent fan-out) → queued WhatsApp delivery, per clinic.
+#
+# STANDBY, not live: the live scheduler is the Railway Cron service
+# `jobs-cron` (every 5 min, `*/5 * * * *`). This workflow exists so the
+# drain keeps running if `jobs-cron` is ever removed — running both at
+# once is safe (the worker claims each row atomically, so a second
+# caller finds nothing to do), just redundant.
+#
+# Required repository secrets (Settings → Secrets and variables →
+# Actions) — the values live only in Railway / repo secrets, never in
+# this repo, and are NOT set by this file:
+#
+# - `BACKEND_URL` — e.g. https://backend-production-b97c4a17.up.railway.app
+# - `JOBS_RUN_SECRET` — the same value as the Railway variable
+#   `JOBS_RUN_SECRET` (the backend answers 503 while it is unset).
+#
+# If either secret is missing the step fails and GitHub shows it; the
+# next run retries. No code runs in the workflow — it is a single curl.
+name: WhatsApp worker cron
+
+on:
+  schedule:
+    - cron: "*/10 * * * *" # every 10 minutes
+  workflow_dispatch: {} # manual run from the Actions tab
+
+jobs:
+  run-jobs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run jobs + WhatsApp worker
+        run: |
+          curl -fsS -X POST "${{ secrets.BACKEND_URL }}/api/jobs/run" \
+            -H "x-jobs-secret: ${{ secrets.JOBS_RUN_SECRET }}" \
+            -H "Content-Type: application/json" \
+            -d '{}'

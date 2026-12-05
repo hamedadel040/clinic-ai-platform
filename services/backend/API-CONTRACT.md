@@ -770,6 +770,31 @@ automated sending needs consent + an approved template). Unknown kinds
 are `cancelled` (`module_disabled`). A failed job is retried with
 backoff 5 m → 30 m → 2 h and only marked `failed` after 3 attempts.
 
+### `GET /api/jobs/health` — shared secret, no Bearer
+
+Same `x-jobs-secret: <JOBS_RUN_SECRET>` gate as `/api/jobs/run`
+(503 when unset, 401 on a wrong secret). Point an uptime monitor at
+it — it reports the drain's queue depth across all tenants:
+`{status: healthy|degraded, checked_at, oldest_pending_age_seconds,
+pending: {webhook_events, due_jobs, queued_messages}, failed:
+{webhook_events, jobs, messages}, dead: {webhook_events},
+last_successful_run, last_successful_run_age_seconds, thresholds:
+{max_pending_age_seconds: 300, max_last_run_age_seconds: 3600}}`.
+`oldest_pending_age_seconds` is the age of the oldest still-pending
+work (pending webhook event, due job, or queued outbound message) —
+the inbound-wait latency a patient is experiencing right now.
+`last_successful_run` is the latest time a drain demonstrably
+completed work (a webhook event marked `processed`, or its
+`webhook.ingest` outbox event marked done); `null` until the first
+successful drain. `status` is `degraded` when the oldest pending
+work is older than 300 s (one Railway jobs-cron interval), when any
+webhook event is `dead` or any job `failed` (both need a human), or
+when no drain completed in 3600 s — a silent scheduler looks healthy
+on empty queues, so the last-run age is the tripwire for it. A
+`failed` webhook event alone does not degrade: it is still drained
+(retried) by the next cycle, and only becomes `dead` past its
+attempt budget.
+
 ## WhatsApp worker
 
 `app/modules/conversations/worker.py` — the delivery worker. One
@@ -805,13 +830,30 @@ this very pass is delivered by the outbound drain that follows it.
 - **Activation**: set the env vars (see §Migrations — Config) and
   schedule `POST /api/jobs/run` every 5–10 min — LIVE since 2026-12-05
   as the Railway Cron service `jobs-cron` (every 5 min, `*/5 * * * *`,
-  curls the endpoint with `JOBS_RUN_SECRET`). Alternatives, if it is
-  ever removed: GitHub Actions (`docs/whatsapp-cron.yml`, copy to
-  `.github/workflows/`, repo secrets `BACKEND_URL` + `JOBS_RUN_SECRET`),
-  cron-job.org (`scripts/whatsapp-cron.sh`), or a Railway Cron service
-  (`scripts/run_worker.py`). No credentials are needed to test:
+  curls the endpoint with `JOBS_RUN_SECRET`). `jobs-cron` is the live
+  scheduler: keep it, do not replace it. Standby, if it is ever
+  removed: GitHub Actions (`.github/workflows/jobs-run.yml`, live in
+  the repo since 2026-12-05, same endpoint every 10 min; repo secrets
+  `BACKEND_URL` + `JOBS_RUN_SECRET` must exist — see
+  `docs/whatsapp-cron.yml`), cron-job.org
+  (`scripts/whatsapp-cron.sh`), or a Railway Cron service
+  (`scripts/run_worker.py`).
+- **Loop mode (low latency)**: inbound webhooks only queue
+  (`processing_status='pending'`); the agent fan-out and outbound
+  delivery happen only in the drain cycle, so with the 5-minute
+  cron an inbound message can wait up to 5 min for its reply.
+  `python scripts/run_worker.py --loop` runs the same cycle as a
+  long-running service, one cycle every 20 s (15–30 s band,
+  `--interval`; `--max-cycles N` bounds a run for tests/dry runs),
+  stopping cleanly on SIGINT/SIGTERM. Safe alongside the cron: the
+  claim is atomic, so a second consumer finds nothing to do.
+- **Health**: `GET /api/jobs/health` (same secret as `/jobs/run`) —
+  oldest pending age, failed/dead counts, last successful run, and a
+  `healthy`/`degraded` status past the thresholds (see §Jobs health).
+  No credentials are needed to test:
   `tests/test_whatsapp_worker.py` runs 16 tests against a local
-  fake Graph server.
+  fake Graph server; `tests/test_worker_loop_health.py` covers the
+  loop mode and the health endpoint.
 
 ## Waitlist
 
