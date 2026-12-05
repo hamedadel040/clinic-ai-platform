@@ -71,7 +71,16 @@ class TestDashboardApi(unittest.TestCase):
                 session.add(TenantUser(tenant_id=cls.tenant_a, user_id=cls.reception_a_id, role_code="reception"))
                 session.add(TenantUser(tenant_id=cls.tenant_b, user_id=cls.owner_b_id, role_code="owner"))
                 clinic_a = Clinic(tenant_id=cls.tenant_a, name="Clinic A", specialty="dental",
-                                  timezone="Asia/Riyadh", currency="SAR")
+                                  timezone="Asia/Riyadh", currency="SAR",
+                                  # Booking validation (audit §3e) is the
+                                  # agent's rulebook: a confirmed slot must
+                                  # sit inside working hours, so the seed
+                                  # clinic has Mon–Sat 09:00–17:00 like
+                                  # Clinic C in the reschedule tests.
+                                  working_hours=[
+                                      {"weekday": d, "open": "09:00", "close": "17:00"}
+                                      for d in range(0, 6)
+                                  ])
                 clinic_b = Clinic(tenant_id=cls.tenant_b, name="Clinic B", specialty="derma",
                                   timezone="Asia/Riyadh", currency="SAR")
                 session.add_all([clinic_a, clinic_b])

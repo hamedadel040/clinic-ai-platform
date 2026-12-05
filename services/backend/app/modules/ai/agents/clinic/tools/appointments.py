@@ -10,6 +10,13 @@ facts, the model only repeats them:
   متاح / محجوز / أقرب بديل. The model never derives scarcity itself.
 * ``book_appointment`` uses the service's ``duration_minutes`` (never a
   hard-coded 30).
+* The booking RULES (past / working hours / overlap / advisory lock /
+  idempotency) live in ``app.modules.ai.agents.clinic.booking_validation``
+  — the one rulebook the agent tools and the dashboard manual endpoints
+  share (sale-readiness audit §3e). The ``_hours_for_day`` /
+  ``_busy_intervals`` / ``_slot_free`` / ``_acquire_slot_lock`` /
+  ``_slot_within_hours`` / ``_clinic_now`` / ``_parse_starts_at`` names
+  below are thin wrappers over it, kept so existing callers keep working.
 * Dates/times reach the model as ready-phrased labels with Western
   digits (``_slot_label``) — ISO dates are not quotable facts.
 * Cancel/reschedule look the appointment up BY PHONE (the conversation's
@@ -20,10 +27,8 @@ facts, the model only repeats them:
 
 from __future__ import annotations
 
-import hashlib
-import struct
 import uuid
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from pydantic import Field
@@ -31,6 +36,18 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.core.errors import DomainError, NotFoundError
+from app.modules.ai.agents.clinic.booking_validation import (
+    SlotRejected,
+    acquire_slot_lock,
+    busy_intervals,
+    clinic_now,
+    find_overlapping,
+    hours_for_day,
+    parse_starts_at,
+    slot_free,
+    slot_within_hours,
+    validate_slot,
+)
 from app.modules.ai.agents.clinic.models import (
     Appointment,
     ClinicService,
@@ -64,11 +81,7 @@ SLOT_AVAILABLE = "متاح"
 
 def _clinic_now(ctx: ToolContext) -> datetime:
     """Now in the clinic's timezone (weekday/slots are the clinic's, not UTC's)."""
-    try:
-        tz = ZoneInfo(ctx.clinic.timezone or "Asia/Riyadh")
-    except Exception:
-        tz = ZoneInfo("Asia/Riyadh")
-    return datetime.now(tz)
+    return clinic_now(ctx.clinic.timezone)
 
 
 def _parse_day(value: str, *, now: datetime) -> date:
@@ -82,33 +95,14 @@ def _parse_day(value: str, *, now: datetime) -> date:
         raise DomainError(f"date not understood: {value!r} (use YYYY-MM-DD)") from exc
 
 
-def _parse_starts_at(value: str, *, now: datetime) -> datetime:
-    """Parse an ISO datetime (with timezone) into an aware datetime."""
-    raw = (value or "").strip()
-    try:
-        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise DomainError(f"starts_at not understood: {value!r} (use ISO datetime)") from exc
-    if parsed.tzinfo is None:
-        try:
-            tz = ZoneInfo(now.tzinfo.key if hasattr(now.tzinfo, "key") else "Asia/Riyadh")
-        except Exception:
-            tz = ZoneInfo("Asia/Riyadh")
-        parsed = parsed.replace(tzinfo=tz)
-    return parsed
+# Shared rulebook (booking_validation): the parse rule is the same one
+# the dashboard uses — a naive value is read as clinic-local.
+_parse_starts_at = parse_starts_at
 
 
 def _hours_for_day(hours: list, day: date) -> tuple[time, time] | None:
     """(open, close) for a weekday from a working-hours list, or None if closed."""
-    for entry in hours or []:
-        if int(entry.get("weekday", -1)) == day.weekday():
-            try:
-                open_at = time.fromisoformat(str(entry["open"]))
-                close_at = time.fromisoformat(str(entry["close"]))
-            except (KeyError, ValueError):
-                return None
-            return open_at, close_at
-    return None
+    return hours_for_day(hours, day)
 
 
 async def _load_doctors(ctx: ToolContext) -> list[Doctor]:
@@ -128,28 +122,15 @@ async def _busy_intervals(
     ctx: ToolContext, *, day: date, doctor_id: uuid.UUID | None
 ) -> list[tuple[datetime, datetime]]:
     """Confirmed/requested appointments occupying ``day`` (optionally one doctor)."""
-    day_start = datetime.combine(day, time.min, tzinfo=UTC)
-    day_end = datetime.combine(day, time.max, tzinfo=UTC)
-    query = select(Appointment).where(
-        Appointment.tenant_id == ctx.tenant_id,
-        Appointment.clinic_id == ctx.clinic.id,
-        Appointment.status.in_(("confirmed", "requested")),
-        Appointment.starts_at.is_not(None),
-        Appointment.starts_at >= day_start,
-        Appointment.starts_at <= day_end,
+    return await busy_intervals(
+        ctx.session, tenant_id=ctx.tenant_id, clinic_id=ctx.clinic.id,
+        day=day, doctor_id=doctor_id,
     )
-    if doctor_id is not None:
-        query = query.where(Appointment.doctor_id == doctor_id)
-    rows = (await ctx.session.execute(query)).scalars().all()
-    return [
-        (as_utc_aware(r.starts_at), as_utc_aware(r.ends_at))
-        for r in rows
-        if r.starts_at and r.ends_at
-    ]
 
 
-def _slot_free(starts: datetime, ends: datetime, busy: list[tuple[datetime, datetime]]) -> bool:
-    return all(not (starts < busy_end and ends > busy_start) for busy_start, busy_end in busy)
+# Shared rulebook (booking_validation): the overlap predicate is the
+# same one the dashboard uses.
+_slot_free = slot_free
 
 
 async def _acquire_slot_lock(
@@ -165,18 +146,10 @@ async def _acquire_slot_lock(
     function does not exist — the attempt is swallowed and the partial
     unique index on appointments is the backstop instead.
     """
-    from sqlalchemy import text
-
-    key = struct.unpack(
-        ">q",
-        hashlib.sha256(f"{ctx.tenant_id}:{ctx.clinic.id}:{doctor_id}:{day}".encode()).digest()[:8],
-    )[0]
-    try:
-        await ctx.session.execute(
-            text("SELECT pg_advisory_xact_lock(:key)").bindparams(key=key)
-        )
-    except Exception:  # noqa: BLE001 — lock is best-effort (SQLite has no such function)
-        return
+    await acquire_slot_lock(
+        ctx.session, tenant_id=ctx.tenant_id, clinic_id=ctx.clinic.id,
+        doctor_id=doctor_id, day=day,
+    )
 
 
 def _slot_within_hours(
@@ -190,21 +163,7 @@ def _slot_within_hours(
     the CLINIC's timezone: `starts` may arrive as UTC (the model quotes
     ISO datetimes), while working hours are clinic-local.
     """
-    try:
-        tz = ZoneInfo(ctx.clinic.timezone or "Asia/Riyadh")
-    except Exception:  # noqa: BLE001 — a bad tz string degrades to Riyadh
-        tz = ZoneInfo("Asia/Riyadh")
-    local_start = starts.astimezone(tz)
-    local_end = ends.astimezone(tz)
-    if local_start.date().isoformat() in (doctor.days_off or []):
-        return False
-    hours = _hours_for_day(doctor.working_hours or [], local_start.date()) or _hours_for_day(
-        ctx.clinic.working_hours or [], local_start.date()
-    )
-    if hours is None:
-        return False
-    open_at, close_at = hours
-    return local_start.time() >= open_at and local_end.time() <= close_at
+    return slot_within_hours(clinic=ctx.clinic, doctor=doctor, starts=starts, ends=ends)
 
 
 async def _upsert_patient(ctx: ToolContext, patient_name: str | None) -> None:
@@ -503,30 +462,37 @@ async def _book_appointment(
         doctor = next((d for d in doctors if d.id == doctor_uuid), None)
         if doctor is None:
             raise NotFoundError("doctor not found")
-        # Serialize bookings for this doctor+day (the race: two turns
-        # both see the slot free), then validate the slot is inside the
-        # doctor's working hours — a model-invented time must not book
-        # outside hours or on a day off.
-        await _acquire_slot_lock(ctx, doctor_id=doctor.id, day=starts.date())
-        if not _slot_within_hours(ctx, doctor=doctor, starts=starts, ends=ends):
-            return await _slot_taken(
-                ctx, starts, ends, service, doctor, doctors, reason="outside_hours"
+        # ONE rulebook with the manual path (booking_validation): the
+        # advisory lock, the working-hours check and the overlap check
+        # live there — a model-invented time must not book outside
+        # hours or on a day off, and two turns must not book one slot.
+        try:
+            await validate_slot(
+                ctx.session, tenant_id=ctx.tenant_id, clinic=ctx.clinic,
+                doctor=doctor, starts=starts, ends=ends, now=now,
             )
-        busy = await _busy_intervals(ctx, day=starts.date(), doctor_id=doctor.id)
-        if not _slot_free(starts, ends, busy):
-            return await _slot_taken(ctx, starts, ends, service, doctor, doctors)
+        except SlotRejected as rejected:
+            return await _slot_taken(
+                ctx, starts, ends, service, doctor, doctors, reason=rejected.reason
+            )
         chosen = doctor
     else:
         # No doctor requested: take the first doctor actually free then.
         chosen = None
         any_within_hours = False
         for candidate in doctors:
-            await _acquire_slot_lock(ctx, doctor_id=candidate.id, day=starts.date())
-            if not _slot_within_hours(ctx, doctor=candidate, starts=starts, ends=ends):
+            await acquire_slot_lock(
+                ctx.session, tenant_id=ctx.tenant_id, clinic_id=ctx.clinic.id,
+                doctor_id=candidate.id, day=starts.date())
+            if not slot_within_hours(
+                clinic=ctx.clinic, doctor=candidate, starts=starts, ends=ends
+            ):
                 continue
             any_within_hours = True
-            candidate_busy = await _busy_intervals(ctx, day=starts.date(), doctor_id=candidate.id)
-            if _slot_free(starts, ends, candidate_busy):
+            clash = await find_overlapping(
+                ctx.session, tenant_id=ctx.tenant_id, clinic_id=ctx.clinic.id,
+                doctor_id=candidate.id, starts=starts, ends=ends)
+            if clash is None:
                 chosen = candidate
                 break
         if chosen is None:
@@ -647,23 +613,32 @@ async def _propose_booking(
         doctor = next((d for d in doctors if d.id == doctor_uuid), None)
         if doctor is None:
             raise NotFoundError("doctor not found")
-        if not _slot_within_hours(ctx, doctor=doctor, starts=starts, ends=ends):
+        # Validated by the shared rulebook (booking_validation) — no
+        # advisory lock here: a proposal books nothing, and the commit
+        # re-validates under the lock.
+        if not slot_within_hours(clinic=ctx.clinic, doctor=doctor, starts=starts, ends=ends):
             return await _slot_taken(
                 ctx, starts, ends, service, doctor, doctors, reason="outside_hours"
             )
-        busy = await _busy_intervals(ctx, day=starts.date(), doctor_id=doctor.id)
-        if not _slot_free(starts, ends, busy):
+        if await find_overlapping(
+            ctx.session, tenant_id=ctx.tenant_id, clinic_id=ctx.clinic.id,
+            doctor_id=doctor.id, starts=starts, ends=ends,
+        ) is not None:
             return await _slot_taken(ctx, starts, ends, service, doctor, doctors)
         chosen = doctor
     else:
         chosen = None
         any_within_hours = False
         for candidate in doctors:
-            if not _slot_within_hours(ctx, doctor=candidate, starts=starts, ends=ends):
+            if not slot_within_hours(
+                clinic=ctx.clinic, doctor=candidate, starts=starts, ends=ends
+            ):
                 continue
             any_within_hours = True
-            candidate_busy = await _busy_intervals(ctx, day=starts.date(), doctor_id=candidate.id)
-            if _slot_free(starts, ends, candidate_busy):
+            clash = await find_overlapping(
+                ctx.session, tenant_id=ctx.tenant_id, clinic_id=ctx.clinic.id,
+                doctor_id=candidate.id, starts=starts, ends=ends)
+            if clash is None:
                 chosen = candidate
                 break
         if chosen is None:
@@ -801,21 +776,27 @@ async def _propose_reschedule(
         return {"status": "slot_taken", "reason": "past", "note": "الوقت ده عدى — اختار وقت تاني."}
     doctors = await _load_doctors(ctx)
     doctor = next((d for d in doctors if d.id == resolved.doctor_id), None)
-    if doctor is not None:
-        if not _slot_within_hours(ctx, doctor=doctor, starts=new_start, ends=new_end):
-            alternatives = await _free_slots_for_day(
-                ctx, day=new_start.date(), duration_minutes=duration, doctor=doctor, doctors=doctors
-            )
-            return {
-                "status": "slot_taken",
-                "reason": "outside_hours",
-                "alternatives": alternatives,
-                "note": "الوقت ده بره مواعيد عمل الدكتور — البدائل المتاحة هي دي بس.",
-            }
-    busy = await _busy_intervals(ctx, day=new_start.date(), doctor_id=resolved.doctor_id)
-    old_start = as_utc_aware(resolved.starts_at)
-    busy = [(s, e) for s, e in busy if not (old_start and s == old_start)]
-    if not _slot_free(new_start, new_end, busy):
+    # Same shared rules as the commit (booking_validation) — working
+    # hours, then any overlapping interval — but no advisory lock: a
+    # proposal moves nothing, and the commit re-validates under the
+    # lock. The appointment itself is excluded by id, and a
+    # doctor-less move is checked against the clinic's hours and other
+    # doctor-less appointments only.
+    if not slot_within_hours(clinic=ctx.clinic, doctor=doctor, starts=new_start, ends=new_end):
+        alternatives = await _free_slots_for_day(
+            ctx, day=new_start.date(), duration_minutes=duration, doctor=doctor, doctors=doctors
+        )
+        return {
+            "status": "slot_taken",
+            "reason": "outside_hours",
+            "alternatives": alternatives,
+            "note": "الوقت ده بره مواعيد عمل الدكتور — البدائل المتاحة هي دي بس.",
+        }
+    if await find_overlapping(
+        ctx.session, tenant_id=ctx.tenant_id, clinic_id=ctx.clinic.id,
+        doctor_id=resolved.doctor_id, starts=new_start, ends=new_end,
+        exclude_appointment_id=resolved.id,
+    ) is not None:
         alternatives = await _free_slots_for_day(
             ctx, day=new_start.date(), duration_minutes=duration, doctor=doctor, doctors=doctors
         )
@@ -1044,33 +1025,30 @@ async def _reschedule_appointment(
         return {"status": "slot_taken", "reason": "past", "note": "الوقت ده عدى — اختار وقت تاني."}
     doctors = await _load_doctors(ctx)
     doctor = next((d for d in doctors if d.id == resolved.doctor_id), None)
-    if doctor is not None:
-        # Same race + hours guards as booking: serialize this doctor+day,
-        # and refuse a time outside the doctor's working hours.
-        await _acquire_slot_lock(ctx, doctor_id=doctor.id, day=new_start.date())
-        if not _slot_within_hours(ctx, doctor=doctor, starts=new_start, ends=new_end):
-            alternatives = await _free_slots_for_day(
-                ctx, day=new_start.date(), duration_minutes=duration, doctor=doctor, doctors=doctors
-            )
-            return {
-                "status": "slot_taken",
-                "reason": "outside_hours",
-                "alternatives": alternatives,
-                "note": "الوقت ده بره مواعيد عمل الدكتور — البدائل المتاحة هي دي بس.",
-            }
-    busy = await _busy_intervals(ctx, day=new_start.date(), doctor_id=resolved.doctor_id)
-    # The appointment itself occupies its old slot — exclude it.
-    old_start = as_utc_aware(resolved.starts_at)
-    busy = [(s, e) for s, e in busy if not (old_start and s == old_start)]
-    if not _slot_free(new_start, new_end, busy):
+    # ONE rulebook with the manual path (booking_validation): the
+    # advisory lock, the working-hours check and the overlap check live
+    # there. The appointment itself is excluded by id, and a
+    # doctor-less move is checked against the clinic's hours and other
+    # doctor-less appointments only.
+    try:
+        await validate_slot(
+            ctx.session, tenant_id=ctx.tenant_id, clinic=ctx.clinic,
+            doctor=doctor, starts=new_start, ends=new_end,
+            exclude_appointment_id=resolved.id, now=now,
+        )
+    except SlotRejected as rejected:
         alternatives = await _free_slots_for_day(
             ctx, day=new_start.date(), duration_minutes=duration, doctor=doctor, doctors=doctors
         )
+        notes = {
+            "outside_hours": "الوقت ده بره مواعيد عمل الدكتور — البدائل المتاحة هي دي بس.",
+            "taken": "الوقت ده محجوز — البدائل المتاحة هي دي بس.",
+        }
         return {
             "status": "slot_taken",
-            "reason": "taken",
+            "reason": rejected.reason,
             "alternatives": alternatives,
-            "note": "الوقت ده محجوز — البدائل المتاحة هي دي بس.",
+            "note": notes.get(rejected.reason, notes["taken"]),
         }
     # The update can still collide at the DB level (another turn booked
     # the same slot after our check): the partial unique index fires, and

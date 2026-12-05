@@ -58,7 +58,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, select
@@ -1027,6 +1027,10 @@ class AppointmentCreateRequest(BaseModel):
     notes: str | None = None
     conversation_id: str | None = None
     preferred_time: str | None = None
+    # Idempotency key for this booking (client-generated, one per
+    # booking): a retried call carrying the same key returns the
+    # already-created appointment (200) instead of booking twice.
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 @router.get("/appointments")
@@ -1084,15 +1088,29 @@ async def list_appointments(
 
 @router.post("/appointments", status_code=201)
 async def create_appointment(
-    body: AppointmentCreateRequest, clinic_id: str | None = None,
+    body: AppointmentCreateRequest, response: Response,
+    clinic_id: str | None = None,
     auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
 ):
     """Staff booking. A confirmed appointment with a start time enqueues
     its confirmation + reminder jobs; a booking with no ``starts_at``
     is a ``requested`` booking request (status forced to ``requested``).
-    A confirmed slot overlapping another confirmed appointment for the
-    same doctor is a 409 (the dashboard's write-race guard, server-side).
+
+    Validation is the ONE shared rulebook with the agent path
+    (``app.modules.ai.agents.clinic.booking_validation``): a past slot
+    is 422, a slot outside the doctor's (or, for a doctor-less booking,
+    the clinic's) working hours or overlapping another confirmed or
+    requested appointment for the same doctor is 409, and the
+    check+insert is serialized per doctor+day with a PostgreSQL
+    advisory lock. A retried call carrying the same ``idempotency_key``
+    returns the already-created row (200, no second booking); a race
+    that slips past the check hits the partial unique index and is a
+    409, not a 500.
     """
+    from sqlalchemy.exc import IntegrityError
+
+    from app.modules.ai.agents.clinic import booking_validation as _bv
+
     clinic = await _resolve_clinic(session, auth, clinic_id)
     status = body.status if body.status in APPOINTMENT_STATUSES else "confirmed"
     if body.starts_at is None:
@@ -1124,22 +1142,31 @@ async def create_appointment(
     # read as clinic-local, like the agent's ``_parse_starts_at``.
     starts_at = _as_utc(starts_at, clinic.timezone)
     ends_at = _as_utc(ends_at, clinic.timezone)
-    if status == "confirmed" and starts_at is not None:
-        clash = (
-            await session.execute(
-                select(Appointment).where(
-                    Appointment.tenant_id == clinic.tenant_id,
-                    Appointment.clinic_id == clinic.id,
-                    Appointment.status == "confirmed",
-                    Appointment.starts_at < ends_at,
-                    Appointment.ends_at > starts_at,
-                    Appointment.doctor_id == (doctor.id if doctor else None)
-                    if doctor else Appointment.doctor_id.is_(None),
-                ).limit(1)
-            )
-        ).scalar_one_or_none()
-        if clash is not None:
-            raise HTTPException(status_code=409, detail="slot already booked")
+    # Idempotent retry: the same key already booked this appointment.
+    if body.idempotency_key:
+        existing = await _bv.find_by_idempotency_key(
+            session, tenant_id=clinic.tenant_id, clinic_id=clinic.id,
+            idempotency_key=body.idempotency_key)
+        if existing is not None:
+            response.status_code = 200
+            return _appointment_out(existing)
+    if status in ("confirmed", "requested") and starts_at is not None:
+        # ONE rulebook with the agent path (booking_validation): past is
+        # 422, outside working hours or an overlapping appointment is 409.
+        try:
+            await _bv.validate_slot(
+                session, tenant_id=clinic.tenant_id, clinic=clinic,
+                doctor=doctor, starts=starts_at, ends=ends_at)
+        except _bv.SlotRejected as rejected:
+            if rejected.reason == "past":
+                raise HTTPException(status_code=422, detail="cannot book a past time") from rejected
+            if rejected.reason == "outside_hours":
+                raise HTTPException(
+                    status_code=409,
+                    detail="outside the doctor's working hours"
+                    if doctor is not None
+                    else "outside the clinic's working hours") from rejected
+            raise HTTPException(status_code=409, detail="slot already booked") from rejected
     appt = Appointment(
         tenant_id=clinic.tenant_id, clinic_id=clinic.id,
         patient_phone=body.patient_phone, patient_name=body.patient_name,
@@ -1152,9 +1179,18 @@ async def create_appointment(
         source=body.source or "staff", notes=body.notes,
         conversation_id=_parse_uuid(body.conversation_id),
         preferred_time=body.preferred_time,
+        idempotency_key=body.idempotency_key,
     )
-    session.add(appt)
-    await session.flush()
+    # The insert is the last line of defense against a double booking:
+    # the partial unique index on (clinic, doctor, starts_at) fires if
+    # another booking slipped through. A savepoint rolls back ONLY this
+    # insert, and the caller gets a 409 instead of a 500.
+    try:
+        async with session.begin_nested():
+            session.add(appt)
+            await session.flush()
+    except IntegrityError:
+        raise HTTPException(status_code=409, detail="slot already booked") from None
     if status == "confirmed" and starts_at is not None:
         await _enqueue_appointment_jobs(session, clinic, appt)
     await _audit(session, auth, action="appointment.created", resource_type="appointment",
@@ -1250,20 +1286,22 @@ async def reschedule_appointment(
 ):
     """Dashboard calendar reschedule (manager+).
 
-    Validates the new slot exactly like the booking path (same
-    server-side helpers as the agent's ``_reschedule_appointment``):
-    past slots are 422, a slot outside the doctor's working hours or
-    already taken by another confirmed appointment is 409, and a
-    retried call carrying the same ``idempotency_key`` returns the
-    already-moved row instead of moving it again. The moved
-    appointment's old reminders are cancelled and fresh confirmation +
-    reminder jobs are armed for the new time.
+    Validates the new slot with the ONE shared rulebook
+    (``app.modules.ai.agents.clinic.booking_validation``) — the same
+    rules as the agent's ``_reschedule_appointment`` and the manual
+    booking path: past slots are 422, a slot outside the doctor's (or,
+    for a doctor-less move, the clinic's) working hours or overlapping
+    another confirmed or requested appointment for the same doctor is
+    409, and a retried call carrying the same ``idempotency_key``
+    returns the already-moved row instead of moving it again. The
+    moved appointment's old reminders are cancelled and fresh
+    confirmation + reminder jobs are armed for the new time.
     """
     from sqlalchemy.exc import IntegrityError
 
+    from app.modules.ai.agents.clinic import booking_validation as _bv
     from app.modules.ai.agents.clinic.jobs import cancel_pending_jobs
-    from app.modules.ai.agents.clinic.tools import appointments as _tools
-    from app.modules.ai.agents.clinic.tools._shared import ToolContext, as_utc_aware
+    from app.modules.ai.agents.clinic.tools._shared import as_utc_aware
 
     _require_manage(auth)
     aid = _parse_uuid(appointment_id)
@@ -1280,13 +1318,8 @@ async def reschedule_appointment(
         raise HTTPException(
             status_code=409, detail=f"cannot reschedule a {appt.status} appointment")
 
-    ctx = ToolContext(
-        session=session, tenant_id=clinic.tenant_id, clinic=clinic,
-        conversation_id=appt.conversation_id or uuid.uuid4(),
-        patient_phone=appt.patient_phone, patient_name=appt.patient_name,
-    )
-    now = _tools._clinic_now(ctx)
-    starts = _tools._parse_starts_at(body.starts_at.isoformat(), now=now)
+    now = _bv.clinic_now(clinic.timezone)
+    starts = _bv.parse_starts_at(body.starts_at.isoformat(), now=now)
     # Already at exactly the requested time: a no-op, not a second move
     # (covers a retry whose first attempt committed but lost the reply).
     if appt.status == "confirmed" and appt.starts_at is not None and as_utc_aware(appt.starts_at) == starts.astimezone(UTC):
@@ -1313,7 +1346,7 @@ async def reschedule_appointment(
         service = (await session.execute(select(ClinicService).where(ClinicService.id == appt.service_id))).scalar_one_or_none()
 
     if body.ends_at is not None:
-        ends = _tools._parse_starts_at(body.ends_at.isoformat(), now=now)
+        ends = _bv.parse_starts_at(body.ends_at.isoformat(), now=now)
         if ends <= starts:
             raise HTTPException(status_code=422, detail="ends_at must be after starts_at")
     else:
@@ -1326,38 +1359,31 @@ async def reschedule_appointment(
         ends = starts + timedelta(minutes=minutes)
 
     doctor_id = doctor.id if doctor else None
-    if doctor is not None:
-        # Same race + hours guards as booking: serialize this doctor+day,
-        # and refuse a time outside the doctor's working hours.
-        await _tools._acquire_slot_lock(ctx, doctor_id=doctor.id, day=starts.date())
-        if not _tools._slot_within_hours(ctx, doctor=doctor, starts=starts, ends=ends):
+    # ONE rulebook with the agent path and the manual booking path
+    # (booking_validation): past is 422 (checked above too, before the
+    # doctor/service lookup, so the precedence is unchanged),
+    # outside working hours or an overlapping confirmed/requested
+    # appointment for the same doctor — or, for a doctor-less move,
+    # another doctor-less one — is 409. The advisory lock serializes
+    # this move per doctor+day, and the appointment itself is excluded
+    # from the overlap check. The partial unique index on (clinic,
+    # doctor, starts_at) is the backstop for anything that slips
+    # through, including a requested row holding the same slot.
+    try:
+        await _bv.validate_slot(
+            session, tenant_id=clinic.tenant_id, clinic=clinic,
+            doctor=doctor, starts=starts, ends=ends,
+            exclude_appointment_id=appt.id, now=now)
+    except _bv.SlotRejected as rejected:
+        if rejected.reason == "past":
+            raise HTTPException(status_code=422, detail="cannot reschedule to a past time") from rejected
+        if rejected.reason == "outside_hours":
             raise HTTPException(
-                status_code=409, detail="new time is outside the doctor's working hours")
-    # Slot-free check, exactly like the dashboard booking path
-    # (``create_appointment``): an overlapping confirmed appointment
-    # for the SAME doctor — or, for a doctor-less appointment, another
-    # doctor-less one — is a 409. The appointment itself is excluded.
-    # (The agent's ``_busy_intervals`` with ``doctor_id=None`` would
-    # return every doctor's appointments that day, which is too strict
-    # for a doctor-less move.) The partial unique index on
-    # (clinic, doctor, starts_at) is the backstop for anything that
-    # slips through, including a requested row holding the same slot.
-    clash = (
-        await session.execute(
-            select(Appointment).where(
-                Appointment.tenant_id == clinic.tenant_id,
-                Appointment.clinic_id == clinic.id,
-                Appointment.id != appt.id,
-                Appointment.status == "confirmed",
-                Appointment.starts_at < ends.astimezone(UTC),
-                Appointment.ends_at > starts.astimezone(UTC),
-                Appointment.doctor_id == doctor_id
-                if doctor_id is not None else Appointment.doctor_id.is_(None),
-            ).limit(1)
-        )
-    ).scalar_one_or_none()
-    if clash is not None:
-        raise HTTPException(status_code=409, detail="slot already booked")
+                status_code=409,
+                detail="new time is outside the doctor's working hours"
+                if doctor is not None
+                else "new time is outside the clinic's working hours") from rejected
+        raise HTTPException(status_code=409, detail="slot already booked") from rejected
 
     # The update can still collide at the DB level (another booking took
     # the slot after our check): the partial unique index fires, and the

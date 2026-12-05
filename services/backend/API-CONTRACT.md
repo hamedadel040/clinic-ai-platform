@@ -197,12 +197,28 @@ filtered list (`{appointments: […]}`).
 ### `POST /api/appointments` — 201 · Bearer (any staff)
 Request: `{patient_phone, patient_name?, doctor_id?, doctor_name?,
 service_id?, service_name?, price?, starts_at?, ends_at?, status?,
-source?=staff, notes?, conversation_id?, preferred_time?}`.
+source?=staff, notes?, conversation_id?, preferred_time?,
+idempotency_key?}`.
 `service_id`/`doctor_id` must belong to the clinic (**422**).
-No `starts_at` forces `status=requested`. A confirmed slot overlapping
-another confirmed appointment for the same doctor → **409**. A
-confirmed appointment enqueues its confirmation job (now) + 24 h / 2 h
-reminder jobs (future ones only). Response: `<Appointment>`.
+No `starts_at` forces `status=requested`. Validation is the ONE shared
+rulebook with the agent path
+(`app.modules.ai.agents.clinic.booking_validation`, audit §3e): a past
+slot is **422**; a slot outside the doctor's working hours — or, for a
+doctor-less booking, the clinic's hours — or overlapping any confirmed
+or requested appointment for the same doctor (any overlapping
+interval, not just an identical start) is **409** (`slot already
+booked`); a clinic/doctor with no working hours configured for that
+weekday rejects the slot (**409**). The check+insert is serialized per
+doctor+day with a PostgreSQL advisory lock, and the partial unique
+index on (clinic, doctor, starts_at) is the backstop for a race that
+slips through (also **409**, not 500). A confirmed appointment
+enqueues its confirmation job (now) + 24 h / 2 h reminder jobs (future
+ones only). Response: `<Appointment>`.
+**Idempotency**: a retried call carrying the same `idempotency_key`
+(one key per booking, client-generated) returns the already-created
+row (**200**, no second booking); the key is stored on the appointment
+(`idempotency_key`, partial unique index on (clinic,
+idempotency_key)).
 
 ### `GET /api/appointments/{id}` — Bearer (tenant-checked, 404 across tenants)
 
@@ -222,15 +238,19 @@ Shorthand for `PATCH … {status: "cancelled"}`.
 Request: `{starts_at (ISO datetime, required), ends_at?,
 doctor_id?, service_id?, idempotency_key?, notes?}`. A naive
 `starts_at` is read as clinic-local; an aware one is converted.
-Validates the new slot exactly like the booking path: a past slot is
-**422**; a time outside the doctor's working hours or overlapping
-another confirmed appointment for the same doctor is **409** (`slot
-already booked`); a cancelled / completed / no_show appointment cannot
-be rescheduled (**409**). Unknown `doctor_id` / `service_id` for the
-clinic is **422**. On success the appointment moves to the new time
-(`status` becomes `confirmed`), its old pending reminder /
-confirmation jobs are cancelled and fresh ones are armed for the new
-time, and an audit row (`appointment.rescheduled`) is written.
+Validates the new slot with the ONE shared rulebook
+(`app.modules.ai.agents.clinic.booking_validation`, audit §3e) — the
+same rules as the agent's `_reschedule_appointment` and the manual
+booking path: a past slot is **422**; a time outside the doctor's (or,
+for a doctor-less move, the clinic's) working hours or overlapping
+another confirmed or requested appointment for the same doctor is
+**409** (`slot already booked`); a cancelled / completed / no_show
+appointment cannot be rescheduled (**409**). Unknown `doctor_id` /
+`service_id` for the clinic is **422**. On success the appointment
+moves to the new time (`status` becomes `confirmed`), its old pending
+reminder / confirmation jobs are cancelled and fresh ones are armed
+for the new time, and an audit row (`appointment.rescheduled`) is
+written.
 **Idempotency**: a retried call carrying the same `idempotency_key`
 returns the already-moved row (200, no second move); the key is stored
 on the appointment (`reschedule_idempotency_key`, migration 005). A
