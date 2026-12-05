@@ -1444,6 +1444,8 @@ async def update_appointment(
     validated) plus ``notes``, ``patient_name``, ``service_name``,
     ``doctor_name``, ``price`` and ``preferred_time``.
     """
+    from app.modules.ai.agents.clinic.jobs import cancel_pending_jobs
+
     _require_manage(auth)
     aid = _parse_uuid(appointment_id)
     appt = (await session.execute(select(Appointment).where(Appointment.id == aid))).scalar_one_or_none() if aid else None

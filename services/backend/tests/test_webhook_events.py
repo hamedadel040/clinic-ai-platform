@@ -168,6 +168,28 @@ class TestWebhookEventColumns(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][0], hashlib.sha256(raw).hexdigest())
 
+    def test_index_backfilled_on_stale_db(self):
+        # A dev DB created before migration 012 has the two columns
+        # (backfilled by _ensure_dashboard_columns) but no unique index,
+        # so the ON CONFLICT insert fails with "ON CONFLICT clause does
+        # not match any PRIMARY KEY or UNIQUE constraint". init_db must
+        # create the index on such a stale database.
+        import sqlalchemy as _sa
+
+        from app.core.db import _ensure_dashboard_indexes
+
+        engine = _sa.create_engine("sqlite://")
+        with engine.begin() as conn:
+            conn.execute(_sa.text(
+                "CREATE TABLE webhook_events ("
+                "id TEXT PRIMARY KEY, provider VARCHAR(63), "
+                "external_event_id TEXT)"
+            ))
+            _ensure_dashboard_indexes(conn)
+            _ensure_dashboard_indexes(conn)  # idempotent on re-run
+            names = {i["name"] for i in _sa.inspect(conn).get_indexes("webhook_events")}
+        self.assertIn("uq_webhook_events_provider_external", names)
+
 
 if __name__ == "__main__":
     unittest.main()

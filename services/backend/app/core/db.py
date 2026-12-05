@@ -228,6 +228,7 @@ async def init_db() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_ensure_dashboard_columns)
+        await conn.run_sync(_ensure_dashboard_indexes)
 
 
 # Columns added after 001_init.sql (see migrations/002_dashboard_api.sql).
@@ -310,3 +311,38 @@ def _ensure_dashboard_columns(sync_conn) -> None:
             sync_conn.execute(
                 _sa.text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
             )
+
+
+# Unique indexes added after a table was created (see _DASHBOARD_COLUMNS).
+# ``create_all`` never adds an index to an existing table either, so a
+# database created before the index existed keeps accepting duplicates —
+# and an INSERT ... ON CONFLICT naming it fails outright on SQLite
+# ("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE
+# constraint"). Same DDL as the migration; IF NOT EXISTS keeps it safe
+# to run on every boot.
+_DASHBOARD_INDEXES: tuple[tuple[str, str, str], ...] = (
+    # 012_webhook_event_columns: the S10 replay guard. A dev DB created
+    # before main 759eff08 has the two columns (backfilled above) but no
+    # index, so every signed webhook delivery died in the tests with the
+    # ON CONFLICT error above instead of storing the event.
+    (
+        "webhook_events",
+        "uq_webhook_events_provider_external",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_webhook_events_provider_external "
+        "ON webhook_events (provider, external_event_id)",
+    ),
+)
+
+
+def _ensure_dashboard_indexes(sync_conn) -> None:
+    """Create any dashboard unique index missing from an existing database."""
+    import sqlalchemy as _sa
+
+    inspector = _sa.inspect(sync_conn)
+    for table, name, ddl in _DASHBOARD_INDEXES:
+        try:
+            existing = {i["name"] for i in inspector.get_indexes(table)}
+        except Exception:
+            continue  # table itself missing — create_all above owns that
+        if name not in existing:
+            sync_conn.execute(_sa.text(ddl))
