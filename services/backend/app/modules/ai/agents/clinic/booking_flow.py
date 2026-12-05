@@ -217,7 +217,9 @@ async def discard_draft(
     await clear_booking_draft(session, tenant_id, conversation_id)
 
 
-def _local_label(starts_at_iso: str | None, timezone: str | None) -> str | None:
+def _local_label(
+    starts_at_iso: str | None, timezone: str | None, language: str = "ar"
+) -> str | None:
     if not starts_at_iso:
         return None
     try:
@@ -228,18 +230,40 @@ def _local_label(starts_at_iso: str | None, timezone: str | None) -> str | None:
         tz = ZoneInfo(timezone or "Asia/Riyadh")
     except Exception:  # noqa: BLE001 — a bad tz string degrades to UTC
         tz = ZoneInfo("Asia/Riyadh")
-    return format_datetime_label(moment.astimezone(tz))
+    return format_datetime_label(moment.astimezone(tz), language)
 
 
-def confirmation_text(*, action: str, view: dict, timezone: str | None) -> str:
+def confirmation_text(
+    *, action: str, view: dict, timezone: str | None, language: str = "ar"
+) -> str:
     """The patient-facing confirmation — generated from the READ-BACK.
 
     Numerals here come from the committed DB row (a verified fact),
     never from a model draft. Keep the wording fixed: the model never
-    phrases a booking confirmation.
+    phrases a booking confirmation. ``language`` is "ar" (default) or
+    "en" — the reply speaks the same language as the model replies;
+    anything else falls back to Arabic. Service and doctor names are
+    the clinic's stored names, in whatever language the clinic wrote
+    them; only the frame and the date/time label are translated.
     """
     service = view.get("service_name") or "الخدمة"
     doctor = view.get("doctor_name")
+    if language == "en":
+        # The read-back view's label is the Arabic one the tools build;
+        # rebuild it in English from the stored instant instead.
+        label = _local_label(view.get("starts_at"), timezone, "en") or ""
+        who = f" with {doctor}" if doctor else ""
+        if action == "cancel":
+            text = f"Your appointment has been cancelled ✅ {service}{who}"
+        elif action == "reschedule":
+            text = f"Your appointment has been moved ✅ {service}{who} — New time {label}"
+        else:
+            text = f"Your booking is confirmed ✅ {service}{who}, {label}"
+        price = view.get("price")
+        currency = view.get("currency")
+        if action == "book" and price is not None:
+            text += f" — Price: {price} {currency or ''}".rstrip()
+        return text + "."
     label = view.get("label") or _local_label(view.get("starts_at"), timezone) or ""
     who = f" مع {doctor}" if doctor else ""
     if action == "cancel":
@@ -255,9 +279,21 @@ def confirmation_text(*, action: str, view: dict, timezone: str | None) -> str:
     return text + "."
 
 
-def slot_taken_text(*, alternatives: list, timezone: str | None) -> str:
-    """The slot-vanished reply — alternatives come from the server, in labels."""
+def slot_taken_text(
+    *, alternatives: list, timezone: str | None, language: str = "ar"
+) -> str:
+    """The slot-vanished reply — alternatives come from the server, in labels.
+
+    The sentence around the labels follows ``language`` ("ar" default,
+    "en"); the alternative labels themselves are the tool-built ones
+    and stay in the language the tools rendered them in.
+    """
     labels = [a.get("label") for a in (alternatives or []) if a.get("label")]
+    if language == "en":
+        if not labels:
+            return "Unfortunately that time was just taken, and there is no alternative that day — shall I look for another day?"
+        shown = ", ".join(labels[:4])
+        return f"Unfortunately that time was just taken before I could confirm — here are the times available now: {shown}. Would you like one of them?"
     if not labels:
         return "الوقت ده اتحجز للأسف قبل ما أكّد، ومفيش بديل في اليوم ده — تحب أدوّر لك في يوم تاني؟"
     shown = "، ".join(labels[:4])

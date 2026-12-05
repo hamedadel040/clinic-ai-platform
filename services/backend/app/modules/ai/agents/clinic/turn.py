@@ -590,6 +590,21 @@ async def run_clinic_turn(
         return _out(reply=None, blocked_reason="no_clinic_configured")
 
     _t0 = time.monotonic()
+    # The language the patient is served in — the caller's style
+    # directive wins, else the clinic's stored response_language.
+    # Code-generated replies (booking confirmations, the slot-vanished
+    # note) must speak the same language as the model replies; an
+    # English patient must never get an Arabic confirmation. "auto"
+    # stays Arabic here — the code cannot know which language the model
+    # would have picked for this patient.
+    _reply_language = (
+        (params.style_directive.response_language if params.style_directive else None)
+        or getattr(clinic, "response_language", None)
+        or "ar"
+    )
+    if _reply_language != "en":
+        _reply_language = "ar"
+
     state = await load_state(session, params.tenant_id, params.conversation_id)
     _timings["state_load_s"] = round(time.monotonic() - _t0, 3)
     state_version = state.state_version if state else 0
@@ -828,6 +843,7 @@ async def run_clinic_turn(
                         action=draft.get("action") or "book",
                         view=_outcome["view"],
                         timezone=params.clinic_timezone or clinic.timezone,
+                        language=_reply_language,
                     ),
                     state_version=state_version,
                     grounding="verified_readback",
@@ -838,6 +854,7 @@ async def run_clinic_turn(
                     reply=booking_flow.slot_taken_text(
                         alternatives=_outcome.get("alternatives") or [],
                         timezone=params.clinic_timezone or clinic.timezone,
+                        language=_reply_language,
                     ),
                     state_version=state_version,
                     grounding="verified_readback",
