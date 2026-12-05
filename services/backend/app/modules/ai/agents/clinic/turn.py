@@ -173,6 +173,12 @@ class TurnOutcome:
     # filled slots, what was done, why, priority, channel/window. The
     # caller stores it on the handover row it records.
     handover_packet: dict | None = None
+    # Per-stage timings (seconds, wall clock) — latency instrumentation:
+    # total_s plus one key per stage (client_resolve_s, clinic_load_s,
+    # state_load_s, medical_gate_s, draft_s, context_load_s, runner_s,
+    # grounding_s, verifier_s, state_patch_s, handover_packet_s) and a
+    # nested ``runner`` dict from the runner (per model call + per tool).
+    timings: dict = field(default_factory=dict)
 
 
 async def _load_clinic(session: AsyncSession, tenant_id: uuid.UUID) -> Clinic | None:
@@ -508,6 +514,17 @@ async def run_clinic_turn(
 ) -> TurnOutcome:
     """One clinic turn through the whole stack."""
     started = time.monotonic()
+    # Latency instrumentation: stage durations (seconds) recorded here
+    # and attached to every TurnOutcome via _out().
+    _timings: dict = {}
+
+    def _out(**kwargs) -> TurnOutcome:
+        t = dict(_timings)
+        t["total_s"] = round(time.monotonic() - started, 3)
+        kwargs["timings"] = t
+        return TurnOutcome(**kwargs)
+
+    _t0 = time.monotonic()
     if model_client is not None:
         client = model_client
     else:
@@ -517,6 +534,7 @@ async def run_clinic_turn(
         from app.modules.ai.agents.clinic.llm_keys import model_client_for_tenant
 
         client = await model_client_for_tenant(session, params.tenant_id)
+    _timings["client_resolve_s"] = round(time.monotonic() - _t0, 3)
     _runner = runner or SimpleRunner(client=client)
 
     turn = build_turn(
@@ -526,11 +544,15 @@ async def run_clinic_turn(
         transcript=params.transcript,
     )
 
+    _t0 = time.monotonic()
     clinic = await _load_clinic(session, params.tenant_id)
+    _timings["clinic_load_s"] = round(time.monotonic() - _t0, 3)
     if clinic is None:
-        return TurnOutcome(reply=None, blocked_reason="no_clinic_configured")
+        return _out(reply=None, blocked_reason="no_clinic_configured")
 
+    _t0 = time.monotonic()
     state = await load_state(session, params.tenant_id, params.conversation_id)
+    _timings["state_load_s"] = round(time.monotonic() - _t0, 3)
     state_version = state.state_version if state else 0
 
     async def _packet_for(reason: str, note: str | None, tool_calls: list | None = None) -> dict | None:
@@ -542,7 +564,8 @@ async def run_clinic_turn(
         try:
             from app.modules.ai.handover import build_handover_packet
 
-            return await build_handover_packet(
+            _pt0 = time.monotonic()
+            packet = await build_handover_packet(
                 session,
                 params.tenant_id,
                 conversation_id=params.conversation_id,
@@ -552,6 +575,10 @@ async def run_clinic_turn(
                 tool_calls=tool_calls,
                 patient_phone=params.patient_phone,
             )
+            _timings["handover_packet_s"] = round(
+                _timings.get("handover_packet_s", 0.0) + (time.monotonic() - _pt0), 3
+            )
+            return packet
         except Exception:  # noqa: BLE001 — packet is best-effort
             logger.exception("clinic.handover_packet_failed")
             return None
@@ -584,10 +611,12 @@ async def run_clinic_turn(
     # `emergency` (red-flag wording, gates even with booking words),
     # `medical`, and `possibly_clinical` (unsure → clinical).
     if turn.text:
+        _t0 = time.monotonic()
         _medical_class = classify_medical(turn.text)
+        _timings["medical_gate_s"] = round(time.monotonic() - _t0, 3)
         if _medical_class == "emergency":
             logger.info("clinic.emergency_handover_text")
-            return TurnOutcome(
+            return _out(
                 reply=EMERGENCY_ACK,
                 handover_reason="emergency",
                 handover_note="text:emergency",
@@ -596,7 +625,7 @@ async def run_clinic_turn(
             )
         if _medical_class in ("medical", "possibly_clinical"):
             logger.info("clinic.medical_handover_text tier=%s", _medical_class)
-            return TurnOutcome(
+            return _out(
                 reply=await _outside_hours_reply(MEDICAL_QUESTION_ACK, "medical"),
                 handover_reason="medical",
                 handover_note=f"text:{_medical_class}",
@@ -633,7 +662,7 @@ async def run_clinic_turn(
                 key,
                 classified_kind.value,
             )
-            return TurnOutcome(
+            return _out(
                 reply=await _outside_hours_reply(SENSITIVE_IMAGE_ACK, "policy"),
                 handover_reason="policy",
                 handover_note=f"image:{reason}",
@@ -647,7 +676,7 @@ async def run_clinic_turn(
                 "clinic.image_handover_medical storage_key=%s",
                 key,
             )
-            return TurnOutcome(
+            return _out(
                 reply=await _outside_hours_reply(CLINICAL_PHOTO_ACK, "medical"),
                 handover_reason="medical",
                 handover_note="image:clinical_photo",
@@ -667,7 +696,9 @@ async def run_clinic_turn(
     # A draft for a CANCELLATION treats "ألغي" as a confirmation.
     from app.modules.ai.agents.clinic import booking_flow
 
+    _t0 = time.monotonic()
     draft = await booking_flow.load_draft(session, params.tenant_id, params.conversation_id)
+    _timings["draft_s"] = round(time.monotonic() - _t0, 3)
     if draft is not None and turn.text:
         _confirm = booking_flow.is_confirmation(turn.text)
         if not _confirm and draft.get("action") == "cancel":
@@ -681,10 +712,12 @@ async def run_clinic_turn(
                 patient_phone=params.patient_phone,
                 patient_name=params.patient_name,
             )
+            _t0 = time.monotonic()
             _outcome = await booking_flow.commit_draft(session, _ctx, draft)
             await booking_flow.discard_draft(session, params.tenant_id, params.conversation_id)
+            _timings["draft_s"] = round(_timings["draft_s"] + (time.monotonic() - _t0), 3)
             if _outcome.get("outcome") == "committed":
-                return TurnOutcome(
+                return _out(
                     reply=booking_flow.confirmation_text(
                         action=draft.get("action") or "book",
                         view=_outcome["view"],
@@ -695,7 +728,7 @@ async def run_clinic_turn(
                     tool_calls_made=[],
                 )
             if _outcome.get("outcome") == "slot_taken":
-                return TurnOutcome(
+                return _out(
                     reply=booking_flow.slot_taken_text(
                         alternatives=_outcome.get("alternatives") or [],
                         timezone=params.clinic_timezone or clinic.timezone,
@@ -709,7 +742,7 @@ async def run_clinic_turn(
             logger.warning(
                 "clinic.draft_commit_failed reason=%s", _outcome.get("reason")
             )
-            return TurnOutcome(
+            return _out(
                 reply=None,
                 state_version=state_version,
                 blocked_reason=f"commit:{_outcome.get('reason')}",
@@ -723,6 +756,7 @@ async def run_clinic_turn(
             await booking_flow.discard_draft(session, params.tenant_id, params.conversation_id)
             draft = None
 
+    _t0 = time.monotonic()
     shown = list(state.shown_services) if state else []
     shown_line = await _shown_line(session, params.tenant_id, shown)
     # Cross-turn memory the model actually sees: the thread so far
@@ -750,6 +784,7 @@ async def run_clinic_turn(
     )
     draft_line = await _draft_line(draft, params.clinic_timezone or clinic.timezone)
     patient_line = await _patient_line(session, params.tenant_id, params.patient_phone)
+    _timings["context_load_s"] = round(time.monotonic() - _t0, 3)
     has_content = bool(
         turn.text
         or turn.voice_transcript
@@ -776,12 +811,13 @@ async def run_clinic_turn(
     user_message = _message_text(turn, bool(image_urls_for_model))
     if not user_message and not context:
         # Nothing actionable arrived (e.g. an empty body after stripping).
-        return TurnOutcome(
+        return _out(
             reply=None,
             state_version=state_version,
             blocked_reason="empty_turn",
         )
 
+    _t0 = time.monotonic()
     try:
         result: AgentRunResult = await _runner.run(
             session,
@@ -801,7 +837,8 @@ async def run_clinic_turn(
             history=history or None,
         )
     except ModelNotConfigured:
-        return TurnOutcome(
+        _timings["runner_s"] = round(time.monotonic() - _t0, 3)
+        return _out(
             reply=None,
             state_version=state_version,
             blocked_reason="model_not_configured",
@@ -816,12 +853,15 @@ async def run_clinic_turn(
         # claims nothing about booking state, and carries no numeral so
         # grounding never trips on it.
         logger.warning("clinic.turn_model_error error=%s", exc)
-        return TurnOutcome(
+        _timings["runner_s"] = round(time.monotonic() - _t0, 3)
+        return _out(
             reply="حصلت مشكلة مؤقتة في الاتصال ومقدرتش أكمل ردّي دلوقتي — جرّب تبعت رسالتك تاني بعد شوية.",
             state_version=state_version,
             blocked_reason="model_error",
         )
 
+    _timings["runner_s"] = round(time.monotonic() - _t0, 3)
+    _timings["runner"] = result.timings
     deadline_exceeded = (time.monotonic() - started) > deadline_seconds
     grounding = "skipped_no_facts"
     reply: str | None = result.content
@@ -837,6 +877,7 @@ async def run_clinic_turn(
         reply = None
         blocked_reason = "guardrail:medical_advice"
     elif result.content:
+        _t0 = time.monotonic()
         facts = facts_from_tool_calls(result.tool_calls_made)
         if not facts:
             # No tool produced a fact, so grounding has nothing to compare
@@ -868,6 +909,7 @@ async def run_clinic_turn(
                 grounding = "failed"
                 reply = None
                 blocked_reason = f"grounding:{reason}"
+        _timings["grounding_s"] = round(time.monotonic() - _t0, 3)
 
     # State patch: what THIS run actually SHOWED, append-only. A stale
     # version means a concurrent turn moved the row — the lists are
@@ -877,6 +919,7 @@ async def run_clinic_turn(
     new_media = [str(m["image_id"]) for m in result.media if m.get("image_id") is not None]
     final_version = state_version
     if new_shown or new_media:
+        _t0 = time.monotonic()
         patch: dict[str, list[str]] = {}
         if new_shown:
             patch["shown_services"] = new_shown
@@ -893,6 +936,7 @@ async def run_clinic_turn(
         except StaleStateError:
             patched = await apply_patch(session, params.tenant_id, params.conversation_id, patch)
         final_version = patched.state_version
+        _timings["state_patch_s"] = round(time.monotonic() - _t0, 3)
 
     # An empty draft after the runner's one re-ask: say so explicitly
     # instead of returning a silent turn with no reason.
@@ -905,6 +949,7 @@ async def run_clinic_turn(
     if reply is not None:
         from app.modules.ai.agents.clinic.verify import verify_reply
 
+        _t0 = time.monotonic()
         _verifier_reason = await verify_reply(
             session,
             tenant_id=params.tenant_id,
@@ -925,6 +970,7 @@ async def run_clinic_turn(
             ]
             + ([clinic.phone] if getattr(clinic, "phone", None) else []),
         )
+        _timings["verifier_s"] = round(time.monotonic() - _t0, 3)
         if _verifier_reason is not None:
             reply = None
             blocked_reason = f"verifier:{_verifier_reason}"
@@ -957,7 +1003,7 @@ async def run_clinic_turn(
         )
         reply = await _outside_hours_reply(reply, handover_reason)
 
-    return TurnOutcome(
+    return _out(
         reply=reply,
         media=result.media,
         state_version=final_version,
