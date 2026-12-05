@@ -346,7 +346,7 @@ bot-message cap handover) in `tests/test_review2_gaps.py`.
 * `python -m compileall` over the whole tree: clean.
 * `python -c "import app.main"`: succeeds; OpenAPI lists 70+ paths
   (inbox + webhooks + webchat + templates + agent).
-* `python -m pytest tests -q`: 376 passed.
+* `python -m pytest tests -q`: 485 passed (2026-12-05, incl. the 35 Clinic Assistant tests).
 * End-to-end turn against a stub OpenAI-compatible LLM server:
   grounded reply quoting the tool-returned price (see report).
 * Tree scanned for credential-looking strings: none (only placeholder

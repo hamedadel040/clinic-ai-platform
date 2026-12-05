@@ -56,6 +56,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -3008,6 +3009,108 @@ async def simulate_message(
                       for c in outcome.tool_calls_made],
         "tokens_in": outcome.tokens_in, "tokens_out": outcome.tokens_out,
         "messages": [_message_out(m) for m in messages],
+    }
+
+
+# ------------------------------------------------------- Clinic Assistant
+
+class AssistantHistoryItem(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=4000)
+
+
+class AssistantChatRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    history: list[AssistantHistoryItem] = Field(default_factory=list, max_length=8)
+    clinic_id: str | None = None
+
+
+@router.post("/assistant/chat")
+async def assistant_chat(
+    body: AssistantChatRequest, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """Dashboard Clinic Assistant: one staff turn, read-only, stateless.
+
+    The assistant answers the clinic's own staff from the clinic's own
+    records (services/prices, doctors/hours, appointments, patients,
+    inbox, reports). It is SEPARATE from the patient agent (Noor) and
+    never books, cancels, reschedules, sends messages, or changes
+    settings. History is client-held (last ≤8 turns); the backend
+    persists no assistant chat rows — audit trail is ``llm_usage``
+    with ``purpose="assistant"``. No LLM configured → 503 (never a fake
+    reply). A medical question → ``reply: null`` +
+    ``blocked_reason: "medical_refusal"``. A grounding failure after
+    one regen → ``blocked_reason: "grounding_failed"``; a model failure
+    → ``blocked_reason: "model_error"``.
+    """
+    from app.modules.ai.agents.clinic.assistant.medical import classify_staff_medical
+    from app.modules.ai.agents.clinic.assistant.runner import AssistantRunner
+    from app.modules.ai.agents.clinic.assistant.tools import StaffContext
+    from app.modules.ai.agents.clinic.llm import ModelNotConfigured, NullModelClient
+    from app.modules.ai.agents.clinic.llm_keys import (
+        effective_llm_model,
+        model_client_for_tenant,
+    )
+
+    clinic = await _resolve_clinic(session, auth, body.clinic_id)
+    text = body.text.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="text must not be empty")
+    tier = classify_staff_medical(text)
+    if tier in ("emergency", "medical"):
+        # Possibly-clinical proceeds: service information is legitimate
+        # clinic data, not medical advice; the model answers only from
+        # the clinic's own service records.
+        return {
+            "reply": None, "blocked_reason": "medical_refusal",
+            "toolCalls": [], "tokens_in": 0, "tokens_out": 0,
+        }
+    client = await model_client_for_tenant(session, clinic.tenant_id)
+    # The loud null client means no LLM is configured for this tenant.
+    # (A client without a ``configured`` flag — e.g. a test fake — is
+    # treated as configured; the runner raises ModelNotConfigured for a
+    # genuinely unconfigured client and that maps to 503 below.)
+    if isinstance(client, NullModelClient) or not getattr(client, "configured", True):
+        raise HTTPException(
+            status_code=503,
+            detail="no LLM model client configured — set LLM_BASE_URL, LLM_API_KEY and LLM_MODEL",
+        )
+    ctx = StaffContext(
+        session=session, tenant_id=clinic.tenant_id, clinic=clinic,
+        user_id=auth.user.id, role=auth.role_code,
+    )
+    runner = AssistantRunner(client=client)
+    try:
+        result = await runner.run(
+            ctx,
+            user_message=text,
+            history=[
+                {"role": item.role, "content": item.content}
+                for item in body.history
+            ],
+        )
+    except ModelNotConfigured:
+        raise HTTPException(
+            status_code=503,
+            detail="no LLM model client configured — set LLM_BASE_URL, LLM_API_KEY and LLM_MODEL",
+        ) from None
+    if result.tokens_in or result.tokens_out:
+        _model, _source = await effective_llm_model(session, clinic.tenant_id)
+        session.add(LlmUsage(
+            tenant_id=clinic.tenant_id, clinic_id=clinic.id,
+            date=_today_str(clinic.timezone), purpose="assistant",
+            model=_model or "automatic", tokens_in=result.tokens_in,
+            tokens_out=result.tokens_out,
+            cost_usd=round((result.tokens_in + result.tokens_out) * 0.0000006, 6),
+        ))
+    await session.commit()
+    return {
+        "reply": result.content,
+        "blocked_reason": result.blocked_reason,
+        "toolCalls": [{"name": c.get("name"), "status": c.get("status")}
+                      for c in result.tool_calls_made],
+        "tokens_in": result.tokens_in, "tokens_out": result.tokens_out,
     }
 
 

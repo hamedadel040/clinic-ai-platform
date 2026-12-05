@@ -28,7 +28,7 @@ clinic doesn't use, and to polish the whole thing — especially settings.
 
 ## What stayed (the clinic's daily work)
 
-Overview dashboard, inbox, appointments, simulator, reports, settings.
+Overview dashboard, inbox, appointments, assistant, reports, settings.
 Reports kept: bookings, no-show rate, bot share, LLM spend, scheduled
 jobs — genuinely useful for one clinic.
 

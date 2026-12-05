@@ -5,7 +5,7 @@ import {
   LayoutDashboard,
   Inbox,
   CalendarDays,
-  MessageSquareCode,
+  Sparkles,
   BarChart3,
   Brain,
   Building2,
@@ -24,7 +24,7 @@ import { useLang } from "@/lib/i18n";
 import { listAppointments, listConversations } from "@/lib/api";
 import { TZ, dateStr } from "@/lib/core/time";
 
-// Single-clinic navigation: overview, inbox, appointments, simulator,
+// Single-clinic navigation: overview, inbox, appointments, assistant,
 // reports, settings. No modules page, no platform console — this
 // dashboard serves one clinic only.
 //
@@ -41,7 +41,7 @@ const NAV_MAIN = [
   { to: "/appointments", key: "nav.appointments", icon: CalendarDays, badge: "appointments" },
 ];
 const NAV_TOOLS = [
-  { to: "/simulator", key: "nav.simulator", icon: MessageSquareCode },
+  { to: "/assistant", key: "nav.assistant", icon: Sparkles },
   { to: "/traces", key: "nav.traces", icon: Brain },
   { to: "/reports", key: "nav.reports", icon: BarChart3 },
 ];
