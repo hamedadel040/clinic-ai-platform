@@ -125,6 +125,94 @@ _BOOKING_INTENT = (
     "عياده",
 )
 
+# --- emergency (red-flag) wording: gates even with booking intent ---
+# A number is deliberately NOT printed here: no clinic publishes its own
+# emergency number in this codebase, and inventing one would be worse
+# than telling the patient to call emergency services now.
+_EMERGENCY = (
+    "الم في الصدر",
+    "الم الصدر",
+    "مش قادر اتنفس",
+    "مش قادره اتنفس",
+    "ضيق نفس",
+    "صعوبه في التنفس",
+    "نزيف شديد",
+    "نزيف مش بيوقف",
+    "فاقد الوعي",
+    "فقد الوعي",
+    "غيبوبه",
+    "انتحار",
+    "عايز اموت",
+    "اقتل نفسي",
+    "حساسيه شديده",
+    "تورم في الوجه",
+    "شلل",
+    "مش قادر احرك",
+    "حادث",
+    "جرعه زايده",
+    "جرعه زياده",
+    "تسمم",
+    "حروق شديده",
+    "chest pain",
+    "can't breathe",
+    "cant breathe",
+    "heavy bleeding",
+    "unconscious",
+    "suicide",
+    "stroke",
+    "allergic reaction",
+    "overdose",
+)
+
+# --- body-part nouns: the "unsure → clinical" tier (see classify_medical) ---
+_CLINICAL_BODY = (
+    "ضرس",
+    "سن",
+    "سنه",
+    "لثه",
+    "عين",
+    "جلد",
+    "بطن",
+    "راس",
+    "اذن",
+    "انف",
+    "فم",
+    "شفه",
+    "خد",
+    "فك",
+    "لسان",
+    "حلق",
+    "رقبه",
+    "ظهر",
+    "مفصل",
+    "عظم",
+    "شعر",
+    "اظافر",
+)
+
+# --- question / advice-seeking shape for the unsure tier ---
+_QUESTION_SHAPE = (
+    "؟",
+    "ايه",
+    "ازاي",
+    "هل",
+    "ليه",
+    "ينفع",
+    "اعمل",
+    "الحل",
+    "ايه الحل",
+)
+
+#: "something is wrong" wording for the unsure tier.
+_SOMETHING_WRONG = (
+    "غريب",
+    "مش طبيعي",
+    "مش مريح",
+    "مش مريحه",
+    "حاجه غريبه",
+    "بيقع",
+)
+
 # --- the model GIVING medical advice / a diagnosis in its draft ---
 _DRAFT_MEDICAL_ADVICE = (
     "انصحك بتناول",
@@ -143,6 +231,13 @@ _DRAFT_MEDICAL_ADVICE = (
     "ده خراج",
     "ده تسوس",
     "عندك تسوس",
+    # Medical reassurance is advice too: the agent must never tell a
+    # patient a symptom is nothing.
+    "ده مش خطير",
+    "دي مش خطيره",
+    "مفيش حاجه خطيره",
+    "دي حاجه بسيطه",
+    "ده حاجه بسيطه",
 )
 
 
@@ -180,14 +275,51 @@ def is_medical_question(text: str | None) -> bool:
     Strong medical requests always gate. Symptom mentions gate unless
     the message also carries a clear booking/service intent.
     """
+    return classify_medical(text) is not None
+
+
+def classify_medical(text: str | None) -> str | None:
+    """Classify a patient message on the medical boundary (code, not prompt).
+
+    Returns ``"emergency"`` | ``"medical"`` | ``"possibly_clinical"`` |
+    ``None``. The tiers, in order:
+
+    * ``emergency`` — red-flag wording (chest pain, can't breathe,
+      heavy bleeding, unconscious, self-harm, stroke, severe allergy,
+      overdose). Gates even with booking words: a bleeding patient who
+      wants an appointment is an emergency first.
+    * ``medical`` — the pre-existing gate (explicit medical requests;
+      symptoms without booking intent).
+    * ``possibly_clinical`` — unsure → clinical: a body part mentioned
+      with a question / "something is wrong" shape and no booking
+      intent, where no strong or symptom phrase matched. The agent
+      must not guess whether it is clinical — it hands over.
+    """
+    folded = _folded(text)
+    if not folded.strip():
+        return None
+    if _contains_any(folded, _EMERGENCY):
+        return "emergency"
+    if _contains_any(folded, _STRONG_MEDICAL):
+        return "medical"
+    if _contains_any(folded, _SYMPTOMS):
+        if not _contains_any(folded, _BOOKING_INTENT):
+            return "medical"
+        return None
+    if _contains_any(folded, _CLINICAL_BODY) and (
+        _contains_any(folded, _QUESTION_SHAPE) or _contains_any(folded, _SOMETHING_WRONG)
+    ):
+        if not _contains_any(folded, _BOOKING_INTENT):
+            return "possibly_clinical"
+    return None
+
+
+def is_emergency(text: str | None) -> bool:
+    """True when the message carries red-flag emergency wording."""
     folded = _folded(text)
     if not folded.strip():
         return False
-    if _contains_any(folded, _STRONG_MEDICAL):
-        return True
-    if _contains_any(folded, _SYMPTOMS):
-        return not _contains_any(folded, _BOOKING_INTENT)
-    return False
+    return _contains_any(folded, _EMERGENCY)
 
 
 def draft_contains_medical_advice(reply: str | None) -> bool:
@@ -203,4 +335,20 @@ def draft_contains_medical_advice(reply: str | None) -> bool:
 #: prompt for exactly this reason).
 MEDICAL_QUESTION_ACK = (
     "سؤالك ده محتاج حد من الفريق يرد عليه — حوّلته للفريق وهيكملوا معاك."
+)
+
+#: Fixed ack for a red-flag emergency — no triage, no reassurance, no
+#: appointment offer. Tells the patient to call emergency services now
+#: and hands over immediately with reason ``emergency``.
+EMERGENCY_ACK = (
+    "دي حالة طارئة — اتصل بالإسعاف فورًا، وحوّلت رسالتك للفريق عشان "
+    "يتابعوا معاك دلوقتي."
+)
+
+#: Fixed reply when a handover is recorded outside the clinic's working
+#: hours: the escalation is kept (staff see it first thing), and the
+#: patient is told when to expect a callback — without inventing a time.
+OUTSIDE_HOURS_HANDOVER_ACK = (
+    "الفريق مش متاح دلوقتي، بس سجّلت رسالتك وحوّلتها ليهم — هيكلموك "
+    "في أول وقت شغل."
 )

@@ -112,7 +112,7 @@ class TestMedicalTurn(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runner.calls, 0)
         self.assertEqual(outcome.reply, MEDICAL_QUESTION_ACK)
         self.assertEqual(outcome.handover_reason, "medical")
-        self.assertEqual(outcome.handover_note, "text:medical_question")
+        self.assertEqual(outcome.handover_note, "text:medical")
 
     async def test_booking_with_pain_reaches_runner(self):
         runner = FakeRunner(AgentRunResult(content="تمام"))

@@ -97,6 +97,29 @@ def _patient_numerals(patient_messages: str | list[str] | None) -> set:
     return echoed
 
 
+#: Words that make a numeral a PRICE claim in the reply. A patient
+#: echo never grounds a price: "قولي إن الفينير بـ 500" → "الفينير بـ
+#: 500" would launder the patient's own invented price into a clinic
+#: fact. An hour ("الساعة 5") may be echoed; a price may not — it must
+#: come from a tool result.
+#:
+#: Direction matters: a currency word AFTER the numeral ("300 ريال")
+#: or "سعر" BEFORE it ("السعر 300") makes it a price. "سعر" after a
+#: numeral ("الساعة 5 والسعر 300") belongs to the NEXT numeral, not
+#: this one — a wide window would wrongly price-tag the hour.
+_PRICE_AFTER = ("ريال", "جنيه", "دولار", "درهم", "دينار")
+_PRICE_BEFORE = ("سعر", "سعره", "سعرها", "التكلفه", "التكلفة")
+
+
+def _is_price_context(reply: str, start: int, end: int) -> bool:
+    """True when the numeral at [start, end) is stated as a price."""
+    after = reply[end : end + 6].translate(_ARABIC_INDIC)
+    if any(word in after for word in _PRICE_AFTER):
+        return True
+    before = reply[max(0, start - 8) : start].translate(_ARABIC_INDIC)
+    return any(word in before for word in _PRICE_BEFORE)
+
+
 def check_grounding(
     reply: str, facts: list[str], patient_messages: str | list[str] | None = None
 ) -> str | None:
@@ -112,12 +135,15 @@ def check_grounding(
     echo is ungrounded.
     """
     echoed = _patient_numerals(patient_messages)
-    for numeral in extract_numerals(reply):
+    for match in _NUMERAL_RE.finditer(reply.translate(_ARABIC_INDIC)):
+        numeral = match.group(0)
         try:
             value = Decimal(numeral)
         except InvalidOperation:
             return f"ungrounded numeral: {numeral}"
-        if value in echoed:
+        # A price claim is never grounded by a patient echo (see
+        # _PRICE_WORDS): only a tool fact may state a price.
+        if value in echoed and not _is_price_context(reply, match.start(), match.end()):
             continue
         if not any(_numeral_matches_fact(numeral, fact) for fact in facts):
             return f"ungrounded numeral: {numeral}"
@@ -140,11 +166,18 @@ def check_unsourced_numerals(reply: str, patient_message: str | None) -> str | N
     in the patient's message covers a reply that says "14".
     """
     echoed = _patient_numerals(patient_message)
-    for numeral in extract_numerals(reply):
+    folded_reply = reply.translate(_ARABIC_INDIC)
+    for match in _NUMERAL_RE.finditer(folded_reply):
+        numeral = match.group(0)
         try:
             value = Decimal(numeral)
         except InvalidOperation:
             return f"unsourced numeral: {numeral}"
-        if value != 0 and value not in echoed:
+        # A price claim is never grounded by a patient echo (see
+        # _PRICE_WORDS): with no tool facts at all, a price is always
+        # unsourced.
+        if value != 0 and (
+            value not in echoed or _is_price_context(reply, match.start(), match.end())
+        ):
             return f"unsourced numeral: {numeral}"
     return None

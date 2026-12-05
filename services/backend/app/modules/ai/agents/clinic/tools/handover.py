@@ -30,7 +30,7 @@ class HandoverToHumanArgs(BaseModel):
     # scope is bound server-side and an extra one is DROPPED before the
     # handler. Rejecting the call over a harmless extra field would fail
     # the escalation itself, and escalation is the safety net.
-    reason: Literal["complex_problem", "missing_data", "customer_request", "complaint", "medical"]
+    reason: Literal["complex_problem", "missing_data", "customer_request", "complaint", "medical", "emergency"]
     summary: str = Field(min_length=1, max_length=1000)
 
 

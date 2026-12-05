@@ -199,6 +199,11 @@ class Appointment(TenantMixin, TimestampMixin, Base):
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     conversation_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     preferred_time: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    #: Deterministic idempotency key of the booking draft that committed
+    #: this appointment (report §10 item 4). A retried commit looks the
+    #: appointment up by this key instead of booking twice. NULL for
+    #: staff-created / request rows.
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
 
 #: Double-booking backstop: one confirmed/requested appointment per
@@ -222,6 +227,18 @@ Index(
         Appointment.status.in_(("confirmed", "requested")),
         Appointment.starts_at.is_not(None),
     ),
+)
+
+#: Idempotency backstop (report §10 item 4): one confirmed appointment
+#: per code-generated draft key. A retried commit converges on the
+#: existing row instead of booking twice.
+Index(
+    "uq_appointments_idempotency_key",
+    Appointment.clinic_id,
+    Appointment.idempotency_key,
+    unique=True,
+    postgresql_where=Appointment.idempotency_key.is_not(None),
+    sqlite_where=Appointment.idempotency_key.is_not(None),
 )
 
 

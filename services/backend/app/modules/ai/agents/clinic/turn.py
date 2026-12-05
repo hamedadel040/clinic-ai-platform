@@ -59,9 +59,10 @@ from app.modules.ai.agents.clinic.intake import InboundTurn, build_turn
 from app.modules.ai.agents.clinic.ledger import facts_from_tool_calls
 from app.modules.ai.agents.clinic.llm import ModelClient, ModelNotConfigured, default_model_client
 from app.modules.ai.agents.clinic.medical import (
+    EMERGENCY_ACK,
     MEDICAL_QUESTION_ACK,
+    classify_medical,
     draft_contains_medical_advice,
-    is_medical_question,
 )
 from app.modules.ai.agents.clinic.models import (
     Appointment,
@@ -73,6 +74,7 @@ from app.modules.ai.agents.clinic.models import (
 from app.modules.ai.agents.clinic.prompts import StyleDirective
 from app.modules.ai.agents.clinic.runner import AgentRunResult, SimpleRunner
 from app.modules.ai.agents.clinic.state import StaleStateError, apply_patch, load_state
+from app.modules.ai.agents.clinic.tools._shared import ToolContext
 from app.core.errors import DomainError
 
 logger = logging.getLogger(__name__)
@@ -167,6 +169,10 @@ class TurnOutcome:
     # itself; this field is only for exits the model never sees.
     handover_reason: str | None = None
     handover_note: str | None = None
+    # The handover packet (report §10 item 5): identity, transcript,
+    # filled slots, what was done, why, priority, channel/window. The
+    # caller stores it on the handover row it records.
+    handover_packet: dict | None = None
 
 
 async def _load_clinic(session: AsyncSession, tenant_id: uuid.UUID) -> Clinic | None:
@@ -246,6 +252,48 @@ def _day_part_label(starts_at) -> str:
     if hour < 17:
         return "بعد الضهر"
     return "المساء"
+
+
+async def _draft_line(
+    draft: dict | None,
+    timezone: str | None,
+) -> str | None:
+    """The awaiting-confirmation draft, as a digit-free context line.
+
+    The model must know a proposal is waiting (so it can remind the
+    patient or answer around it), but it must never see the draft as
+    something it can commit — it has no commit tool, and the digits
+    (exact time/price) stay tool facts, not context.
+    """
+    if not draft:
+        return None
+    action = draft.get("action")
+    if action == "cancel":
+        header = "فيه إلغاء معروض للتأكيد:"
+    elif action == "reschedule":
+        header = "فيه تغيير معاد معروض للتأكيد:"
+    else:
+        header = "فيه حجز معروض للتأكيد:"
+    parts = [header]
+    if draft.get("service_name"):
+        parts.append(str(draft["service_name"]))
+    if draft.get("doctor_name"):
+        parts.append(f"مع {draft['doctor_name']}")
+    starts_at = draft.get("starts_at")
+    if starts_at:
+        try:
+            from datetime import datetime as _datetime
+
+            moment = _datetime.fromisoformat(str(starts_at).replace("Z", "+00:00"))
+        except ValueError:
+            moment = None
+        if moment is not None:
+            day_label = _relative_day_label(moment.date().isoformat(), timezone)
+            if day_label:
+                parts.append(f"يوم {day_label}")
+            parts.append(_day_part_label(moment))
+    parts.append("— مستني تأكيد المريض.")
+    return " ".join(p for p in parts if p)
 
 
 async def _pending_booking_line(
@@ -390,6 +438,7 @@ def _context_lines(
     patient_line: str | None = None,
     pending_booking_line: str | None = None,
     appointment_focus_line: str | None = None,
+    booking_draft_line: str | None = None,
 ) -> str | None:
     """The system-owned context block, or None when there is nothing to say.
 
@@ -421,6 +470,8 @@ def _context_lines(
         lines.append(pending_booking_line)
     if include_ambient and appointment_focus_line:
         lines.append(appointment_focus_line)
+    if include_ambient and booking_draft_line:
+        lines.append(booking_draft_line)
     if skipped_photos:
         # Digit-free on purpose: a count here ("فيه 2 صورة") would be an
         # ungrounded numeral the moment the model repeats it.
@@ -473,18 +524,76 @@ async def run_clinic_turn(
     state = await load_state(session, params.tenant_id, params.conversation_id)
     state_version = state.state_version if state else 0
 
+    async def _packet_for(reason: str, note: str | None, tool_calls: list | None = None) -> dict | None:
+        """Build the handover packet for this turn (item 5).
+
+        Never raises: a packet failure must not fail the turn or lose
+        the handover itself.
+        """
+        try:
+            from app.modules.ai.handover import build_handover_packet
+
+            return await build_handover_packet(
+                session,
+                params.tenant_id,
+                conversation_id=params.conversation_id,
+                reason=reason,
+                note=note,
+                channel=params.channel,
+                tool_calls=tool_calls,
+                patient_phone=params.patient_phone,
+            )
+        except Exception:  # noqa: BLE001 — packet is best-effort
+            logger.exception("clinic.handover_packet_failed")
+            return None
+
+    async def _outside_hours_reply(reply: str | None, reason: str) -> str | None:
+        """Failed-escalation fallback (item 5): outside working hours,
+        a handover reply becomes the fixed callback message — except
+        an emergency, whose ack must never be softened. The handover
+        itself is still recorded, so staff see it first thing.
+        """
+        if reply is None or reason == "emergency":
+            return reply
+        try:
+            from app.modules.ai.agents.clinic.medical import OUTSIDE_HOURS_HANDOVER_ACK
+            from app.modules.ai.handover import is_within_business_hours
+
+            if await is_within_business_hours(
+                session, params.tenant_id, clinic_id=clinic.id
+            ):
+                return reply
+            return OUTSIDE_HOURS_HANDOVER_ACK
+        except Exception:  # noqa: BLE001 — the fallback must not fail the turn
+            return reply
+
     # Medical gate (server-side, before ANY model call): a medical
     # question hands over immediately with reason `medical` — the prompt
     # alone is not a backstop, a model can answer anyway. Same shape as
     # the image gate below: fixed ack, no diagnosis, no model call.
-    if turn.text and is_medical_question(turn.text):
-        logger.info("clinic.medical_handover_text")
-        return TurnOutcome(
-            reply=MEDICAL_QUESTION_ACK,
-            handover_reason="medical",
-            handover_note="text:medical_question",
-            state_version=state_version,
-        )
+    # Report §10 item 1: the boundary is code with three tiers —
+    # `emergency` (red-flag wording, gates even with booking words),
+    # `medical`, and `possibly_clinical` (unsure → clinical).
+    if turn.text:
+        _medical_class = classify_medical(turn.text)
+        if _medical_class == "emergency":
+            logger.info("clinic.emergency_handover_text")
+            return TurnOutcome(
+                reply=EMERGENCY_ACK,
+                handover_reason="emergency",
+                handover_note="text:emergency",
+                handover_packet=await _packet_for("emergency", "text:emergency"),
+                state_version=state_version,
+            )
+        if _medical_class in ("medical", "possibly_clinical"):
+            logger.info("clinic.medical_handover_text tier=%s", _medical_class)
+            return TurnOutcome(
+                reply=await _outside_hours_reply(MEDICAL_QUESTION_ACK, "medical"),
+                handover_reason="medical",
+                handover_note=f"text:{_medical_class}",
+                handover_packet=await _packet_for("medical", f"text:{_medical_class}"),
+                state_version=state_version,
+            )
 
     # Image gate: first photo only (v1); URLs are minted by the caller, keys
     # without one are acknowledged as unprocessed rather than dropped.
@@ -516,9 +625,10 @@ async def run_clinic_turn(
                 classified_kind.value,
             )
             return TurnOutcome(
-                reply=SENSITIVE_IMAGE_ACK,
+                reply=await _outside_hours_reply(SENSITIVE_IMAGE_ACK, "policy"),
                 handover_reason="policy",
                 handover_note=f"image:{reason}",
+                handover_packet=await _packet_for("policy", f"image:{reason}"),
                 state_version=state_version,
             )
         if classified_kind is ImageKind.CLINICAL_PHOTO:
@@ -529,14 +639,80 @@ async def run_clinic_turn(
                 key,
             )
             return TurnOutcome(
-                reply=CLINICAL_PHOTO_ACK,
+                reply=await _outside_hours_reply(CLINICAL_PHOTO_ACK, "medical"),
                 handover_reason="medical",
                 handover_note="image:clinical_photo",
+                handover_packet=await _packet_for("medical", "image:clinical_photo"),
                 state_version=state_version,
             )
         # OTHER: no retrieval egress; the model answers from the image itself.
         image_urls_for_model.append(url)
     skipped_photos = len(turn.image_keys) - processed
+
+    # Booking state machine (report §10 items 3–4): a draft awaiting
+    # confirmation is decided HERE, in code — the model never commits.
+    # A confirmation commits the draft and the patient gets a reply
+    # generated from the read-back (no model call at all); a rejection
+    # drops the draft and the turn continues to the model; anything
+    # else leaves the draft waiting and the model sees it in context.
+    # A draft for a CANCELLATION treats "ألغي" as a confirmation.
+    from app.modules.ai.agents.clinic import booking_flow
+
+    draft = await booking_flow.load_draft(session, params.tenant_id, params.conversation_id)
+    if draft is not None and turn.text:
+        _confirm = booking_flow.is_confirmation(turn.text)
+        if not _confirm and draft.get("action") == "cancel":
+            _confirm = "الغي" in (turn.text or "") or "ألغي" in (turn.text or "")
+        if _confirm:
+            _ctx = ToolContext(
+                session=session,
+                tenant_id=params.tenant_id,
+                clinic=clinic,
+                conversation_id=params.conversation_id,
+                patient_phone=params.patient_phone,
+                patient_name=params.patient_name,
+            )
+            _outcome = await booking_flow.commit_draft(session, _ctx, draft)
+            await booking_flow.discard_draft(session, params.tenant_id, params.conversation_id)
+            if _outcome.get("outcome") == "committed":
+                return TurnOutcome(
+                    reply=booking_flow.confirmation_text(
+                        action=draft.get("action") or "book",
+                        view=_outcome["view"],
+                        timezone=params.clinic_timezone or clinic.timezone,
+                    ),
+                    state_version=state_version,
+                    grounding="verified_readback",
+                    tool_calls_made=[],
+                )
+            if _outcome.get("outcome") == "slot_taken":
+                return TurnOutcome(
+                    reply=booking_flow.slot_taken_text(
+                        alternatives=_outcome.get("alternatives") or [],
+                        timezone=params.clinic_timezone or clinic.timezone,
+                    ),
+                    state_version=state_version,
+                    grounding="verified_readback",
+                    tool_calls_made=[],
+                )
+            # Read-back mismatch / unknown failure: never tell the
+            # patient a booking exists that the DB does not have.
+            logger.warning(
+                "clinic.draft_commit_failed reason=%s", _outcome.get("reason")
+            )
+            return TurnOutcome(
+                reply=None,
+                state_version=state_version,
+                blocked_reason=f"commit:{_outcome.get('reason')}",
+                handover_reason="policy",
+                handover_note=f"commit:{_outcome.get('reason')}",
+                handover_packet=await _packet_for(
+                    "policy", f"commit:{_outcome.get('reason')}"
+                ),
+            )
+        if booking_flow.is_draft_rejection(turn.text):
+            await booking_flow.discard_draft(session, params.tenant_id, params.conversation_id)
+            draft = None
 
     shown = list(state.shown_services) if state else []
     shown_line = await _shown_line(session, params.tenant_id, shown)
@@ -563,6 +739,7 @@ async def run_clinic_turn(
         state.last_appointment_id if state else None,
         params.clinic_timezone or clinic.timezone,
     )
+    draft_line = await _draft_line(draft, params.clinic_timezone or clinic.timezone)
     patient_line = await _patient_line(session, params.tenant_id, params.patient_phone)
     has_content = bool(
         turn.text
@@ -585,6 +762,7 @@ async def run_clinic_turn(
         patient_line=patient_line,
         pending_booking_line=pending_line,
         appointment_focus_line=focus_line,
+        booking_draft_line=draft_line,
     )
     user_message = _message_text(turn, bool(image_urls_for_model))
     if not user_message and not context:
@@ -712,12 +890,45 @@ async def run_clinic_turn(
     if reply is None and blocked_reason is None and not result.content:
         blocked_reason = "empty_reply"
 
+    # Turn 6: verifier (item 7) — numerals trace to tool facts, a
+    # confirmation claim needs a confirmed booking behind it, no
+    # clinical language, no PII leak. On failure the reply is withheld.
+    if reply is not None:
+        from app.modules.ai.agents.clinic.verify import verify_reply
+
+        _verifier_reason = await verify_reply(
+            session,
+            tenant_id=params.tenant_id,
+            clinic_id=clinic.id,
+            patient_phone=params.patient_phone,
+            reply=reply,
+            tool_calls_made=result.tool_calls_made,
+            patient_messages=[
+                user_message
+            ]
+            + [
+                item.get("content") or ""
+                for item in (history or [])
+                if item.get("role") == "user" and item.get("content")
+            ],
+            clinic_phones=[
+                str(p) for p in ((clinic.phones or []) if hasattr(clinic, "phones") else [])
+            ]
+            + ([clinic.phone] if getattr(clinic, "phone", None) else []),
+        )
+        if _verifier_reason is not None:
+            reply = None
+            blocked_reason = f"verifier:{_verifier_reason}"
+            grounding = "failed"
+
     # A grounding failure withholds the reply — the caller must hand the
     # conversation over (the hook records a handover; the patient hears
     # nothing from the agent).
     handover_reason = None
     handover_note = None
-    if blocked_reason is not None and blocked_reason.startswith("grounding:"):
+    if blocked_reason is not None and (
+        blocked_reason.startswith("grounding:") or blocked_reason.startswith("verifier:")
+    ):
         handover_reason = "policy"
         handover_note = blocked_reason
     elif blocked_reason == "guardrail:medical_advice":
@@ -729,6 +940,13 @@ async def run_clinic_turn(
         # safe). Surface it so the caller knows the thread is human now.
         handover_reason = result.handover_reason
         handover_note = "model: handover_to_human"
+
+    handover_packet = None
+    if handover_reason is not None:
+        handover_packet = await _packet_for(
+            handover_reason, handover_note, tool_calls=result.tool_calls_made
+        )
+        reply = await _outside_hours_reply(reply, handover_reason)
 
     return TurnOutcome(
         reply=reply,
@@ -743,4 +961,5 @@ async def run_clinic_turn(
         run_id=result.run_id,
         handover_reason=handover_reason,
         handover_note=handover_note,
+        handover_packet=handover_packet,
     )

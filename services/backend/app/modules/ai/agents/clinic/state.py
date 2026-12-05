@@ -169,3 +169,43 @@ async def set_last_appointment(
     state = await _ensure_state(session, tenant_id, conversation_id)
     state.last_appointment_id = appointment_id
     return state
+
+
+#: Key of the booking draft inside the state's free-form JSON dict
+#: (report §10 item 3 — the propose→confirm→commit state machine).
+_BOOKING_DRAFT_KEY = "booking_draft"
+
+
+async def set_booking_draft(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    draft: dict | None,
+) -> ConversationAgentState:
+    """Server-side only: store (or clear, with None) the awaiting-confirmation draft."""
+    state = await _ensure_state(session, tenant_id, conversation_id)
+    data = dict(state.state or {})
+    if draft is None:
+        data.pop(_BOOKING_DRAFT_KEY, None)
+    else:
+        data[_BOOKING_DRAFT_KEY] = draft
+    state.state = data
+    return state
+
+
+async def get_booking_draft(
+    session: AsyncSession, tenant_id: uuid.UUID, conversation_id: uuid.UUID
+) -> dict | None:
+    """The conversation's stored booking draft, if any (any status)."""
+    state = await load_state(session, tenant_id, conversation_id)
+    if state is None:
+        return None
+    draft = (state.state or {}).get(_BOOKING_DRAFT_KEY)
+    return draft if isinstance(draft, dict) else None
+
+
+async def clear_booking_draft(
+    session: AsyncSession, tenant_id: uuid.UUID, conversation_id: uuid.UUID
+) -> ConversationAgentState:
+    """Server-side only: drop the booking draft."""
+    return await set_booking_draft(session, tenant_id, conversation_id, None)

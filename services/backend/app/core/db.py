@@ -177,6 +177,9 @@ _DASHBOARD_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("clinic_agent_jobs", "attempts", "INTEGER DEFAULT 0"),
     ("clinic_agent_jobs", "last_error", "TEXT"),
     ("audit_logs", "details", "TEXT"),
+    # 004_agent_design_v2: idempotency key (item 4) + handover packet (item 5).
+    ("appointments", "idempotency_key", "VARCHAR(128)"),
+    ("handovers", "packet", "JSON"),
 )
 
 

@@ -43,12 +43,20 @@ class TestSmoke(unittest.TestCase):
         for expected in (
             "search_services",
             "get_free_slots",
-            "book_appointment",
-            "cancel_appointment",
-            "reschedule_appointment",
+            "propose_booking",
+            "propose_cancellation",
+            "propose_reschedule",
             "handover_to_human",
         ):
             self.assertIn(expected, tools)
+        # The commit tools are code-only: they must never be listed
+        # for the model.
+        for forbidden in (
+            "book_appointment",
+            "cancel_appointment",
+            "reschedule_appointment",
+        ):
+            self.assertNotIn(forbidden, tools)
 
     def test_chat_without_clinic_is_404(self):
         with TestClient(self.app) as client:

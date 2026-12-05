@@ -143,6 +143,7 @@ async def _run(
         await request_human_takeover(
             session, tenant_id, conversation_id=conversation.id,
             reason=reason, note=outcome.handover_note,
+            packet=outcome.handover_packet,
         )
         await ConversationService.set_status(
             session, tenant_id, conversation.id, "waiting_human")

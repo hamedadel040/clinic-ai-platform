@@ -175,6 +175,7 @@ class ChatResponse(BaseModel):
     blocked_reason: str | None = None
     handed_over: bool = False
     handover_reason: str | None = None
+    handover_packet: dict | None = None
     state_version: int = 0
     tool_calls: list[dict] = Field(default_factory=list)
     tokens_in: int = 0
@@ -228,6 +229,20 @@ async def clinic_chat(
             session, tenant_id, customer_id=customer.id, channel=body.channel
         )
         conversation_id = conversation.id
+
+        # Handback flag (report §10 item 5): a thread that is
+        # waiting_human belongs to the staff member, not the agent.
+        # The agent stays quiet until someone hands it back (the
+        # handback endpoint below, or the inbox setting the status to
+        # "open"). The inbound message is still stored above, so staff
+        # see it.
+        if conversation.status == "waiting_human":
+            await session.commit()
+            return ChatResponse(
+                reply=None,
+                blocked_reason="awaiting_human",
+                state_version=0,
+            )
 
         agent_id = uuid.uuid5(uuid.NAMESPACE_DNS, f"clinic-agent:{tenant_id}")
         # Persist the inbound row FIRST: the turn loads history excluding
@@ -302,6 +317,7 @@ async def clinic_chat(
                 conversation_id=conversation_id,
                 reason=reason,
                 note=outcome.handover_note,
+                packet=outcome.handover_packet,
             )
             handed_over = True
             handover_reason = reason
@@ -314,6 +330,7 @@ async def clinic_chat(
             blocked_reason=outcome.blocked_reason,
             handed_over=handed_over,
             handover_reason=handover_reason,
+            handover_packet=outcome.handover_packet,
             state_version=outcome.state_version,
             tool_calls=[
                 {"name": call.get("name"), "status": call.get("status")}
@@ -322,6 +339,56 @@ async def clinic_chat(
             tokens_in=outcome.tokens_in,
             tokens_out=outcome.tokens_out,
         )
+
+
+class HandbackRequest(BaseModel):
+    tenant_id: str | None = None
+    conversation_id: str = Field(min_length=1)
+
+
+@app.post("/agent/clinic/handback")
+async def clinic_handback(
+    body: HandbackRequest,
+    x_tenant_id: str | None = Header(default=None),
+) -> dict:
+    """Hand a waiting_human thread back to the agent (report §10 item 5).
+
+    Staff use this (or the inbox status change) after taking over: the
+    conversation returns to "open" and any open handover rows are
+    closed, so the agent answers the next patient message again.
+    """
+    from sqlalchemy import select
+
+    from app.modules.ai.handover import Handover
+    from app.modules.conversations.service import ConversationService
+
+    tenant_id = uuid.UUID(body.tenant_id or x_tenant_id or get_settings().default_tenant_id)
+    conversation_id = uuid.UUID(body.conversation_id)
+    async with SessionLocal() as session:
+        conversation = await ConversationService.get(session, tenant_id, conversation_id)
+        if conversation is None:
+            raise HTTPException(status_code=404, detail="conversation not found")
+        if conversation.status == "waiting_human":
+            await ConversationService.set_status(
+                session, tenant_id, conversation.id, "open"
+            )
+        open_handovers = (
+            await session.execute(
+                select(Handover).where(
+                    Handover.tenant_id == tenant_id,
+                    Handover.conversation_id == conversation_id,
+                    Handover.status == "open",
+                )
+            )
+        ).scalars().all()
+        for handover in open_handovers:
+            handover.status = "closed"
+        await session.commit()
+        return {
+            "conversation_id": str(conversation.id),
+            "status": "open",
+            "handovers_closed": len(open_handovers),
+        }
 
 
 # ---------------------------------------------------------------- dev helpers

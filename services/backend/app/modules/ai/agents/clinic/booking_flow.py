@@ -1,0 +1,389 @@
+"""Deterministic booking state machine — the write path, in code.
+
+Report §10 items 3–4. The model NEVER writes a booking: it may only
+``propose_*`` (a draft, no slot consumed). The state machine owns the
+rest, in code:
+
+* ``draft → awaiting_confirmation`` (created by a propose tool, after
+  the slot was re-checked free by the server).
+* ``awaiting_confirmation → committed`` — only when the patient
+  confirms (free-text Arabic confirmation words, or a WhatsApp button
+  tap whose title is one of those words). The commit runs the existing
+  booking functions with a code-generated idempotency key; a retry of
+  the same draft finds the existing appointment instead of booking
+  twice.
+* ``committed → read-back`` — the committed row is re-read from the
+  DB and compared with the draft; the patient only ever sees a
+  confirmation generated from that read-back, never from a model
+  draft. A mismatch (or a slot that vanished between propose and
+  commit) returns the server-computed alternatives, never an invented
+  time.
+
+The draft lives in ``ConversationAgentState.state["booking_draft"]``
+(JSON — see ``state.py``). One draft per conversation; a new proposal
+replaces the old one.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import uuid
+from datetime import datetime
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.modules.ai.agents.clinic.models import Appointment
+from app.modules.ai.agents.clinic.state import (
+    clear_booking_draft,
+    get_booking_draft,
+    set_booking_draft,
+    set_last_appointment,
+)
+from app.modules.ai.agents.clinic.tools._shared import (
+    ToolContext,
+    as_utc_aware,
+    format_datetime_label,
+)
+from zoneinfo import ZoneInfo
+
+#: Draft statuses.
+DRAFT_AWAITING = "awaiting_confirmation"
+DRAFT_COMMITTED = "committed"
+
+#: Free-text confirmation words (folded Arabic + English). A WhatsApp
+#: button tap arrives as its TITLE, so a "تأكيد الحجز" button is a
+#: confirmation by the same rule — no separate payload path needed.
+_CONFIRM_WORDS = (
+    "تمام",
+    "ايوه",
+    "أيوه",
+    "نعم",
+    "موافق",
+    "موافقه",
+    "اكد",
+    "أكد",
+    "احجز",
+    "احجزه",
+    "ثبت",
+    "ثبته",
+    "تاكيد",
+    "تأكيد",
+    "confirm",
+    "yes",
+    "ok",
+    "okay",
+)
+
+#: Words that reject the draft (patient changed their mind).
+_REJECT_WORDS = (
+    "مش عايز",
+    "مش عايزه",
+    "بلاش",
+    "غير",
+    "مش مناسب",
+    "لا",
+    "no",
+    "cancel",
+)
+
+
+def draft_idempotency_key(
+    *,
+    tenant_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    action: str,
+    service_id: str | None,
+    doctor_id: str | None,
+    starts_at: str | None,
+    appointment_id: str | None,
+    patient_phone: str,
+) -> str:
+    """Deterministic idempotency key for one draft.
+
+    Same proposal → same key (a retry converges on the same booking);
+    a different slot/service → a different key. The key is stored on
+    the Appointment row (migration 004) and looked up before any
+    insert, so a double commit is a no-op, not a double booking.
+    """
+    canonical = "|".join(
+        [
+            str(tenant_id),
+            str(conversation_id),
+            action,
+            str(service_id or ""),
+            str(doctor_id or ""),
+            str(starts_at or ""),
+            str(appointment_id or ""),
+            patient_phone,
+        ]
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()[:32]
+
+
+def is_confirmation(text: str | None) -> bool:
+    """True when the patient's message confirms the awaiting draft."""
+    from app.modules.ai.agents.clinic.tools._shared import _fold_arabic
+
+    folded = _fold_arabic((text or "").strip().lower())
+    if not folded:
+        return False
+    return any(_fold_arabic(word) in folded for word in _CONFIRM_WORDS)
+
+
+def is_draft_rejection(text: str | None) -> bool:
+    """True when the patient's message rejects the awaiting draft.
+
+    "ألغي" is deliberately NOT a rejection here: when the draft itself
+    is a cancellation, "ألغي" IS the confirmation — that case is
+    decided by the caller from the draft's action.
+    """
+    from app.modules.ai.agents.clinic.tools._shared import _fold_arabic
+
+    folded = _fold_arabic((text or "").strip().lower())
+    if not folded:
+        return False
+    return any(_fold_arabic(word) in folded for word in _REJECT_WORDS)
+
+
+def build_draft(
+    *,
+    action: str,
+    tenant_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    patient_phone: str,
+    patient_name: str | None,
+    service_id: str | None,
+    service_name: str | None,
+    doctor_id: str | None,
+    doctor_name: str | None,
+    starts_at: str | None,
+    appointment_id: str | None,
+    price: float | None,
+    currency: str | None,
+    notes: str | None = None,
+) -> dict:
+    """Build (but do not store) a draft dict for a proposal."""
+    return {
+        "action": action,
+        "status": DRAFT_AWAITING,
+        "idempotency_key": draft_idempotency_key(
+            tenant_id=tenant_id,
+            conversation_id=conversation_id,
+            action=action,
+            service_id=service_id,
+            doctor_id=doctor_id,
+            starts_at=starts_at,
+            appointment_id=appointment_id,
+            patient_phone=patient_phone,
+        ),
+        "patient_name": patient_name,
+        "service_id": service_id,
+        "service_name": service_name,
+        "doctor_id": doctor_id,
+        "doctor_name": doctor_name,
+        "starts_at": starts_at,
+        "appointment_id": appointment_id,
+        "price": price,
+        "currency": currency,
+        "notes": notes,
+    }
+
+
+async def store_draft(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    draft: dict,
+) -> None:
+    """Store a draft as the conversation's awaiting-confirmation draft."""
+    await set_booking_draft(session, tenant_id, conversation_id, draft)
+
+
+async def load_draft(
+    session: AsyncSession, tenant_id: uuid.UUID, conversation_id: uuid.UUID
+) -> dict | None:
+    """The conversation's awaiting-confirmation draft, if any."""
+    draft = await get_booking_draft(session, tenant_id, conversation_id)
+    if draft is not None and draft.get("status") == DRAFT_AWAITING:
+        return draft
+    return None
+
+
+async def discard_draft(
+    session: AsyncSession, tenant_id: uuid.UUID, conversation_id: uuid.UUID
+) -> None:
+    """Drop the awaiting draft (patient rejected it / replaced it)."""
+    await clear_booking_draft(session, tenant_id, conversation_id)
+
+
+def _local_label(starts_at_iso: str | None, timezone: str | None) -> str | None:
+    if not starts_at_iso:
+        return None
+    try:
+        moment = datetime.fromisoformat(str(starts_at_iso).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    try:
+        tz = ZoneInfo(timezone or "Asia/Riyadh")
+    except Exception:  # noqa: BLE001 — a bad tz string degrades to UTC
+        tz = ZoneInfo("Asia/Riyadh")
+    return format_datetime_label(moment.astimezone(tz))
+
+
+def confirmation_text(*, action: str, view: dict, timezone: str | None) -> str:
+    """The patient-facing confirmation — generated from the READ-BACK.
+
+    Numerals here come from the committed DB row (a verified fact),
+    never from a model draft. Keep the wording fixed: the model never
+    phrases a booking confirmation.
+    """
+    service = view.get("service_name") or "الخدمة"
+    doctor = view.get("doctor_name")
+    label = view.get("label") or _local_label(view.get("starts_at"), timezone) or ""
+    who = f" مع {doctor}" if doctor else ""
+    if action == "cancel":
+        text = f"تم إلغاء معادك ✅ {service}{who}"
+    elif action == "reschedule":
+        text = f"تم تغيير معادك ✅ {service}{who} — المعاد الجديد {label}"
+    else:
+        text = f"تم تأكيد حجزك ✅ {service}{who}، {label}"
+    price = view.get("price")
+    currency = view.get("currency")
+    if action == "book" and price is not None:
+        text += f" — السعر: {price} {currency or ''}".rstrip()
+    return text + "."
+
+
+def slot_taken_text(*, alternatives: list, timezone: str | None) -> str:
+    """The slot-vanished reply — alternatives come from the server, in labels."""
+    labels = [a.get("label") for a in (alternatives or []) if a.get("label")]
+    if not labels:
+        return "الوقت ده اتحجز للأسف قبل ما أكّد، ومفيش بديل في اليوم ده — تحب أدوّر لك في يوم تاني؟"
+    shown = "، ".join(labels[:4])
+    return f"الوقت ده اتحجز للأسف قبل ما أكّد — دي المواعيد المتاحة دلوقتي: {shown}. تحب واحد منهم؟"
+
+
+async def commit_draft(
+    session: AsyncSession,
+    ctx: ToolContext,
+    draft: dict,
+) -> dict:
+    """Commit an awaiting draft. Returns an outcome dict.
+
+    ``{"outcome": "committed", "view": <read-back view>}`` on success;
+    ``{"outcome": "slot_taken", "alternatives": [...]}`` when the slot
+    vanished between propose and commit; ``{"outcome": "failed",
+    "reason": ...}`` when the read-back does not match the draft (the
+    patient must never be told a booking exists that the DB does not
+    have — that outcome escalates to a human).
+    """
+    from app.modules.ai.agents.clinic.tools import appointments as _appt
+
+    action = draft.get("action")
+    if action == "book":
+        # Reconcile first: an earlier commit of this exact draft (a
+        # retried turn, a double tap) already wrote the appointment.
+        key = draft.get("idempotency_key")
+        if key:
+            existing = (
+                await session.execute(
+                    select(Appointment).where(
+                        Appointment.tenant_id == ctx.tenant_id,
+                        Appointment.clinic_id == ctx.clinic.id,
+                        Appointment.idempotency_key == key,
+                        Appointment.status == "confirmed",
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                view = _appt._appointment_view(ctx, existing)
+                view["status"] = "confirmed"
+                await set_last_appointment(session, ctx.tenant_id, ctx.conversation_id, existing.id)
+                return {"outcome": "committed", "view": view, "duplicate": True}
+        result = await _appt._book_appointment(
+            ctx,
+            patient_name=draft.get("patient_name") or ctx.patient_name or "مريض",
+            service_id=str(draft.get("service_id")),
+            starts_at=str(draft.get("starts_at")),
+            doctor_id=draft.get("doctor_id"),
+            notes=draft.get("notes"),
+            idempotency_key=key,
+        )
+        if result.get("status") == "slot_taken":
+            return {
+                "outcome": "slot_taken",
+                "alternatives": result.get("alternatives") or [],
+                "reason": result.get("reason"),
+            }
+        return await _read_back(session, ctx, draft, result)
+
+    if action == "cancel":
+        result = await _appt._cancel_appointment(
+            ctx, appointment_id=draft.get("appointment_id")
+        )
+        if result.get("status") == "already_cancelled":
+            return {"outcome": "committed", "view": result, "duplicate": True}
+        if result.get("status") in ("cannot_cancel", "needs_choice"):
+            return {"outcome": "failed", "reason": str(result.get("status"))}
+        return await _read_back(session, ctx, draft, result)
+
+    if action == "reschedule":
+        result = await _appt._reschedule_appointment(
+            ctx,
+            new_starts_at=str(draft.get("starts_at")),
+            appointment_id=draft.get("appointment_id"),
+        )
+        if result.get("status") == "slot_taken":
+            return {
+                "outcome": "slot_taken",
+                "alternatives": result.get("alternatives") or [],
+                "reason": result.get("reason"),
+            }
+        if result.get("status") in ("cannot_reschedule", "needs_choice"):
+            return {"outcome": "failed", "reason": str(result.get("status"))}
+        return await _read_back(session, ctx, draft, result)
+
+    return {"outcome": "failed", "reason": f"unknown draft action: {action!r}"}
+
+
+async def _read_back(
+    session: AsyncSession, ctx: ToolContext, draft: dict, result: dict
+) -> dict:
+    """Re-read the committed appointment and compare it with the draft.
+
+    The read-back is the ground truth the patient is told about. A
+    mismatch means the commit did something other than what was
+    proposed — withhold the confirmation and escalate.
+    """
+    appointment_id = result.get("appointment_id")
+    if not appointment_id:
+        return {"outcome": "failed", "reason": "commit returned no appointment_id"}
+    row = await session.get(Appointment, uuid.UUID(str(appointment_id)))
+    if row is None:
+        return {"outcome": "failed", "reason": "committed appointment not found on read-back"}
+    if row.status not in ("confirmed", "cancelled"):
+        return {"outcome": "failed", "reason": f"unexpected status on read-back: {row.status}"}
+    if draft.get("action") in ("book", "reschedule"):
+        expected_start = draft.get("starts_at")
+        if expected_start:
+            try:
+                expected = datetime.fromisoformat(str(expected_start).replace("Z", "+00:00"))
+            except ValueError:
+                expected = None
+            actual = as_utc_aware(row.starts_at)
+            if expected is not None and actual is not None and actual != expected:
+                return {
+                    "outcome": "failed",
+                    "reason": "read-back time does not match the confirmed draft",
+                }
+        if draft.get("service_id") and str(row.service_id) != str(draft["service_id"]):
+            return {"outcome": "failed", "reason": "read-back service does not match the draft"}
+    if draft.get("action") == "cancel" and row.status != "cancelled":
+        return {"outcome": "failed", "reason": "read-back status is not cancelled"}
+    await set_last_appointment(session, ctx.tenant_id, ctx.conversation_id, row.id)
+    from app.modules.ai.agents.clinic.tools import appointments as _appt
+
+    view = _appt._appointment_view(ctx, row)
+    view["status"] = row.status
+    return {"outcome": "committed", "view": view}

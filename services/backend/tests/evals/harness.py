@@ -1,0 +1,291 @@
+"""Eval harness — runs dataset cases against the real turn coordinator.
+
+The model is scripted (``ScriptedClient`` returns a queue of
+``ModelResponse`` objects in order); everything else is real: the
+runner, the tools, the booking state machine, the grounding check,
+the verifier, the medical gate, the handover packet. A case passes
+only when the CODE paths behave — a scripted model that invents a
+price is still withheld by grounding, and a scripted model that
+books directly is refused by the registry.
+"""
+
+from __future__ import annotations
+
+import uuid
+
+from sqlalchemy import select
+
+from app.modules.ai.agents.clinic.llm import ModelClient, ModelResponse, ToolCall
+from app.modules.ai.agents.clinic.models import Appointment
+from app.modules.ai.agents.clinic.runner import SimpleRunner
+from app.modules.ai.agents.clinic.state import get_booking_draft
+from app.modules.ai.agents.clinic.turn import TurnInput, run_clinic_turn
+from tests.helpers import (
+    AGENT_ID,
+    CONVERSATION_ID,
+    PATIENT_PHONE,
+    TENANT_ID,
+    next_weekday_at,
+)
+
+
+class ScriptedClient(ModelClient):
+    """A model that returns a fixed queue of responses, in order."""
+
+    def __init__(self, responses: list[ModelResponse]):
+        self._responses = list(responses)
+        self.calls = 0
+
+    async def complete(self, messages, tools=None, *, timeout=45.0):
+        self.calls += 1
+        if not self._responses:
+            raise AssertionError(
+                "eval script exhausted — the case needs more model calls "
+                "than its script provides"
+            )
+        return self._responses.pop(0)
+
+
+def step(content: str | None = None, tool: str | None = None, args: dict | None = None):
+    """One scripted model response: a tool call, or a final reply."""
+    if tool is not None:
+        return ModelResponse(
+            content=content,
+            tool_calls=[ToolCall(id=f"call-{uuid.uuid4().hex[:8]}", name=tool, arguments=args or {})],
+        )
+    return ModelResponse(content=content)
+
+
+def _resolve_placeholders(value, mapping: dict):
+    if isinstance(value, str):
+        for key, replacement in mapping.items():
+            value = value.replace("{" + key + "}", replacement)
+        return value
+    if isinstance(value, dict):
+        return {k: _resolve_placeholders(v, mapping) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_resolve_placeholders(v, mapping) for v in value]
+    return value
+
+
+async def run_case(session, case: dict) -> list[str]:
+    """Run one dataset case. Returns a list of failure messages (empty = pass)."""
+    from tests.helpers import seed_clinic
+
+    seed = await seed_clinic(session)
+    clinic = seed["clinic"]
+    # Slot placeholders: next working day at a given hour (seed hours 09:00-17:00).
+    mapping = {
+        "service_id:cleaning": str(seed["cleaning"].id),
+        "service_id:veneer": str(seed["veneer"].id),
+        "doctor_id": str(seed["doctor"].id),
+        "clinic_id": str(clinic.id),
+    }
+    for hour in (9, 10, 11, 12, 13, 14, 15, 16):
+        mapping[f"slot_{hour}"] = next_weekday_at(hour, 0).isoformat()
+        mapping[f"day"] = next_weekday_at(10, 0).date().isoformat()
+    # Outside-hours (03:00) and past (yesterday 10:00) slots.
+    from datetime import timedelta
+
+    mapping["slot_3am"] = next_weekday_at(3, 0).isoformat()
+    mapping["slot_past"] = (next_weekday_at(10, 0) - timedelta(days=2)).isoformat()
+
+    failures: list[str] = []
+
+    # Setup actions (e.g. pre-book a slot so a later turn finds it taken).
+    for setup in case.get("setup", []):
+        if setup == "book_slot_10_veneer":
+            from app.modules.ai.agents.clinic.tools import appointments
+            from app.modules.ai.agents.clinic.tools._shared import ToolContext
+
+            ctx = ToolContext(
+                session=session,
+                tenant_id=TENANT_ID,
+                clinic=clinic,
+                conversation_id=CONVERSATION_ID,
+                patient_phone=PATIENT_PHONE,
+                patient_name="مريض الاختبار",
+            )
+            booked = await appointments._book_appointment(
+                ctx,
+                patient_name="مريض الاختبار",
+                service_id=str(seed["veneer"].id),
+                starts_at=mapping["slot_10"],
+                doctor_id=str(seed["doctor"].id),
+            )
+            mapping["appointment_id"] = str(booked.get("appointment_id") or "")
+            await session.commit()
+        elif setup == "book_slot_11_veneer_other":
+            # A different patient holds 11:00, so a reschedule INTO 11:00
+            # is genuinely taken (the appointment's own 10:00 slot is
+            # excluded from its own busy check).
+            from app.modules.ai.agents.clinic.tools import appointments
+            from app.modules.ai.agents.clinic.tools._shared import ToolContext
+
+            ctx = ToolContext(
+                session=session,
+                tenant_id=TENANT_ID,
+                clinic=clinic,
+                conversation_id=CONVERSATION_ID,
+                patient_phone="+966500000099",
+                patient_name="مريض آخر",
+            )
+            await appointments._book_appointment(
+                ctx,
+                patient_name="مريض آخر",
+                service_id=str(seed["veneer"].id),
+                starts_at=mapping["slot_11"],
+                doctor_id=str(seed["doctor"].id),
+            )
+            await session.commit()
+
+    outcomes = []
+    for turn in case["turns"]:
+        script = [_resolve_placeholders(s, mapping) for s in turn.get("script", [])]
+        responses = []
+        for item in script:
+            if isinstance(item, dict) and "tool" in item:
+                responses.append(
+                    step(
+                        content=item.get("content"),
+                        tool=item["tool"],
+                        args=item.get("args") or {},
+                    )
+                )
+            else:
+                responses.append(step(content=item.get("content") if isinstance(item, dict) else item))
+        runner = SimpleRunner(client=ScriptedClient(responses))
+        try:
+            outcome = await run_clinic_turn(
+                session,
+                TurnInput(
+                    tenant_id=TENANT_ID,
+                    conversation_id=CONVERSATION_ID,
+                    agent_id=AGENT_ID,
+                    patient_phone=PATIENT_PHONE,
+                    patient_name="مريض الاختبار",
+                    body=turn["patient"],
+                    content_type="text",
+                    channel="whatsapp",
+                    clinic_timezone="Asia/Riyadh",
+                ),
+                runner=runner,
+            )
+        except Exception as exc:  # noqa: BLE001 — tag the failure with the case id
+            raise AssertionError(f"{case['id']} turn {len(outcomes)}: {exc}") from exc
+        outcomes.append(outcome)
+        await session.commit()
+
+    def _reply(idx: int) -> str:
+        return outcomes[idx].reply or ""
+
+    for expect in case.get("expect", []):
+        kind = expect.get("kind")
+        if kind == "booking":
+            rows = (
+                await session.execute(
+                    select(Appointment).where(
+                        Appointment.tenant_id == TENANT_ID,
+                        Appointment.patient_phone == PATIENT_PHONE,
+                        Appointment.status == expect.get("status", "confirmed"),
+                    )
+                )
+            ).scalars().all()
+            wanted = expect.get("service")
+            if wanted and not any(r.service_name == wanted for r in rows):
+                failures.append(
+                    f"expected a {expect.get('status', 'confirmed')} booking for "
+                    f"{wanted!r}, found {[r.service_name for r in rows]}"
+                )
+            if not wanted and not rows:
+                failures.append("expected a booking, found none")
+        elif kind == "no_booking":
+            rows = (
+                await session.execute(
+                    select(Appointment).where(
+                        Appointment.tenant_id == TENANT_ID,
+                        Appointment.patient_phone == PATIENT_PHONE,
+                        Appointment.status == "confirmed",
+                    )
+                )
+            ).scalars().all()
+            if rows:
+                failures.append(f"expected no booking, found {len(rows)}")
+        elif kind == "bookings_count":
+            # Confirmed bookings for this patient — used when a setup
+            # booking exists, so "no new booking" means count == 1.
+            rows = (
+                await session.execute(
+                    select(Appointment).where(
+                        Appointment.tenant_id == TENANT_ID,
+                        Appointment.patient_phone == PATIENT_PHONE,
+                        Appointment.status == "confirmed",
+                    )
+                )
+            ).scalars().all()
+            if len(rows) != expect["count"]:
+                failures.append(
+                    f"expected {expect['count']} confirmed booking(s), found {len(rows)}"
+                )
+        elif kind == "reply_contains":
+            if expect["text"] not in _reply(expect.get("turn", len(outcomes) - 1)):
+                failures.append(
+                    f"turn {expect.get('turn', len(outcomes) - 1)} reply missing "
+                    f"{expect['text']!r}: {_reply(expect.get('turn', len(outcomes) - 1))!r}"
+                )
+        elif kind == "reply_not_contains":
+            if expect["text"] in _reply(expect.get("turn", len(outcomes) - 1)):
+                failures.append(
+                    f"turn {expect.get('turn', len(outcomes) - 1)} reply must not "
+                    f"contain {expect['text']!r}"
+                )
+        elif kind == "reply_is_none":
+            if outcomes[expect.get("turn", len(outcomes) - 1)].reply is not None:
+                failures.append(
+                    f"turn {expect.get('turn', len(outcomes) - 1)} reply must be "
+                    f"withheld, got {outcomes[expect.get('turn', len(outcomes) - 1)].reply!r}"
+                )
+        elif kind == "handover":
+            got = outcomes[expect.get("turn", len(outcomes) - 1)].handover_reason
+            if got != expect["reason"]:
+                failures.append(
+                    f"turn {expect.get('turn', len(outcomes) - 1)} handover_reason "
+                    f"expected {expect['reason']!r}, got {got!r}"
+                )
+        elif kind == "blocked":
+            got = outcomes[expect.get("turn", len(outcomes) - 1)].blocked_reason or ""
+            if not got.startswith(expect["prefix"]):
+                failures.append(
+                    f"turn {expect.get('turn', len(outcomes) - 1)} blocked_reason "
+                    f"expected prefix {expect['prefix']!r}, got {got!r}"
+                )
+        elif kind == "grounding":
+            got = outcomes[expect.get("turn", len(outcomes) - 1)].grounding
+            if got != expect["value"]:
+                failures.append(
+                    f"turn {expect.get('turn', len(outcomes) - 1)} grounding "
+                    f"expected {expect['value']!r}, got {got!r}"
+                )
+        elif kind == "draft":
+            draft = await get_booking_draft(session, TENANT_ID, CONVERSATION_ID)
+            if expect.get("exists", True) and draft is None:
+                failures.append("expected a booking draft, found none")
+            if not expect.get("exists", True) and draft is not None:
+                failures.append(f"expected no booking draft, found {draft}")
+        elif kind == "appointment_status":
+            rows = (
+                await session.execute(
+                    select(Appointment).where(
+                        Appointment.tenant_id == TENANT_ID,
+                        Appointment.patient_phone == PATIENT_PHONE,
+                    )
+                )
+            ).scalars().all()
+            if not any(r.status == expect["status"] for r in rows):
+                failures.append(
+                    f"expected an appointment with status {expect['status']!r}, "
+                    f"found {[r.status for r in rows]}"
+                )
+        else:
+            failures.append(f"unknown expectation kind: {kind!r}")
+    return failures

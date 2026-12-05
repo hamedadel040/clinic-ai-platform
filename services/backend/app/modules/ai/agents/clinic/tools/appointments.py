@@ -458,6 +458,11 @@ async def _book_appointment(
     starts_at: str,
     doctor_id: str | None = None,
     notes: str | None = None,
+    # Code-generated idempotency key (booking_flow.commit_draft). The
+    # commit looks the key up before inserting, and the unique index on
+    # (clinic, idempotency_key) is the hard guarantee — a retried commit
+    # converges on the existing appointment instead of booking twice.
+    idempotency_key: str | None = None,
 ) -> dict:
     """Book after an availability check; alternatives when the slot is taken."""
     from app.modules.ai.agents.clinic.jobs import (
@@ -541,13 +546,19 @@ async def _book_appointment(
         service_id=service.id,
         service_name=service.name,
         price=service.price if ctx.show_prices else None,
-        starts_at=starts,
-        ends_at=ends,
+        starts_at=starts.astimezone(UTC),
+        ends_at=ends.astimezone(UTC),
         status="confirmed",
         source="agent",
         notes=notes,
         conversation_id=ctx.conversation_id,
+        idempotency_key=idempotency_key,
     )
+    # Storage stays UTC (L7 rule): the model-facing rendering is local,
+    # but the row holds the UTC instant. SQLite drops the offset on
+    # write, so storing a local-aware value would come back as a naive
+    # LOCAL wall time and every later as_utc_aware read would be off by
+    # the clinic's offset.
     # The insert is the last line of defense against a double booking:
     # the partial unique index on (clinic, doctor, starts_at) fires if
     # another turn slipped through. A savepoint rolls back ONLY this
@@ -571,6 +582,280 @@ async def _book_appointment(
     view = _appointment_view(ctx, appt)
     view["status"] = "confirmed"
     return view
+
+
+# ---------------------------------------------------------------- propose
+# Report §10 items 3–4: the model may PROPOSE a booking change, never
+# commit one. These tools validate the proposal exactly the way the
+# commit does (service/doctor/slot), then store a draft in the
+# conversation state. The patient confirms in the next turn; only then
+# does booking_flow.commit_draft run the commit functions above, in
+# code, with a code-generated idempotency key.
+
+
+class ProposeBookingArgs(_StrictArgs):
+    """Propose a booking (draft only — the patient must confirm)."""
+
+    patient_name: str = Field(min_length=1, max_length=255)
+    service_id: str = Field(min_length=1, max_length=64)
+    starts_at: str = Field(min_length=1, description="ISO datetime of the slot")
+    doctor_id: str | None = Field(default=None)
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+async def _propose_booking(
+    ctx: ToolContext,
+    *,
+    patient_name: str,
+    service_id: str,
+    starts_at: str,
+    doctor_id: str | None = None,
+    notes: str | None = None,
+) -> dict:
+    """Validate the slot and store a booking draft — no appointment is created."""
+    from app.modules.ai.agents.clinic import booking_flow
+
+    try:
+        service_uuid = uuid.UUID(service_id)
+    except ValueError as exc:
+        raise DomainError("service_id is not a valid uuid") from exc
+    service = (
+        await ctx.session.execute(
+            select(ClinicService).where(
+                ClinicService.tenant_id == ctx.tenant_id,
+                ClinicService.clinic_id == ctx.clinic.id,
+                ClinicService.id == service_uuid,
+            )
+        )
+    ).scalar_one_or_none()
+    if service is None or not service.is_active:
+        raise NotFoundError("service not found")
+
+    now = _clinic_now(ctx)
+    starts = _parse_starts_at(starts_at, now=now)
+    ends = starts + timedelta(minutes=service.duration_minutes)
+    if starts <= now:
+        return {"status": "slot_taken", "reason": "past", "note": "الوقت ده عدى — اختار وقت تاني."}
+
+    doctors = await _load_doctors(ctx)
+    doctor = None
+    if doctor_id:
+        try:
+            doctor_uuid = uuid.UUID(doctor_id)
+        except ValueError as exc:
+            raise DomainError("doctor_id is not a valid uuid") from exc
+        doctor = next((d for d in doctors if d.id == doctor_uuid), None)
+        if doctor is None:
+            raise NotFoundError("doctor not found")
+        if not _slot_within_hours(ctx, doctor=doctor, starts=starts, ends=ends):
+            return await _slot_taken(
+                ctx, starts, ends, service, doctor, doctors, reason="outside_hours"
+            )
+        busy = await _busy_intervals(ctx, day=starts.date(), doctor_id=doctor.id)
+        if not _slot_free(starts, ends, busy):
+            return await _slot_taken(ctx, starts, ends, service, doctor, doctors)
+        chosen = doctor
+    else:
+        chosen = None
+        any_within_hours = False
+        for candidate in doctors:
+            if not _slot_within_hours(ctx, doctor=candidate, starts=starts, ends=ends):
+                continue
+            any_within_hours = True
+            candidate_busy = await _busy_intervals(ctx, day=starts.date(), doctor_id=candidate.id)
+            if _slot_free(starts, ends, candidate_busy):
+                chosen = candidate
+                break
+        if chosen is None:
+            if not any_within_hours:
+                return await _slot_taken(
+                    ctx, starts, ends, service, None, doctors, reason="outside_hours"
+                )
+            return await _slot_taken(ctx, starts, ends, service, None, doctors)
+
+    # Clinic-LOCAL ISO on the draft (the commit parses it the same way);
+    # the label is what the model quotes to the patient.
+    try:
+        tz = ZoneInfo(ctx.clinic.timezone or "Asia/Riyadh")
+    except Exception:  # noqa: BLE001 — a bad tz string degrades to Riyadh
+        tz = ZoneInfo("Asia/Riyadh")
+    local_starts = starts.astimezone(tz)
+    draft = booking_flow.build_draft(
+        action="book",
+        tenant_id=ctx.tenant_id,
+        conversation_id=ctx.conversation_id,
+        patient_phone=ctx.patient_phone,
+        patient_name=patient_name,
+        service_id=str(service.id),
+        service_name=service.name,
+        doctor_id=str(chosen.id),
+        doctor_name=chosen.name,
+        starts_at=local_starts.isoformat(),
+        appointment_id=None,
+        price=float(service.price) if (ctx.show_prices and service.price is not None) else None,
+        currency=ctx.clinic.currency,
+        notes=notes,
+    )
+    await booking_flow.store_draft(ctx.session, ctx.tenant_id, ctx.conversation_id, draft)
+    return {
+        "status": "proposed",
+        "proposal": {
+            "service_name": service.name,
+            "doctor_name": chosen.name,
+            "label": format_datetime_label(local_starts),
+            "starts_at": local_starts.isoformat(),
+            **(
+                {"price": _money(service.price), "currency": ctx.clinic.currency}
+                if ctx.show_prices and service.price is not None
+                else {}
+            ),
+        },
+        "note": "اعرض المعاد ده على المريض واسأله يأكد — الحجز لسه متعملش.",
+    }
+
+
+class ProposeCancellationArgs(_StrictArgs):
+    """Propose cancelling the patient's appointment (draft only)."""
+
+    appointment_id: str | None = Field(default=None)
+
+
+async def _propose_cancellation(
+    ctx: ToolContext, *, appointment_id: str | None = None
+) -> dict:
+    """Resolve the appointment and store a cancellation draft — nothing is cancelled yet."""
+    from app.modules.ai.agents.clinic import booking_flow
+
+    resolved = await _resolve_appointment(ctx, appointment_id)
+    if isinstance(resolved, dict):
+        return resolved
+    if resolved.status == "cancelled":
+        return {"status": "already_cancelled", **_appointment_view(ctx, resolved)}
+    if resolved.status not in ("confirmed", "requested"):
+        return {
+            "status": "cannot_cancel",
+            "reason": resolved.status,
+            **_appointment_view(ctx, resolved),
+        }
+    draft = booking_flow.build_draft(
+        action="cancel",
+        tenant_id=ctx.tenant_id,
+        conversation_id=ctx.conversation_id,
+        patient_phone=ctx.patient_phone,
+        patient_name=resolved.patient_name,
+        service_id=str(resolved.service_id) if resolved.service_id else None,
+        service_name=resolved.service_name,
+        doctor_id=str(resolved.doctor_id) if resolved.doctor_id else None,
+        doctor_name=resolved.doctor_name,
+        starts_at=(
+            as_utc_aware(resolved.starts_at).isoformat() if resolved.starts_at else None
+        ),
+        appointment_id=str(resolved.id),
+        price=float(resolved.price) if (ctx.show_prices and resolved.price is not None) else None,
+        currency=ctx.clinic.currency,
+    )
+    await booking_flow.store_draft(ctx.session, ctx.tenant_id, ctx.conversation_id, draft)
+    return {
+        "status": "proposed",
+        "proposal": _appointment_view(ctx, resolved),
+        "note": "اعرض الإلغاء ده على المريض واسأله يأكد — المعاد لسه متلغاش.",
+    }
+
+
+class ProposeRescheduleArgs(_StrictArgs):
+    """Propose moving the patient's appointment (draft only)."""
+
+    new_starts_at: str = Field(min_length=1, description="ISO datetime of the new slot")
+    appointment_id: str | None = Field(default=None)
+
+
+async def _propose_reschedule(
+    ctx: ToolContext, *, new_starts_at: str, appointment_id: str | None = None
+) -> dict:
+    """Validate the new slot and store a reschedule draft — nothing moves yet."""
+    from app.modules.ai.agents.clinic import booking_flow
+
+    resolved = await _resolve_appointment(ctx, appointment_id)
+    if isinstance(resolved, dict):
+        return resolved
+    if resolved.status not in ("confirmed", "requested"):
+        return {
+            "status": "cannot_reschedule",
+            "reason": resolved.status,
+            **_appointment_view(ctx, resolved),
+        }
+    now = _clinic_now(ctx)
+    new_start = _parse_starts_at(new_starts_at, now=now)
+    duration = 30
+    service = None
+    if resolved.service_id is not None:
+        service = (
+            await ctx.session.execute(
+                select(ClinicService).where(ClinicService.id == resolved.service_id)
+            )
+        ).scalar_one_or_none()
+        if service is not None:
+            duration = service.duration_minutes
+    new_end = new_start + timedelta(minutes=duration)
+    if new_start <= now:
+        return {"status": "slot_taken", "reason": "past", "note": "الوقت ده عدى — اختار وقت تاني."}
+    doctors = await _load_doctors(ctx)
+    doctor = next((d for d in doctors if d.id == resolved.doctor_id), None)
+    if doctor is not None:
+        if not _slot_within_hours(ctx, doctor=doctor, starts=new_start, ends=new_end):
+            alternatives = await _free_slots_for_day(
+                ctx, day=new_start.date(), duration_minutes=duration, doctor=doctor, doctors=doctors
+            )
+            return {
+                "status": "slot_taken",
+                "reason": "outside_hours",
+                "alternatives": alternatives,
+                "note": "الوقت ده بره مواعيد عمل الدكتور — البدائل المتاحة هي دي بس.",
+            }
+    busy = await _busy_intervals(ctx, day=new_start.date(), doctor_id=resolved.doctor_id)
+    old_start = as_utc_aware(resolved.starts_at)
+    busy = [(s, e) for s, e in busy if not (old_start and s == old_start)]
+    if not _slot_free(new_start, new_end, busy):
+        alternatives = await _free_slots_for_day(
+            ctx, day=new_start.date(), duration_minutes=duration, doctor=doctor, doctors=doctors
+        )
+        return {
+            "status": "slot_taken",
+            "reason": "taken",
+            "alternatives": alternatives,
+            "note": "الوقت ده محجوز — البدائل المتاحة هي دي بس.",
+        }
+    try:
+        tz = ZoneInfo(ctx.clinic.timezone or "Asia/Riyadh")
+    except Exception:  # noqa: BLE001 — a bad tz string degrades to Riyadh
+        tz = ZoneInfo("Asia/Riyadh")
+    local_new = new_start.astimezone(tz)
+    draft = booking_flow.build_draft(
+        action="reschedule",
+        tenant_id=ctx.tenant_id,
+        conversation_id=ctx.conversation_id,
+        patient_phone=ctx.patient_phone,
+        patient_name=resolved.patient_name,
+        service_id=str(resolved.service_id) if resolved.service_id else None,
+        service_name=resolved.service_name,
+        doctor_id=str(resolved.doctor_id) if resolved.doctor_id else None,
+        doctor_name=resolved.doctor_name,
+        starts_at=local_new.isoformat(),
+        appointment_id=str(resolved.id),
+        price=float(resolved.price) if (ctx.show_prices and resolved.price is not None) else None,
+        currency=ctx.clinic.currency,
+    )
+    await booking_flow.store_draft(ctx.session, ctx.tenant_id, ctx.conversation_id, draft)
+    view = _appointment_view(ctx, resolved)
+    return {
+        "status": "proposed",
+        "proposal": {
+            **view,
+            "new_starts_at": local_new.isoformat(),
+            "new_label": format_datetime_label(local_new),
+        },
+        "note": "اعرض المعاد الجديد ده على المريض واسأله يأكد — المعاد لسه متغيرش.",
+    }
 
 
 # ---------------------------------------------------------------- my appointments
@@ -792,8 +1077,8 @@ async def _reschedule_appointment(
     # the savepoint rolls back ONLY this move.
     try:
         async with ctx.session.begin_nested():
-            resolved.starts_at = new_start
-            resolved.ends_at = new_end
+            resolved.starts_at = new_start.astimezone(UTC)
+            resolved.ends_at = new_end.astimezone(UTC)
             resolved.status = "confirmed"
             await ctx.session.flush()
     except IntegrityError:
