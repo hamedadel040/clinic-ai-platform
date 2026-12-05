@@ -204,6 +204,36 @@ class Appointment(TenantMixin, TimestampMixin, Base):
     #: appointment up by this key instead of booking twice. NULL for
     #: staff-created / request rows.
     idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    #: Idempotency key of the last dashboard reschedule
+    #: (``POST /api/appointments/{id}/reschedule``). A retried reschedule
+    #: carrying the same key returns the already-moved row instead of
+    #: moving it again. NULL when no key was supplied.
+    reschedule_idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+
+class ClinicLlmKey(TenantMixin, TimestampMixin, Base):
+    """One encrypted LLM API key per tenant (clinic admin supplied).
+
+    The key itself is NEVER stored in plaintext: ``encrypted_key`` holds
+    the v1 envelope (nonce + HMAC tag + ciphertext, base64) produced by
+    ``app.modules.ai.agents.clinic.llm_keys.encrypt_llm_key`` from a key
+    derived server-side from ``AUTH_SECRET`` — so a database dump alone
+    does not reveal it. ``key_hint`` is only the last 4 characters, for
+    the ``GET /api/settings/llm-key/status`` endpoint; the full key is
+    never returned by any endpoint, never logged, and never appears in
+    an error message. One row per tenant (one clinic per tenant, v1);
+    deleting the row falls the agent back to the ``LLM_API_KEY`` env var.
+    """
+
+    __tablename__ = "clinic_llm_keys"
+    __table_args__ = (UniqueConstraint("tenant_id", name="uq_clinic_llm_keys_tenant"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    clinic_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("clinics.id", ondelete="CASCADE"), nullable=False
+    )
+    encrypted_key: Mapped[str] = mapped_column(Text, nullable=False)
+    key_hint: Mapped[str] = mapped_column(String(8), nullable=False, default="")
 
 
 #: Double-booking backstop: one confirmed/requested appointment per

@@ -57,6 +57,8 @@ under `/api`. Base URL (production): `https://backend-production-b97c4a17.up.rai
 | `listAppointments` | `GET /api/appointments?date=` (day items + `requests`) |
 | `setAppointmentStatus` | `PATCH /api/appointments/{id}` `{status}` / `POST /api/appointments/{id}/cancel` |
 | (new) staff booking | `POST /api/appointments` |
+| (new) calendar reschedule | `POST /api/appointments/{id}/reschedule` (slot-checked, idempotent) |
+| settings → AI key page | `PUT` / `GET …/status` / `DELETE /api/settings/llm-key` (encrypted per-clinic key) |
 | `listConversations` / `getThread` | `GET /api/conversations`, `GET /api/conversations/{id}/messages` |
 | `sendStaffReply` | `POST /api/conversations/{id}/messages` |
 | `setBotPaused` | `POST /api/conversations/{id}/bot-paused` |
@@ -216,6 +218,32 @@ jobs; every change writes an audit row (`appointment.<status>`).
 ### `POST /api/appointments/{id}/cancel` — Bearer, manager+
 Shorthand for `PATCH … {status: "cancelled"}`.
 
+### `POST /api/appointments/{id}/reschedule` — Bearer, manager+
+Request: `{starts_at (ISO datetime, required), ends_at?,
+doctor_id?, service_id?, idempotency_key?, notes?}`. A naive
+`starts_at` is read as clinic-local; an aware one is converted.
+Validates the new slot exactly like the booking path: a past slot is
+**422**; a time outside the doctor's working hours or overlapping
+another confirmed appointment for the same doctor is **409** (`slot
+already booked`); a cancelled / completed / no_show appointment cannot
+be rescheduled (**409**). Unknown `doctor_id` / `service_id` for the
+clinic is **422**. On success the appointment moves to the new time
+(`status` becomes `confirmed`), its old pending reminder /
+confirmation jobs are cancelled and fresh ones are armed for the new
+time, and an audit row (`appointment.rescheduled`) is written.
+**Idempotency**: a retried call carrying the same `idempotency_key`
+returns the already-moved row (200, no second move); the key is stored
+on the appointment (`reschedule_idempotency_key`, migration 005). A
+retry without a key that finds the appointment already at exactly the
+requested time is a no-op 200. Response: `<Appointment>`.
+
+Storage note: `POST /api/appointments` now normalizes `starts_at` /
+`ends_at` to UTC before storing (the agent's booking path already did)
+— storing the raw wall time made every later instant comparison wrong
+by the clinic's offset on SQLite, where the offset is dropped on
+write. Datetimes are also serialized as UTC-aware (`+00:00`) everywhere
+in this API, so a row reads the same freshly written or re-read.
+
 ## Patients
 
 `<Patient>`: `{id, clinic_id, phone, name, visits, last_visit, notes,
@@ -285,6 +313,33 @@ spend_today_usd, faq: [{q, a}]}`.
 response_language?, show_prices?, handoff_enabled?, limits?,
 faq?: [{q, a}]}` (`faq` replaces the FAQ knowledge items).
 Response: the updated config (same shape as `GET`).
+
+## Settings — LLM key
+
+One encrypted LLM API key per clinic (the settings → AI key page's
+paste-and-save field). The agent uses the clinic's stored key for its
+turns when present, falling back to the platform `LLM_API_KEY` env var
+(`app/modules/ai/agents/clinic/llm_keys.py: model_client_for_tenant`).
+
+- `PUT /api/settings/llm-key` — Bearer, manager+. Request
+  `{api_key, clinic_id?}`. Stores the key encrypted at rest (v1
+  envelope: nonce + HMAC tag + ciphertext, key derived server-side
+  from `AUTH_SECRET` with PBKDF2-HMAC-SHA256 per tenant — rotating
+  `AUTH_SECRET` invalidates stored keys, the admin must re-paste).
+  Response `{clinic_id, configured: true, source: "clinic",
+  hint: "••••" + last 4 chars, updated_at}` — the full key is never
+  returned, never logged, never in an error message.
+- `GET /api/settings/llm-key/status` — Bearer (any staff of the
+  tenant). `{clinic_id, configured, source: "clinic" | "environment" |
+  "none", hint, updated_at}`. `configured` is true when a stored key
+  exists OR the env `LLM_API_KEY` is set; `hint` is the masked last 4
+  of the STORED key only (`null` when the effective key comes from the
+  environment — env secrets are never exposed, masked or otherwise).
+- `DELETE /api/settings/llm-key` — Bearer, manager+. Clears the stored
+  key; the agent falls back to the env key afterwards. Response
+  `{ok: true, configured: false}`.
+- Set / clear write audit rows (`llm_key.set`, `llm_key.cleared`) with
+  no key material in the details.
 
 ### `POST /api/agent/simulate` — Bearer
 `{phone?, name?, text, clinic_id?}`. Creates/gets the `simulator`
@@ -465,6 +520,17 @@ deploy; startup backfill covers a missed run):
 - `audit_logs`: `details`.
 - New table `llm_usage` (+ index on `(tenant_id, clinic_id, date)`).
 
+`migrations/005_llm_key_and_reschedule.sql` (apply to Supabase; the app
+also creates the table and backfills the column idempotently at startup
+(`app/core/db.py: _ensure_dashboard_columns`), so a deploy without the
+migration still boots, but run the migration as the source of truth):
+
+- New table `clinic_llm_keys` (`tenant_id` unique, `clinic_id`,
+  `encrypted_key`, `key_hint` = last 4 chars only) — the per-clinic LLM
+  key, encrypted at rest (see §Settings — LLM key).
+- `appointments`: `reschedule_idempotency_key` — the idempotency key of
+  the last dashboard reschedule.
+
 Config: `JOBS_RUN_SECRET` added to `app/core/config.py` and
 `.env.example` (empty = `/api/jobs/run` answers 503).
 
@@ -476,7 +542,18 @@ simulate-without-LLM 503, patients, appointments incl. manager-only
 status change + waitlist offer on cancel, staff assign/roles,
 conversations thread + staff reply + pause/resume, reports + platform
 stats, jobs runner incl. secret-protected cron, webhook voice
-handoff). Full suite: **65 tests pass** (53 pre-existing + 12 new),
+handoff).
+
+`tests/test_llm_key_and_reschedule.py` — 9 tests (LLM key set +
+masked status + clear, reception 403 / anonymous 401, key absent from
+every response body and log record, ciphertext in the DB decrypts back
+to the key, tamper / wrong-tenant decrypt fails, env-key fallback
+source, stored-key-wins client resolution, reschedule happy path +
+range/per-day calendar queries, slot-taken 409 + past-slot 422 +
+outside-hours 409, idempotent retry, wrong-clinic 404, cancelled
+rejection, doctor change + unknown doctor 422).
+
+Full suite: **163 tests pass** (154 pre-existing + 9 new),
 `python -m unittest discover -s tests`.
 
 One fix the staff-reply test exposed (pre-existing, SQLite-only):

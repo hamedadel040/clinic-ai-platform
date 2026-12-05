@@ -57,7 +57,7 @@ from app.modules.ai.agents.clinic.image_gate import (
 )
 from app.modules.ai.agents.clinic.intake import InboundTurn, build_turn
 from app.modules.ai.agents.clinic.ledger import facts_from_tool_calls
-from app.modules.ai.agents.clinic.llm import ModelClient, ModelNotConfigured, default_model_client
+from app.modules.ai.agents.clinic.llm import ModelClient, ModelNotConfigured
 from app.modules.ai.agents.clinic.medical import (
     EMERGENCY_ACK,
     MEDICAL_QUESTION_ACK,
@@ -508,7 +508,16 @@ async def run_clinic_turn(
 ) -> TurnOutcome:
     """One clinic turn through the whole stack."""
     started = time.monotonic()
-    _runner = runner or SimpleRunner(client=model_client or default_model_client())
+    if model_client is not None:
+        client = model_client
+    else:
+        # The clinic's own stored LLM key (PUT /api/settings/llm-key)
+        # wins when present; otherwise the env-configured client, else
+        # the loud null client (503, never a fake reply).
+        from app.modules.ai.agents.clinic.llm_keys import model_client_for_tenant
+
+        client = await model_client_for_tenant(session, params.tenant_id)
+    _runner = runner or SimpleRunner(client=client)
 
     turn = build_turn(
         body=params.body,

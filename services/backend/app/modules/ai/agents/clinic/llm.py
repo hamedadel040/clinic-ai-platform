@@ -249,6 +249,12 @@ class EnvModelClient(ModelClient):
 
 
 def default_model_client() -> ModelClient:
-    """Env client when configured, else the loud null client."""
+    """Env client when configured, else the loud null client.
+
+    This is the PLATFORM fallback. A clinic turn should resolve its
+    client through ``llm_keys.model_client_for_tenant`` instead, which
+    prefers the clinic's own stored key (``PUT /api/settings/llm-key``)
+    and falls back to this.
+    """
     client = EnvModelClient()
     return client if client.configured else NullModelClient()

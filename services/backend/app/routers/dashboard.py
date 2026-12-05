@@ -80,6 +80,7 @@ from app.modules.ai.agents.clinic.models import (
     Clinic,
     ClinicAgentJob,
     ClinicKnowledgeItem,
+    ClinicLlmKey,
     ClinicService,
     Doctor,
     LlmUsage,
@@ -116,10 +117,18 @@ async def _get_session():
 
 
 def _s(value):
-    """JSON-safe scalar (UUID / datetime / Decimal → str)."""
+    """JSON-safe scalar (UUID / datetime / Decimal → str).
+
+    Storage stays UTC; SQLite returns naive datetimes, so a naive value
+    is read as UTC (the same rule as ``as_utc_aware``) — otherwise the
+    same row serializes with ``+00:00`` when freshly written and without
+    it when re-read, and the dashboard cannot compare times.
+    """
     if isinstance(value, uuid.UUID):
         return str(value)
     if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=UTC)
         return value.isoformat()
     if isinstance(value, Decimal):
         return str(value)
@@ -152,6 +161,24 @@ def _clinic_day_range(date_str: str, timezone: str | None = None) -> tuple[datet
     day = datetime.fromisoformat(date_str).date()
     start = datetime(day.year, day.month, day.day, tzinfo=tz).astimezone(UTC)
     return start, start + timedelta(days=1)
+
+
+def _as_utc(value: datetime | None, timezone: str | None) -> datetime | None:
+    """A datetime as a UTC instant for storage. A naive value is read as
+    clinic-local (the agent's ``_parse_starts_at`` rule); an aware one is
+    converted. Storage stays UTC on every dialect — SQLite drops the
+    offset on write, so storing a local-aware value would come back as
+    a naive LOCAL wall time and every later comparison would be off by
+    the clinic's offset."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        try:
+            tz = ZoneInfo(timezone) if timezone else ZoneInfo("Asia/Riyadh")
+        except Exception:
+            tz = ZoneInfo("Asia/Riyadh")
+        value = value.replace(tzinfo=tz)
+    return value.astimezone(UTC)
 
 
 @dataclass
@@ -1089,6 +1116,14 @@ async def create_appointment(
     if starts_at is not None and ends_at is None:
         minutes = service.duration_minutes if service else 30
         ends_at = starts_at + timedelta(minutes=minutes)
+    # Storage stays UTC (the agent's booking path does the same):
+    # ``create_appointment`` used to store the raw wall time, so on
+    # SQLite a 10:00 Riyadh booking read back as a naive 10:00 and every
+    # later instant comparison (the reschedule clash check, the agent's
+    # busy intervals) was off by the clinic's offset. A naive value is
+    # read as clinic-local, like the agent's ``_parse_starts_at``.
+    starts_at = _as_utc(starts_at, clinic.timezone)
+    ends_at = _as_utc(ends_at, clinic.timezone)
     if status == "confirmed" and starts_at is not None:
         clash = (
             await session.execute(
@@ -1197,6 +1232,166 @@ async def update_appointment(
 @router.post("/appointments/{appointment_id}/cancel")
 async def cancel_appointment(appointment_id: str, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
     return await update_appointment(appointment_id, {"status": "cancelled"}, auth, session)
+
+
+class RescheduleRequest(BaseModel):
+    starts_at: datetime
+    ends_at: datetime | None = None
+    doctor_id: str | None = None
+    service_id: str | None = None
+    idempotency_key: str | None = Field(default=None, max_length=128)
+    notes: str | None = None
+
+
+@router.post("/appointments/{appointment_id}/reschedule")
+async def reschedule_appointment(
+    appointment_id: str, body: RescheduleRequest,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    """Dashboard calendar reschedule (manager+).
+
+    Validates the new slot exactly like the booking path (same
+    server-side helpers as the agent's ``_reschedule_appointment``):
+    past slots are 422, a slot outside the doctor's working hours or
+    already taken by another confirmed appointment is 409, and a
+    retried call carrying the same ``idempotency_key`` returns the
+    already-moved row instead of moving it again. The moved
+    appointment's old reminders are cancelled and fresh confirmation +
+    reminder jobs are armed for the new time.
+    """
+    from sqlalchemy.exc import IntegrityError
+
+    from app.modules.ai.agents.clinic.jobs import cancel_pending_jobs
+    from app.modules.ai.agents.clinic.tools import appointments as _tools
+    from app.modules.ai.agents.clinic.tools._shared import ToolContext, as_utc_aware
+
+    _require_manage(auth)
+    aid = _parse_uuid(appointment_id)
+    appt = (await session.execute(select(Appointment).where(Appointment.id == aid))).scalar_one_or_none() if aid else None
+    if appt is None or (not auth.is_admin and appt.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="appointment not found")
+    clinic = (await session.execute(select(Clinic).where(Clinic.id == appt.clinic_id))).scalar_one()
+
+    # Idempotent retry: the same key already moved this appointment.
+    if body.idempotency_key and appt.reschedule_idempotency_key == body.idempotency_key:
+        return _appointment_out(appt)
+
+    if appt.status not in ("confirmed", "requested"):
+        raise HTTPException(
+            status_code=409, detail=f"cannot reschedule a {appt.status} appointment")
+
+    ctx = ToolContext(
+        session=session, tenant_id=clinic.tenant_id, clinic=clinic,
+        conversation_id=appt.conversation_id or uuid.uuid4(),
+        patient_phone=appt.patient_phone, patient_name=appt.patient_name,
+    )
+    now = _tools._clinic_now(ctx)
+    starts = _tools._parse_starts_at(body.starts_at.isoformat(), now=now)
+    # Already at exactly the requested time: a no-op, not a second move
+    # (covers a retry whose first attempt committed but lost the reply).
+    if appt.status == "confirmed" and appt.starts_at is not None and as_utc_aware(appt.starts_at) == starts.astimezone(UTC):
+        return _appointment_out(appt)
+    if starts <= now:
+        raise HTTPException(status_code=422, detail="cannot reschedule to a past time")
+
+    # Doctor / service: the new ones when given, else the existing ones.
+    doctor = None
+    if body.doctor_id:
+        did = _parse_uuid(body.doctor_id)
+        doctor = (await session.execute(select(Doctor).where(Doctor.id == did))).scalar_one_or_none() if did else None
+        if doctor is None or doctor.clinic_id != clinic.id:
+            raise HTTPException(status_code=422, detail="unknown doctor for this clinic")
+    elif appt.doctor_id is not None:
+        doctor = (await session.execute(select(Doctor).where(Doctor.id == appt.doctor_id))).scalar_one_or_none()
+    service = None
+    if body.service_id:
+        sid = _parse_uuid(body.service_id)
+        service = (await session.execute(select(ClinicService).where(ClinicService.id == sid))).scalar_one_or_none() if sid else None
+        if service is None or service.clinic_id != clinic.id:
+            raise HTTPException(status_code=422, detail="unknown service for this clinic")
+    elif appt.service_id is not None:
+        service = (await session.execute(select(ClinicService).where(ClinicService.id == appt.service_id))).scalar_one_or_none()
+
+    if body.ends_at is not None:
+        ends = _tools._parse_starts_at(body.ends_at.isoformat(), now=now)
+        if ends <= starts:
+            raise HTTPException(status_code=422, detail="ends_at must be after starts_at")
+    else:
+        if service is not None:
+            minutes = service.duration_minutes
+        elif appt.starts_at is not None and appt.ends_at is not None:
+            minutes = int((as_utc_aware(appt.ends_at) - as_utc_aware(appt.starts_at)).total_seconds() // 60) or 30
+        else:
+            minutes = 30
+        ends = starts + timedelta(minutes=minutes)
+
+    doctor_id = doctor.id if doctor else None
+    if doctor is not None:
+        # Same race + hours guards as booking: serialize this doctor+day,
+        # and refuse a time outside the doctor's working hours.
+        await _tools._acquire_slot_lock(ctx, doctor_id=doctor.id, day=starts.date())
+        if not _tools._slot_within_hours(ctx, doctor=doctor, starts=starts, ends=ends):
+            raise HTTPException(
+                status_code=409, detail="new time is outside the doctor's working hours")
+    # Slot-free check, exactly like the dashboard booking path
+    # (``create_appointment``): an overlapping confirmed appointment
+    # for the SAME doctor — or, for a doctor-less appointment, another
+    # doctor-less one — is a 409. The appointment itself is excluded.
+    # (The agent's ``_busy_intervals`` with ``doctor_id=None`` would
+    # return every doctor's appointments that day, which is too strict
+    # for a doctor-less move.) The partial unique index on
+    # (clinic, doctor, starts_at) is the backstop for anything that
+    # slips through, including a requested row holding the same slot.
+    clash = (
+        await session.execute(
+            select(Appointment).where(
+                Appointment.tenant_id == clinic.tenant_id,
+                Appointment.clinic_id == clinic.id,
+                Appointment.id != appt.id,
+                Appointment.status == "confirmed",
+                Appointment.starts_at < ends.astimezone(UTC),
+                Appointment.ends_at > starts.astimezone(UTC),
+                Appointment.doctor_id == doctor_id
+                if doctor_id is not None else Appointment.doctor_id.is_(None),
+            ).limit(1)
+        )
+    ).scalar_one_or_none()
+    if clash is not None:
+        raise HTTPException(status_code=409, detail="slot already booked")
+
+    # The update can still collide at the DB level (another booking took
+    # the slot after our check): the partial unique index fires, and the
+    # savepoint rolls back ONLY this move.
+    try:
+        async with session.begin_nested():
+            appt.starts_at = starts.astimezone(UTC)
+            appt.ends_at = ends.astimezone(UTC)
+            appt.status = "confirmed"
+            appt.doctor_id = doctor_id
+            if doctor is not None:
+                appt.doctor_name = doctor.name
+            if service is not None:
+                appt.service_id = service.id
+                appt.service_name = service.name
+            if body.idempotency_key:
+                appt.reschedule_idempotency_key = body.idempotency_key
+            if body.notes is not None:
+                appt.notes = body.notes
+            await session.flush()
+    except IntegrityError:
+        raise HTTPException(status_code=409, detail="slot already booked") from None
+    # The old time's reminders are now wrong: cancel the pending ones
+    # and arm fresh ones for the new time.
+    await cancel_pending_jobs(
+        session, appt.id,
+        kinds=("reminder_24h", "reminder_2h", "booking_confirmation"),
+    )
+    await _enqueue_appointment_jobs(session, clinic, appt)
+    await _audit(session, auth, action="appointment.rescheduled",
+                 resource_type="appointment", resource_id=str(appt.id),
+                 details=f"moved to {appt.starts_at.isoformat() if appt.starts_at else None}")
+    await session.commit()
+    return _appointment_out(appt)
 
 
 # ------------------------------------------------------------------- patients
@@ -1616,6 +1811,99 @@ class SimulateRequest(BaseModel):
     name: str | None = "مريض تجريبي"
     text: str = Field(min_length=1, max_length=4000)
     clinic_id: str | None = None
+
+
+# ------------------------------------------------------- LLM key (settings)
+
+class LlmKeyRequest(BaseModel):
+    api_key: str = Field(min_length=1, max_length=512)
+    clinic_id: str | None = None
+
+
+@router.put("/settings/llm-key")
+async def set_llm_key(
+    body: LlmKeyRequest, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """Set (or replace) the clinic's own LLM API key (manager+).
+
+    The settings page's paste-and-save field. The key is stored
+    ENCRYPTED (``llm_keys`` — derived from ``AUTH_SECRET``), never in
+    plaintext, and is never returned by any endpoint: the response
+    carries only the masked hint (``••••`` + last 4 chars). The agent
+    uses this key for the clinic's turns, falling back to the
+    ``LLM_API_KEY`` env var when none is stored.
+    """
+    from app.modules.ai.agents.clinic.llm_keys import mask_hint, set_clinic_llm_key
+
+    _require_manage(auth)
+    clinic = await _resolve_clinic(session, auth, body.clinic_id)
+    key = body.api_key.strip()
+    if not key:
+        raise HTTPException(status_code=422, detail="api_key must not be empty")
+    row = await set_clinic_llm_key(session, auth.tenant_id, clinic.id, key)
+    await _audit(session, auth, action="llm_key.set", resource_type="clinic",
+                 resource_id=str(clinic.id), details="LLM key set")
+    await session.commit()
+    return {
+        "clinic_id": str(clinic.id), "configured": True, "source": "clinic",
+        "hint": mask_hint(key), "updated_at": _s(row.updated_at),
+    }
+
+
+@router.get("/settings/llm-key/status")
+async def get_llm_key_status(
+    clinic_id: str | None = None, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """Whether an LLM key is configured for the clinic — and nothing else.
+
+    ``configured`` is True when the clinic has a stored key OR the env
+    ``LLM_API_KEY`` is set (the agent's fallback). ``hint`` is the
+    masked ``••••`` + last 4 chars of the STORED key only (``null`` when
+    the effective key comes from the environment — the server never
+    exposes env secrets). ``source`` is ``clinic`` | ``environment`` |
+    ``none``. The full key is never in any response.
+    """
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    row = (
+        await session.execute(
+            select(ClinicLlmKey).where(ClinicLlmKey.tenant_id == clinic.tenant_id)
+        )
+    ).scalar_one_or_none()
+    if row is not None:
+        return {
+            "clinic_id": str(clinic.id), "configured": True, "source": "clinic",
+            "hint": row.key_hint, "updated_at": _s(row.updated_at),
+        }
+    if get_settings().llm_api_key:
+        return {
+            "clinic_id": str(clinic.id), "configured": True, "source": "environment",
+            "hint": None, "updated_at": None,
+        }
+    return {
+        "clinic_id": str(clinic.id), "configured": False, "source": "none",
+        "hint": None, "updated_at": None,
+    }
+
+
+@router.delete("/settings/llm-key")
+async def delete_llm_key(
+    clinic_id: str | None = None, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """Clear the clinic's stored LLM key (manager+). The agent falls
+    back to the ``LLM_API_KEY`` env var afterwards (or 503s with no LLM
+    when that is unset too)."""
+    from app.modules.ai.agents.clinic.llm_keys import clear_clinic_llm_key
+
+    _require_manage(auth)
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    await clear_clinic_llm_key(session, auth.tenant_id)
+    await _audit(session, auth, action="llm_key.cleared", resource_type="clinic",
+                 resource_id=str(clinic.id), details="LLM key cleared")
+    await session.commit()
+    return {"ok": True, "configured": False}
 
 
 @router.post("/agent/simulate")

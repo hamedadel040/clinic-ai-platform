@@ -180,6 +180,9 @@ _DASHBOARD_COLUMNS: tuple[tuple[str, str, str], ...] = (
     # 004_agent_design_v2: idempotency key (item 4) + handover packet (item 5).
     ("appointments", "idempotency_key", "VARCHAR(128)"),
     ("handovers", "packet", "JSON"),
+    # 005_llm_key_and_reschedule: reschedule idempotency key (the new
+    # clinic_llm_keys table is created by create_all in init_db()).
+    ("appointments", "reschedule_idempotency_key", "VARCHAR(128)"),
 )
 
 
