@@ -19,7 +19,7 @@ import { useAuth } from "@/lib/auth";
 import { useClinic } from "@/components/app/ClinicContext";
 import { useLang } from "@/lib/i18n";
 import { listAppointments, listConversations } from "@/lib/api";
-import { dateStr } from "@/lib/core/time";
+import { TZ, dateStr } from "@/lib/core/time";
 
 // Single-clinic navigation: overview, inbox, appointments, simulator,
 // reports, settings. No modules page, no platform console — this
@@ -112,7 +112,10 @@ export default function AppShell({ children }) {
 
   // Sidebar badges share the pages' query keys, so TanStack Query serves
   // them from cache — no extra network cost once a page has loaded.
-  const today = dateStr();
+  // "Today" is the clinic-local date, so the badge counts today's
+  // appointments in clinic time, not UTC.
+  const tz = clinic?.timezone || TZ;
+  const today = dateStr(new Date(), tz);
   const convs = useQuery({
     queryKey: ["conversations", clinic?.id],
     queryFn: () => listConversations({ data: { clinicId: clinic.id } }),

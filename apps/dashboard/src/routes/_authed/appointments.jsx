@@ -11,7 +11,9 @@ import { STATUS_LABELS, STATUS_LABELS_EN } from "@/lib/catalog";
 import {
   DAY_NAMES,
   DAY_NAMES_EN,
+  TZ,
   addDays,
+  dateLabel,
   dateStr,
   isoAt,
   isPast,
@@ -61,19 +63,20 @@ const VIEWS = ["month", "week", "day"];
 function RescheduleForm({ appointment, clinic, onMoved }) {
   const { t } = useLang();
   const qc = useQueryClient();
-  const [initialDate, initialTime] = localDateTime(appointment.starts_at);
+  const tz = clinic?.timezone || TZ;
+  const [initialDate, initialTime] = localDateTime(appointment.starts_at, tz);
   const [date, setDate] = useState(initialDate);
   const [time, setTime] = useState(initialTime);
   const [error, setError] = useState(null);
 
   const mutation = useMutation({
     mutationFn: () => {
-      const startsAt = isoAt(date, time);
+      const startsAt = isoAt(date, time, tz);
       let endsAt;
       if (appointment.starts_at && appointment.ends_at) {
         const durationMin =
           (new Date(appointment.ends_at).getTime() - new Date(appointment.starts_at).getTime()) / 60000;
-        if (durationMin > 0) endsAt = shiftIsoMinutes(startsAt, durationMin);
+        if (durationMin > 0) endsAt = shiftIsoMinutes(startsAt, durationMin, tz);
       }
       return rescheduleAppointment({
         data: {
@@ -109,7 +112,7 @@ function RescheduleForm({ appointment, clinic, onMoved }) {
 
   const submit = () => {
     if (!date || !time) return;
-    if (isPast(date, time)) {
+    if (isPast(date, time, new Date(), tz)) {
       setError(t("appt.reschedule_past"));
       return;
     }
@@ -186,8 +189,9 @@ function AppointmentsPage() {
   const fetchAppointments = listAppointments;
   const setStatus = setAppointmentStatus;
   const qc = useQueryClient();
+  const tz = clinic?.timezone || TZ;
 
-  const today = dateStr();
+  const today = dateStr(new Date(), tz);
   const [view, setView] = useState("month");
   const [cursor, setCursor] = useState(`${today.slice(0, 7)}-01`);
   const [selected, setSelected] = useState(today);
@@ -222,12 +226,14 @@ function AppointmentsPage() {
   const byDay = useMemo(() => {
     const map = {};
     for (const a of rangeQuery.data?.appointments || []) {
-      const day = (a.starts_at || "").slice(0, 10);
+      // Group by the CLINIC-local date, not the UTC date slice — an
+      // appointment at 00:30 clinic time is 21:30 UTC the day before.
+      const day = dateLabel(a.starts_at, tz);
       if (!day) continue;
       (map[day] ||= []).push(a);
     }
     return map;
-  }, [rangeQuery.data]);
+  }, [rangeQuery.data, tz]);
 
   const dayQuery = useQuery({
     queryKey: ["appointments", clinic?.id, selected],
@@ -298,7 +304,7 @@ function AppointmentsPage() {
         >
           <span className="flex min-w-0 items-center gap-3">
             <span className="shrink-0 rounded-lg bg-brand-soft px-2 py-1 font-mono text-[13px] text-brand">
-              {timeLabel(a.starts_at)}
+              {timeLabel(a.starts_at, tz)}
             </span>
             <span className="min-w-0">
               <span className="block truncate text-[15px] font-medium">{a.patient_name || a.patient_phone}</span>
@@ -437,7 +443,7 @@ function AppointmentsPage() {
                     key={a.id}
                     className={`block truncate rounded px-1 py-px text-[12px] leading-5 ${STATUS_CHIP[a.status] || "bg-muted text-muted-foreground"}`}
                   >
-                    {timeLabel(a.starts_at)} {a.patient_name || a.patient_phone}
+                    {timeLabel(a.starts_at, tz)} {a.patient_name || a.patient_phone}
                   </span>
                 ))}
                 {list.length > 3 && (
@@ -486,7 +492,7 @@ function AppointmentsPage() {
                   key={a.id}
                   className={`block truncate rounded px-1 py-px text-[12px] leading-5 ${STATUS_CHIP[a.status] || "bg-muted text-muted-foreground"}`}
                 >
-                  {timeLabel(a.starts_at)} {a.patient_name || a.patient_phone}
+                  {timeLabel(a.starts_at, tz)} {a.patient_name || a.patient_phone}
                 </span>
               ))}
             </span>

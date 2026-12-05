@@ -9,7 +9,7 @@ import { useLang } from "@/lib/i18n";
 import { getReports } from "@/lib/api";
 import { listAppointments, runDueJobs } from "@/lib/api";
 import { STATUS_LABELS, STATUS_LABELS_EN } from "@/lib/catalog";
-import { dateStr, timeLabel } from "@/lib/core/time";
+import { TZ, dateStr, timeLabel } from "@/lib/core/time";
 
 export const Route = createFileRoute("/_authed/dashboard")({
   component: DashboardPage,
@@ -22,7 +22,8 @@ function DashboardPage() {
   const fetchAppointments = listAppointments;
   const runJobs = runDueJobs;
   const qc = useQueryClient();
-  const today = dateStr();
+  const tz = clinic?.timezone || TZ;
+  const today = dateStr(new Date(), tz);
 
   const reports = useQuery({
     queryKey: ["reports", clinic?.id],
@@ -120,7 +121,7 @@ function DashboardPage() {
                 <li key={a.id} className="flex items-center justify-between gap-3 py-2">
                   <div className="flex items-center gap-3">
                     <span className="rounded-lg bg-brand-soft px-2 py-1 font-mono text-[13px] text-brand">
-                      {timeLabel(a.starts_at)}
+                      {timeLabel(a.starts_at, tz)}
                     </span>
                     <div>
                       <div className="text-[15px] font-medium">{a.patient_name || a.patient_phone}</div>
