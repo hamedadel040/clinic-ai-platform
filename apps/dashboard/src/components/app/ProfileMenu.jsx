@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "@tanstack/react-router";
-import { Building2, Boxes, ChevronUp, Languages, LogOut, Settings } from "lucide-react";
+import { ChevronUp, Languages, LogOut, Settings } from "lucide-react";
 import { useLang } from "@/lib/i18n";
 
 // قائمة البروفايل: مكوّن مستقل بقائمة منسدلة بسيطة (بتقفل بالضغط برة أو Esc)
-export default function ProfileMenu({ user, isAdmin, collapsed, onLogout, onToggleLang }) {
+export default function ProfileMenu({ user, collapsed, onLogout, onToggleLang }) {
   const { t } = useLang();
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
@@ -42,8 +42,6 @@ export default function ProfileMenu({ user, isAdmin, collapsed, onLogout, onTogg
         <div className="absolute bottom-full left-0 z-50 mb-2 w-56 rounded-xl border border-black/10 bg-white p-1.5 shadow-lift">
           <div className="truncate px-2.5 pb-1.5 pt-1 text-[11.5px] text-muted-foreground">{t("account")}</div>
           {item("/settings", Settings, t("nav.settings"))}
-          {item("/modules", Boxes, t("nav.modules"))}
-          {isAdmin && item("/platform", Building2, t("nav.platform"))}
           <button
             type="button"
             onClick={() => {

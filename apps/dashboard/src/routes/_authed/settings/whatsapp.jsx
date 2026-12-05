@@ -32,7 +32,7 @@ function WhatsappSettings() {
         canManage={canManage}
       />
 
-      <div className="grid gap-3 lg:grid-cols-2">
+      <div className="grid gap-4 lg:grid-cols-2">
         <SectionCard title="بيانات الحساب">
           <div className="space-y-3">
             <Field label="Phone Number ID">

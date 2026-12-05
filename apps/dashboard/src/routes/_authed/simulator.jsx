@@ -6,7 +6,6 @@ import { Send, Loader2, RefreshCw, AlertTriangle } from "lucide-react";
 import PageHeader from "@/components/app/PageHeader";
 import { useClinic } from "@/components/app/ClinicContext";
 import { simulateMessage } from "@/lib/api";
-import { MODULE_MAP } from "@/lib/catalog";
 
 export const Route = createFileRoute("/_authed/simulator")({
   component: SimulatorPage,
@@ -178,13 +177,10 @@ function SimulatorPage() {
           )}
 
           <div className="rounded-2xl border border-black/5 bg-white p-4 shadow-lift">
-            <div className="text-[11.5px] font-medium text-muted-foreground">الموديولات المحمّلة في الدورة</div>
-            <div className="mt-2 flex flex-wrap gap-1">
-              {(meta?.modules || clinic?.modules || []).map((id) => (
-                <span key={id} className="rounded-full bg-brand-soft px-2 py-0.5 text-[10px] text-brand">
-                  {MODULE_MAP[id]?.label || id}
-                </span>
-              ))}
+            <div className="text-[11.5px] font-medium text-muted-foreground">العيادة</div>
+            <div className="mt-1 text-[13px] font-medium">{clinic?.name || "—"}</div>
+            <div className="mt-0.5 text-[11.5px] text-muted-foreground">
+              {clinic?.status === "paused" ? "البوت متوقف مؤقتًا" : "البوت شغّال"}
             </div>
           </div>
         </div>

@@ -18,15 +18,12 @@ import { Route as ResetPasswordRouteImport } from "./routes/reset-password";
 import { Route as AuthedAppointmentsRouteImport } from "./routes/_authed/appointments";
 import { Route as AuthedDashboardRouteImport } from "./routes/_authed/dashboard";
 import { Route as AuthedInboxRouteImport } from "./routes/_authed/inbox";
-import { Route as AuthedModulesRouteImport } from "./routes/_authed/modules";
-import { Route as AuthedPlatformRouteImport } from "./routes/_authed/platform";
 import { Route as AuthedReportsRouteImport } from "./routes/_authed/reports";
 import { Route as AuthedSettingsRouteImport } from "./routes/_authed/settings";
 import { Route as AuthedSimulatorRouteImport } from "./routes/_authed/simulator";
 import { Route as AuthedSettingsIndexRouteImport } from "./routes/_authed/settings/index";
 import { Route as AuthedSettingsAgentRouteImport } from "./routes/_authed/settings/agent";
 import { Route as AuthedSettingsBookingRouteImport } from "./routes/_authed/settings/booking";
-import { Route as AuthedSettingsDataRouteImport } from "./routes/_authed/settings/data";
 import { Route as AuthedSettingsTeamRouteImport } from "./routes/_authed/settings/team";
 import { Route as AuthedSettingsWhatsappRouteImport } from "./routes/_authed/settings/whatsapp";
 
@@ -74,16 +71,6 @@ const AuthedInboxRoute = AuthedInboxRouteImport.update({
   path: "/inbox",
   getParentRoute: () => AuthedRoute,
 });
-const AuthedModulesRoute = AuthedModulesRouteImport.update({
-  id: "/modules",
-  path: "/modules",
-  getParentRoute: () => AuthedRoute,
-});
-const AuthedPlatformRoute = AuthedPlatformRouteImport.update({
-  id: "/platform",
-  path: "/platform",
-  getParentRoute: () => AuthedRoute,
-});
 const AuthedReportsRoute = AuthedReportsRouteImport.update({
   id: "/reports",
   path: "/reports",
@@ -114,11 +101,6 @@ const AuthedSettingsBookingRoute = AuthedSettingsBookingRouteImport.update({
   path: "/booking",
   getParentRoute: () => AuthedSettingsRoute,
 });
-const AuthedSettingsDataRoute = AuthedSettingsDataRouteImport.update({
-  id: "/data",
-  path: "/data",
-  getParentRoute: () => AuthedSettingsRoute,
-});
 const AuthedSettingsTeamRoute = AuthedSettingsTeamRouteImport.update({
   id: "/team",
   path: "/team",
@@ -133,7 +115,6 @@ const AuthedSettingsWhatsappRoute = AuthedSettingsWhatsappRouteImport.update({
 const AuthedSettingsRouteChildren = {
   AuthedSettingsAgentRoute,
   AuthedSettingsBookingRoute,
-  AuthedSettingsDataRoute,
   AuthedSettingsTeamRoute,
   AuthedSettingsWhatsappRoute,
   AuthedSettingsIndexRoute,
@@ -145,8 +126,6 @@ const AuthedRouteChildren = {
   AuthedAppointmentsRoute,
   AuthedDashboardRoute,
   AuthedInboxRoute,
-  AuthedModulesRoute,
-  AuthedPlatformRoute,
   AuthedReportsRoute,
   AuthedSettingsRoute: AuthedSettingsRouteWithChildren,
   AuthedSimulatorRoute,

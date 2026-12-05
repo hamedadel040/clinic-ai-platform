@@ -7,11 +7,9 @@ import {
   MessageSquareCode,
   BarChart3,
   Settings,
-  Boxes,
   Building2,
   LogOut,
   Loader2,
-  ChevronDown,
   PanelLeftClose,
   PanelLeftOpen,
 } from "lucide-react";
@@ -19,17 +17,23 @@ import ProfileMenu from "@/components/app/ProfileMenu";
 import { useAuth } from "@/lib/auth";
 import { useClinic } from "@/components/app/ClinicContext";
 import { useLang } from "@/lib/i18n";
-import { PACKAGE_MAP } from "@/lib/catalog";
 
+// Single-clinic navigation: overview, inbox, appointments, simulator,
+// reports, settings. No modules page, no platform console — this
+// dashboard serves one clinic only.
 const NAV = [
   { to: "/dashboard", key: "nav.overview", icon: LayoutDashboard },
   { to: "/inbox", key: "nav.inbox", icon: Inbox },
   { to: "/appointments", key: "nav.appointments", icon: CalendarDays },
   { to: "/simulator", key: "nav.simulator", icon: MessageSquareCode },
   { to: "/reports", key: "nav.reports", icon: BarChart3 },
-  { to: "/modules", key: "nav.modules", icon: Boxes },
   { to: "/settings", key: "nav.settings", icon: Settings },
 ];
+
+const SPECIALTY_LABELS = {
+  dental: "أسنان",
+  derma: "جلدية وتجميل",
+};
 
 const MIN_W = 200;
 const MAX_W = 380;
@@ -52,7 +56,7 @@ function NavItem({ to, label, icon: Icon, collapsed }) {
 }
 
 export default function AppShell({ children }) {
-  const { user, isAdmin, clinic, clinics, setClinicId, isLoading } = useClinic();
+  const { user, clinic, isLoading } = useClinic();
   const { logout } = useAuth();
   const { lang, setLang, t } = useLang();
   const [collapsed, setCollapsed] = useState(false);
@@ -86,7 +90,7 @@ export default function AppShell({ children }) {
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", stop);
     document.body.style.cursor = "col-resize";
-    document.body.style.userSelect = "none";
+    document.body.style.userSelect = "";
   };
 
   if (isLoading) {
@@ -106,15 +110,8 @@ export default function AppShell({ children }) {
           <p className="mt-2 text-[13px] text-muted-foreground">
             {t("no_clinic_as")} <span className="font-medium text-foreground">{user?.email}</span>
           </p>
-          <p className="mt-2 text-[14px] leading-7 text-muted-foreground">
-            {isAdmin ? t("no_clinic_admin") : t("no_clinic_user")}
-          </p>
+          <p className="mt-2 text-[14px] leading-7 text-muted-foreground">{t("no_clinic_help")}</p>
           <div className="mt-6 flex justify-center gap-2">
-            {isAdmin && (
-              <Link to="/platform" className="rounded-full bg-brand px-5 py-2.5 text-sm text-primary-foreground">
-                {t("nav.platform")}
-              </Link>
-            )}
             <button
               onClick={() => logout()}
               className="rounded-full border border-black/10 px-5 py-2.5 text-sm text-foreground/70"
@@ -168,28 +165,11 @@ export default function AppShell({ children }) {
         )}
 
         {!collapsed && (
-          <div className="mt-4 rounded-xl border border-black/5 bg-white p-2.5">
-            <div className="relative">
-              <select
-                value={clinic.id}
-                onChange={(e) => setClinicId(e.target.value)}
-                className="w-full appearance-none rounded-lg bg-transparent px-2 py-1 text-[14px] font-medium outline-none"
-              >
-                {clinics.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown className="pointer-events-none absolute end-1 top-2 h-4 w-4 text-muted-foreground" />
-            </div>
-            <div className="mt-1 flex items-center gap-2 px-2">
-              <span className="rounded-full bg-brand-soft px-2 py-0.5 text-[11px] font-medium text-brand">
-                {PACKAGE_MAP[clinic.plan]?.label || clinic.plan}
-              </span>
-              <span className="text-[11px] text-muted-foreground">
-                {t("modules_count", { n: (clinic.modules || []).length })}
-              </span>
+          <div className="mt-4 rounded-xl border border-black/5 bg-white p-3">
+            <div className="truncate text-[14px] font-medium">{clinic.name}</div>
+            <div className="mt-0.5 text-[11.5px] text-muted-foreground">
+              {SPECIALTY_LABELS[clinic.specialty] || clinic.specialty || "—"}
+              {clinic.status === "paused" ? " · موقوفة مؤقتًا" : ""}
             </div>
           </div>
         )}
@@ -198,17 +178,10 @@ export default function AppShell({ children }) {
           {NAV.map((item) => (
             <NavItem key={item.to} to={item.to} label={t(item.key)} icon={item.icon} collapsed={collapsed} />
           ))}
-          {isAdmin && <NavItem to="/platform" label={t("nav.platform")} icon={Building2} collapsed={collapsed} />}
         </nav>
 
         <div className="border-t border-black/5 pt-3">
-          <ProfileMenu
-            user={user}
-            isAdmin={isAdmin}
-            collapsed={collapsed}
-            onLogout={() => logout()}
-            onToggleLang={toggleLang}
-          />
+          <ProfileMenu user={user} collapsed={collapsed} onLogout={() => logout()} onToggleLang={toggleLang} />
         </div>
 
         {!collapsed && (
@@ -228,17 +201,7 @@ export default function AppShell({ children }) {
               {t("brand")}
             </Link>
             <div className="flex items-center gap-2">
-              <select
-                value={clinic.id}
-                onChange={(e) => setClinicId(e.target.value)}
-                className="rounded-lg border border-black/10 bg-white px-2 py-1 text-[12.5px]"
-              >
-                {clinics.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
+              <span className="max-w-[40vw] truncate text-[12.5px] font-medium text-foreground/80">{clinic.name}</span>
               <button
                 onClick={toggleLang}
                 className="rounded-lg border border-black/10 bg-white px-2 py-1 text-[12.5px] text-muted-foreground"
@@ -265,11 +228,6 @@ export default function AppShell({ children }) {
                 {t(item.key)}
               </Link>
             ))}
-            {isAdmin && (
-              <Link to="/platform" className="whitespace-nowrap rounded-full px-3 py-1.5 text-[13px] text-muted-foreground">
-                {t("nav.platform_short")}
-              </Link>
-            )}
           </nav>
         </header>
 

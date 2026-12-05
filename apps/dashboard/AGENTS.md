@@ -3,9 +3,11 @@
 Plain Vite + React 19 static SPA (JavaScript, no TypeScript) that talks to
 our own FastAPI backend. Decoupled from the old platform in Phase 1
 (2026-12-05); data layer reconciled against the real backend contract in
-Phase 2. Full removal inventory: `BASE44-REMOVAL.md`. The backend API
-contract is the source of truth for every endpoint:
-`../../services/backend/API-CONTRACT.md`.
+Phase 2. **Single-clinic since 2026-12-05 (branch `dashboard-single-clinic`,
+see `SINGLE-CLINIC.md`): one clinic per dashboard, no clinic switcher, no
+modules/packages marketplace, no platform console.** Full removal inventory:
+`BASE44-REMOVAL.md`. The backend API contract is the source of truth for
+every endpoint: `../../services/backend/API-CONTRACT.md`.
 
 ## Stack
 
@@ -50,12 +52,11 @@ needs a serverless function.
   (redirects anonymous visitors to `/login?returnTo=…`).
 - `src/lib/api.js` — the whole data layer: `apiFetch` (Bearer token from
   `localStorage`, JSON error bodies → `ApiError` with `.status`) plus one
-  export per former server function, same names and same `({ data })` call
-  shape. Every endpoint is reconciled against the backend contract; the
-  file header notes the contract shapes (snake_case on the wire, camelCase
-  `data` fields from the pages). Do not invent endpoints here — if a
-  dashboard feature has no backend endpoint, note it in
-  `BASE44-REMOVAL.md` §9 instead.
+  export per endpoint the pages use, same `({ data })` call shape. Every
+  endpoint is reconciled against the backend contract; the file header
+  notes the contract shapes (snake_case on the wire, camelCase `data`
+  fields from the pages). Do not invent endpoints here — if a dashboard
+  feature has no backend endpoint, note it in `SINGLE-CLINIC.md` instead.
 - `src/lib/auth.jsx` — `AuthProvider` / `useAuth()` (`user`,
   `isAuthenticated`, `isLoadingAuth`, `authError`, `refresh`, `logout`,
   `navigateToLogin`). Session resolves via `GET /api/auth/me` once per page
@@ -63,12 +64,20 @@ needs a serverless function.
   Logout also calls `POST /api/auth/logout` (best-effort) to revoke
   server-side.
 - `src/components/app/ClinicContext.jsx` — `useClinic()` (`clinic`,
-  `clinics`, `isAdmin`, `canManage`, `setClinicId`, `refetch`), backed by
-  `GET /api/session`. The selected clinic id persists in `localStorage`
-  (`clinic_id`).
-- `src/lib/catalog.js` — module/package/adapter catalog (pure data). The
-  only storage adapter is `embedded`; Google Sheets was removed as a choice
-  in Phase 2 (the backend has no Sheets endpoint — see the removal doc §5).
+  `isAdmin`, `canManage`, `refetch`), backed by `GET /api/session`.
+  Single clinic: `clinic` is always the session's first (only) clinic —
+  there is no switcher and no `clinics` list.
+- `src/routes/_authed/settings.jsx` — settings is a FULL-SCREEN overlay
+  (`fixed inset-0`) with its OWN sidebar on the physical LEFT side of the
+  screen (`dir="ltr"` shell, RTL content inside) and a back button to
+  `/dashboard`. Sections: general, booking, agent, WhatsApp, team. Do not
+  put settings back inside the AppShell card layout.
+- `src/components/app/settings/fields.jsx` — shared settings primitives
+  (`Field`, `SectionCard`, `SettingsHead`, `SaveButton`, `inputClass`).
+  Keep the look consistent by editing these, not per-page classes.
+- `src/lib/catalog.js` — display labels only (appointment statuses and
+  sources). The old module/package/adapter catalog was deleted with the
+  single-clinic rework; do not re-add it.
 - `src/lib/core/time.js` — pure date helpers. `DAY_NAMES` is JS-indexed
   (Sunday = 0); the backend agent's working hours use Python `weekday`
   (Monday = 0) — `src/routes/_authed/settings/booking.jsx` converts at the
@@ -85,7 +94,7 @@ needs a serverless function.
   `{ok: true}`; `POST /api/auth/reset-password {token, new_password}`.
   **No mailer is wired on the backend yet** — in production the reset token
   cannot reach the user (contract §Gaps 1). The reset page reads `?token=`.
-- Roles: `admin` (platform) · `owner` · `manager` · `reception`. Appointment
+- Roles: `admin` · `owner` · `manager` · `reception`. Appointment
   status changes, clinic/agent settings and service/doctor edits require
   `canManage` (admin/owner/manager); staff assignment is admin-only. The
   backend enforces all of this — the UI's role checks are display-only.
@@ -119,11 +128,9 @@ needs a serverless function.
   retried}` — the manual "run jobs" button. The cron endpoint
   `POST /api/jobs/run` takes a shared secret (`x-jobs-secret`), not a
   Bearer token, so the dashboard never calls it.
-- `POST /api/clinics/{id}/modules {modules, storage_adapter?, plan?}` →
-  `{ok: true, clinic}` or `{ok: false, refused: [{module, missing}]}`.
-  `POST /api/clinics` takes only `{name, specialty, timezone?, currency?}` —
-  size/group_name/plan are applied afterwards (see
-  `src/routes/_authed/platform.jsx`).
+- `POST /api/clinics/{id}/modules` and `POST /api/clinics` (platform
+  endpoints) are NOT called by this dashboard anymore — the modules page
+  and platform console were removed with the single-clinic rework.
 - `PATCH /api/clinics/{id}` takes `{patch: {...}}` — the patch must be
   wrapped. `services`/`doctors`/`faq` lists in the patch **replace** the
   clinic's rows; a service/doctor row without a name 422s the whole save

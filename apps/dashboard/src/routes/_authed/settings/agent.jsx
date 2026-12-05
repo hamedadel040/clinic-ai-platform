@@ -32,9 +32,9 @@ function AgentSettings() {
         canManage={canManage}
       />
 
-      <div className="grid gap-3 lg:grid-cols-2">
+      <div className="grid gap-4 lg:grid-cols-2">
         <SectionCard title="شخصية البوت">
-          <Field label="التعليمات / النبرة">
+          <Field label="التعليمات / النبرة" hint="النبرة اللي بيرد بيها البوت على المرضى — مختصرة وودودة.">
             <textarea
               className={inputClass}
               rows={7}

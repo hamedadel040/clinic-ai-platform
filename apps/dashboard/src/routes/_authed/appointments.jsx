@@ -113,7 +113,7 @@ function AppointmentsPage() {
         <section className="rounded-2xl border border-black/5 bg-white p-5 shadow-lift">
           <h2 className="mb-1 font-heading text-[14.5px] font-semibold">طلبات حجز من البوت</h2>
           <p className="mb-4 text-[11.5px] leading-6 text-muted-foreground">
-            طلبات وصلت من موديول رابط الحجز — تحتاج تأكيد من الفريق.
+            طلبات وصلت من البوت — تحتاج تأكيد من الفريق.
           </p>
           {requests.length === 0 ? (
             <div className="rounded-xl bg-black/[0.02] px-4 py-8 text-center text-[12px] text-muted-foreground">

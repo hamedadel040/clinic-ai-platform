@@ -14,7 +14,6 @@ const SPECIALTIES = [
 const SIZES = [
   { v: "solo", l: "عيادة دكتور واحد" },
   { v: "center", l: "مركز فيه كذا دكتور" },
-  { v: "group", l: "مجموعة بفروع" },
 ];
 const STATUSES = [
   { v: "active", l: "نشطة" },
@@ -29,7 +28,6 @@ function GeneralSettings() {
   const submit = () =>
     save({
       name: form.name || "",
-      group_name: form.group_name || "",
       specialty: form.specialty || "dental",
       size: form.size || "solo",
       status: form.status || "active",
@@ -48,18 +46,11 @@ function GeneralSettings() {
         canManage={canManage}
       />
 
-      <div className="grid gap-3 lg:grid-cols-2">
+      <div className="grid gap-4 lg:grid-cols-2">
         <SectionCard title="بيانات العيادة">
           <div className="space-y-3">
             <Field label="اسم العيادة">
               <input className={inputClass} value={form.name || ""} onChange={(e) => set("name", e.target.value)} />
-            </Field>
-            <Field label="المجموعة / الفرع" hint="لو العيادة فرع من مجموعة">
-              <input
-                className={inputClass}
-                value={form.group_name || ""}
-                onChange={(e) => set("group_name", e.target.value)}
-              />
             </Field>
             <div className="grid grid-cols-2 gap-3">
               <Field label="التخصص">

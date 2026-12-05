@@ -8,7 +8,7 @@ import { useClinic } from "@/components/app/ClinicContext";
 import { useLang } from "@/lib/i18n";
 import { getReports } from "@/lib/api";
 import { listAppointments, runDueJobs } from "@/lib/api";
-import { MODULE_MAP, MODULE_LABELS_EN, STATUS_LABELS, STATUS_LABELS_EN } from "@/lib/catalog";
+import { STATUS_LABELS, STATUS_LABELS_EN } from "@/lib/catalog";
 import { dateStr, timeLabel } from "@/lib/core/time";
 
 export const Route = createFileRoute("/_authed/dashboard")({
@@ -45,13 +45,12 @@ function DashboardPage() {
   });
 
   const totals = reports.data?.totals;
-  const modules = clinic?.modules || [];
   const dayItems = appts.data?.appointments || [];
   const budget = totals?.budget || 3;
   const spend = totals?.spendToday || 0;
   const spendPct = Math.min(100, Math.round((spend / budget) * 100));
   const statusLabels = lang === "en" ? STATUS_LABELS_EN : STATUS_LABELS;
-  const moduleLabel = (id) => (lang === "en" ? MODULE_LABELS_EN[id] : null) || MODULE_MAP[id]?.label || id;
+  const isPaused = clinic?.status === "paused";
 
   return (
     <div>
@@ -91,7 +90,7 @@ function DashboardPage() {
           hint={t("dash.stat_from_bot", { n: totals?.fromBot ?? 0 })}
           tone="brand"
         />
-        <StatCard label={t("dash.stat_handoffs")} value={totals?.handoffs ?? "—"} hint="bot_paused" />
+        <StatCard label={t("dash.stat_handoffs")} value={totals?.handoffs ?? "—"} />
         <StatCard
           label={t("dash.stat_spend")}
           value={`$${spend.toFixed(2)}`}
@@ -142,20 +141,24 @@ function DashboardPage() {
         <div className="space-y-3">
           <section className="rounded-2xl border border-black/5 bg-white p-3.5 shadow-lift">
             <div className="mb-2 flex items-center justify-between">
-              <h2 className="font-heading text-[15.5px] font-semibold">{t("dash.modules")}</h2>
-              <Link to="/modules" className="text-[13px] text-brand hover:underline">
-                {t("dash.manage")}
+              <h2 className="font-heading text-[15.5px] font-semibold">{t("dash.clinic_status")}</h2>
+              <Link to="/settings" className="text-[13px] text-brand hover:underline">
+                {t("dash.open_settings")}
               </Link>
             </div>
-            <div className="flex flex-wrap gap-1.5">
-              {modules.map((id) => (
-                <span key={id} className="rounded-full bg-brand-soft px-2.5 py-1 text-[12px] text-brand">
-                  {moduleLabel(id)}
-                </span>
-              ))}
-              {modules.length === 0 && <span className="text-[13px] text-muted-foreground">{t("dash.no_modules")}</span>}
+            <div className="flex items-center gap-2">
+              <span
+                className={`h-2.5 w-2.5 shrink-0 rounded-full ${isPaused ? "bg-gold" : "bg-brand"}`}
+                title={isPaused ? t("dash.status_paused") : t("dash.status_active")}
+              />
+              <span className="text-[13.5px] font-medium">
+                {isPaused ? t("dash.status_paused") : t("dash.status_active")}
+              </span>
             </div>
-            <p className="mt-2 text-[12px] leading-5 text-muted-foreground">{t("dash.modules_note")}</p>
+            <p className="mt-2 text-[12px] leading-5 text-muted-foreground">
+              {clinic?.name}
+              {clinic?.specialty ? ` · ${clinic.specialty === "derma" ? "جلدية وتجميل" : "أسنان"}` : ""}
+            </p>
           </section>
 
           <section className="rounded-2xl border border-black/5 bg-white p-3.5 shadow-lift">

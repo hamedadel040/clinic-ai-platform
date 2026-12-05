@@ -30,7 +30,6 @@ function BookingSettings() {
       // name — drop blank rows the editor added instead of failing the save.
       services: (form.services || []).filter((s) => String(s.name || "").trim()),
       doctors: (form.doctors || []).filter((d) => String(d.name || "").trim()),
-      branches: form.branches || [],
       working_hours: (form.working_hours || []).map((r) => ({
         weekday: r.weekday != null ? r.weekday : (Number(r.day ?? 0) + 6) % 7,
         open: r.open || "",
@@ -50,7 +49,7 @@ function BookingSettings() {
         canManage={canManage}
       />
 
-      <div className="grid gap-3 lg:grid-cols-2">
+      <div className="grid gap-4 lg:grid-cols-2">
         <SectionCard title="الخدمات والأسعار">
           <ListEditor
             items={form.services || []}
@@ -63,7 +62,7 @@ function BookingSettings() {
           />
         </SectionCard>
 
-        <SectionCard title="الأطباء" description="أكثر من دكتور يحتاج موديول «أطباء متعددين» — من غيره البوت بيستخدم أول دكتور بس.">
+        <SectionCard title="الأطباء">
           <ListEditor
             items={form.doctors || []}
             onChange={(v) => set("doctors", v)}
@@ -85,15 +84,6 @@ function BookingSettings() {
               { key: "close", type: "time" },
             ]}
             addLabel="إضافة يوم"
-          />
-        </SectionCard>
-
-        <SectionCard title="الفروع">
-          <ListEditor
-            items={form.branches || []}
-            onChange={(v) => set("branches", v)}
-            fields={[{ key: "name", placeholder: "اسم الفرع" }]}
-            addLabel="إضافة فرع"
           />
         </SectionCard>
 

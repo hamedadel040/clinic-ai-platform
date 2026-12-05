@@ -1,9 +1,13 @@
-import { createContext, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useContext, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getSessionContext } from "@/lib/api";
 
 const ClinicContext = createContext(null);
 
+// Single-clinic dashboard: the backend session carries the one clinic
+// this account belongs to (GET /api/session -> {user, isAdmin, canManage,
+// clinics}). There is no clinic switcher, no platform view, no
+// multi-clinic management — `clinic` is always the first (only) clinic.
 export function ClinicProvider({ children }) {
   const fetchSession = getSessionContext;
   const { data, isLoading, refetch } = useQuery({
@@ -12,37 +16,18 @@ export function ClinicProvider({ children }) {
     staleTime: 30_000,
   });
 
-  const [clinicId, setClinicId] = useState(null);
-
-  useEffect(() => {
-    const list = data?.clinics || [];
-    if (!list.length) return;
-    if (clinicId && list.some((c) => c.id === clinicId)) return;
-    const saved = typeof window !== "undefined" ? window.localStorage.getItem("clinic_id") : null;
-    const pick = list.find((c) => c.id === saved) || list[0];
-    setClinicId(pick.id);
-  }, [data, clinicId]);
-
-  const selectClinic = (id) => {
-    setClinicId(id);
-    if (typeof window !== "undefined") window.localStorage.setItem("clinic_id", id);
-  };
-
-  const clinics = data?.clinics || [];
-  const clinic = clinics.find((c) => c.id === clinicId) || clinics[0] || null;
+  const clinic = data?.clinics?.[0] || null;
 
   const value = useMemo(
     () => ({
       user: data?.user || null,
       isAdmin: !!data?.isAdmin,
       canManage: !!data?.canManage,
-      clinics,
       clinic,
-      setClinicId: selectClinic,
       refetch,
       isLoading,
     }),
-    [data, clinics, clinic, isLoading, refetch],
+    [data, clinic, isLoading, refetch],
   );
 
   return <ClinicContext.Provider value={value}>{children}</ClinicContext.Provider>;

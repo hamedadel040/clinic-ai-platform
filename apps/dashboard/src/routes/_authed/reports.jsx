@@ -13,21 +13,6 @@ export const Route = createFileRoute("/_authed/reports")({
   component: ReportsPage,
 });
 
-function Bar({ label, value, total, tone = "bg-brand" }) {
-  const pct = total ? Math.round((value / total) * 100) : 0;
-  return (
-    <div>
-      <div className="mb-1 flex justify-between text-[11.5px]">
-        <span className="text-muted-foreground">{label}</span>
-        <span className="font-mono">{value}</span>
-      </div>
-      <div className="h-1.5 overflow-hidden rounded-full bg-black/[0.06]">
-        <div className={`h-full rounded-full ${tone}`} style={{ width: `${Math.max(2, pct(total, value))}%` }} />
-      </div>
-    </div>
-  );
-}
-
 function pct(value, total) {
   if (!total) return 0;
   return Math.min(100, Math.round((value / total) * 100));
@@ -62,7 +47,7 @@ function ReportsPage() {
     <div>
       <PageHeader
         title="التقارير"
-        subtitle="حجوزات ونسبة نو-شو ومصدر الحجز — لكل عيادة، مع المهام المجدولة."
+        subtitle="حجوزات ونسبة نو-شو ومصدر الحجز لعيادتك، مع المهام المجدولة."
         actions={
           <button
             onClick={() => jobsMutation.mutate()}

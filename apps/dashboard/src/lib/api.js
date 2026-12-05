@@ -128,24 +128,12 @@ export const getSessionContext = () => apiFetch("/api/session");
 export const updateClinic = ({ data }) =>
   apiFetch(`/api/clinics/${data.clinicId}`, { method: "PATCH", body: { patch: data.patch } });
 
-// POST /api/clinics/{id}/modules {modules, storage_adapter?, plan?}.
-// Success: {ok: true, clinic}; refused: {ok: false, refused: [...]}.
-export const saveModules = ({ data }) =>
-  apiFetch(`/api/clinics/${data.clinicId}/modules`, {
-    method: "POST",
-    body: { plan: data.plan, modules: data.modules, storage_adapter: data.storageAdapter },
-  });
+// POST /api/clinics/{id}/modules — removed with the modules page
+// (single-clinic dashboard, 2026-12-05). The backend endpoint still
+// exists; the dashboard simply never calls it.
 
-// POST /api/clinics (admin) {name, specialty?, timezone?, currency?}.
-// Creates the tenant + clinic seeded with the specialty's services/doctor.
-// size / plan / group_name are NOT settable here — set them afterwards
-// with updateClinic (size, group_name) and saveModules (plan); see
-// src/routes/_authed/platform.jsx.
-export const createClinic = ({ data }) =>
-  apiFetch("/api/clinics", {
-    method: "POST",
-    body: { name: data.name, specialty: data.specialty, timezone: data.timezone, currency: data.currency },
-  });
+// POST /api/clinics (admin) — removed with the platform console. Clinic
+// creation happens once, outside this dashboard.
 
 // POST /api/staff (admin) {email, clinic_id, staff_role} -> {ok: true}.
 // The user must already be registered; unknown email is 404.
@@ -165,13 +153,6 @@ export const listStaff = ({ data } = {}) =>
 export const getReports = ({ data }) =>
   apiFetch(`/api/reports?clinic_id=${encodeURIComponent(data.clinicId)}${data.date ? `&date=${encodeURIComponent(data.date)}` : ""}`);
 
-// GET /api/reports/platform (admin) -> {clinics, totals, auditLogs, webhookEvents}.
-export const getPlatformStats = () => apiFetch("/api/reports/platform");
-
-// GET /api/audit-logs?limit=&clinic_id= -> {logs: [...]}.
-export const listAuditLogs = ({ data }) =>
-  apiFetch(`/api/audit-logs?clinic_id=${encodeURIComponent(data.clinicId)}`);
-
 // --- Appointments -----------------------------------------------------------
 // GET /api/appointments?date=&clinic_id= -> {date, appointments, requests}
 // (with `date`); without `date` -> {appointments}.
@@ -184,10 +165,6 @@ export const listAppointments = ({ data }) =>
 // freed slot to the waitlist; `no_show` enqueues the follow-up.
 export const setAppointmentStatus = ({ data }) =>
   apiFetch(`/api/appointments/${data.id}`, { method: "PATCH", body: { status: data.status } });
-
-// POST /api/appointments (staff booking) — the dashboard has no staff
-// booking form yet; exposed for the pages when one is added.
-export const createAppointment = ({ data }) => apiFetch("/api/appointments", { method: "POST", body: data });
 
 // --- Inbox ------------------------------------------------------------------
 // GET /api/conversations?clinic_id= -> {conversations: [...]}.
@@ -226,10 +203,6 @@ export const simulateMessage = ({ data }) =>
 // Bearer token, so the dashboard never calls it.)
 export const runDueJobs = ({ data }) =>
   apiFetch(`/api/jobs/run-now?clinic_id=${encodeURIComponent(data.clinicId)}`, { method: "POST" });
-
-// GET /api/jobs?clinic_id= -> {jobs: [...]}.
-export const listJobs = ({ data }) =>
-  apiFetch(`/api/jobs?clinic_id=${encodeURIComponent(data.clinicId)}`);
 
 // seedDemoConversation is NOT ported: demo seeding has no place in the
 // production API (see API-CONTRACT.md). There is no dashboard call for it.

@@ -12,30 +12,29 @@ export const Route = createFileRoute("/_authed/settings/team")({
 });
 
 function TeamSettings() {
-  const { isAdmin, clinics, clinic } = useClinic();
+  const { isAdmin, clinic } = useClinic();
   const fetchStaff = listStaff;
   const assign = assignStaff;
   const qc = useQueryClient();
 
   const [staff, setStaff] = useState({
     email: "",
-    clinicId: clinic?.id || "",
     staffRole: "manager",
   });
 
   const staffList = useQuery({
-    queryKey: ["staff"],
-    queryFn: () => fetchStaff({ data: {} }),
-    enabled: isAdmin,
+    queryKey: ["staff", clinic?.id],
+    queryFn: () => fetchStaff({ data: { clinicId: clinic.id } }),
+    enabled: isAdmin && !!clinic?.id,
   });
 
   const mutation = useMutation({
-    mutationFn: () => assign({ data: staff }),
+    mutationFn: () => assign({ data: { ...staff, clinicId: clinic.id } }),
     onSuccess: (res) => {
       if (res.ok === false) return toast.error(res.message);
       toast.success("تم ربط الموظف بالعيادة");
-      setStaff({ ...staff, email: "" });
-      qc.invalidateQueries({ queryKey: ["staff"] });
+      setStaff({ email: "", staffRole: "manager" });
+      qc.invalidateQueries({ queryKey: ["staff", clinic.id] });
     },
     onError: (e) => toast.error(e?.message || "تعذّر الربط"),
   });
@@ -58,11 +57,11 @@ function TeamSettings() {
     <div>
       <SettingsHead
         title="الفريق"
-        subtitle="ربط الموظفين بالعيادات — الموظف لازم يكون مسجّل في المنصة الأول."
+        subtitle={`ربط الموظفين بعيادة ${clinic?.name || ""} — الموظف لازم يكون مسجّل في المنصة الأول.`}
       />
 
-      <div className="grid gap-3 lg:grid-cols-2">
-        <SectionCard title="ربط موظف بعيادة">
+      <div className="grid gap-4 lg:grid-cols-2">
+        <SectionCard title="ربط موظف بالعيادة">
           <div className="space-y-3">
             <Field label="إيميل الموظف">
               <input
@@ -73,35 +72,19 @@ function TeamSettings() {
                 onChange={(e) => setStaff({ ...staff, email: e.target.value })}
               />
             </Field>
-            <div className="grid grid-cols-2 gap-3">
-              <Field label="العيادة">
-                <select
-                  className={inputClass}
-                  value={staff.clinicId}
-                  onChange={(e) => setStaff({ ...staff, clinicId: e.target.value })}
-                >
-                  <option value="">اختار العيادة</option>
-                  {clinics.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-              <Field label="الدور">
-                <select
-                  className={inputClass}
-                  value={staff.staffRole}
-                  onChange={(e) => setStaff({ ...staff, staffRole: e.target.value })}
-                >
-                  <option value="manager">مدير عيادة</option>
-                  <option value="reception">استقبال</option>
-                </select>
-              </Field>
-            </div>
+            <Field label="الدور">
+              <select
+                className={inputClass}
+                value={staff.staffRole}
+                onChange={(e) => setStaff({ ...staff, staffRole: e.target.value })}
+              >
+                <option value="manager">مدير عيادة</option>
+                <option value="reception">استقبال</option>
+              </select>
+            </Field>
             <button
-              onClick={() => staff.email.trim() && staff.clinicId && mutation.mutate()}
-              disabled={mutation.isPending || !staff.email.trim() || !staff.clinicId}
+              onClick={() => staff.email.trim() && mutation.mutate()}
+              disabled={mutation.isPending || !staff.email.trim()}
               className="inline-flex items-center gap-2 rounded-full bg-brand px-4 py-2 text-[12.5px] text-primary-foreground disabled:opacity-50"
             >
               {mutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <UserPlus className="h-3.5 w-3.5" />}
@@ -121,8 +104,7 @@ function TeamSettings() {
                   {s.email}
                 </span>
                 <span className="shrink-0 text-muted-foreground">
-                  {s.staff_role === "manager" ? "مدير عيادة" : "استقبال"} ·{" "}
-                  {clinics.find((c) => c.id === s.clinic_id)?.name || "—"}
+                  {s.staff_role === "manager" ? "مدير عيادة" : "استقبال"}
                 </span>
               </li>
             ))}
