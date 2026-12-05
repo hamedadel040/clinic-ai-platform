@@ -259,6 +259,12 @@ _DASHBOARD_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("clinics", "storage_adapter", "VARCHAR(31) DEFAULT 'embedded'"),
     ("clinic_agent_jobs", "attempts", "INTEGER DEFAULT 0"),
     ("clinic_agent_jobs", "last_error", "TEXT"),
+    # 011_job_claim_idempotency: the claim lease stamp (NULL unless the
+    # job is currently claimed); the messages idempotency key (the unique
+    # index on it is created by create_all from the model, and by
+    # migrations/011_job_claim_idempotency.sql on Supabase).
+    ("clinic_agent_jobs", "claimed_at", "TIMESTAMPTZ"),
+    ("messages", "idempotency_key", "VARCHAR(128)"),
     ("audit_logs", "details", "TEXT"),
     # 004_agent_design_v2: idempotency key (item 4) + handover packet (item 5).
     ("appointments", "idempotency_key", "VARCHAR(128)"),
