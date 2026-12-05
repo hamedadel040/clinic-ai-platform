@@ -35,7 +35,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
-from app.core.config import get_settings
+from app.core.config import get_settings, validate_auth_secret
 from app.core.errors import (
     ConflictError,
     DomainError,
@@ -116,6 +116,9 @@ async def _domain_error_handler(request: Request, exc: DomainError):
 
 @app.on_event("startup")
 async def _startup() -> None:
+    # Fail closed FIRST: a weak AUTH_SECRET must stop the boot before
+    # any table is created or any request is served (P0-1).
+    validate_auth_secret()
     if get_settings().auto_create_tables:
         await init_db()
 

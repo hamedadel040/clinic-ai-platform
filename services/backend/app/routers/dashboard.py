@@ -61,7 +61,8 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import anyio
@@ -112,6 +113,11 @@ KNOWN_MODULES = (
 )
 JOB_RETRY_DELAYS_MIN = (5, 30, 120)
 MAX_JOB_ATTEMPTS = 3
+# P1-5: a job claim is a lease. A runner that dies after claiming leaves
+# the job "running"; after this many minutes another run may reclaim it.
+# Attempts were already bumped by the claim, so a repeatedly-crashing job
+# still ends "failed" after MAX_JOB_ATTEMPTS instead of retrying forever.
+JOB_CLAIM_LEASE_MIN = 10
 SESSION_TTL_SECONDS = 12 * 3600
 
 
@@ -871,6 +877,39 @@ async def get_clinic(clinic_id: str, auth: DashboardAuth = Auth, session: AsyncS
     return await clinic_public(session, clinic)
 
 
+@router.get("/clinics/{clinic_id}/whatsapp/status")
+async def get_whatsapp_status(
+    clinic_id: str, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)
+):
+    """WhatsApp connection status for the settings screen (review-2 item 6).
+
+    The SAME unified answer the worker uses
+    (``worker.whatsapp_connection_status``), so the screen can never
+    show "connected" while the worker skips for no credentials — and
+    vice versa. ``connected`` is true only when the send number AND
+    the access token are both present and agree. No secret is ever
+    returned: ``phone_number_id`` values are routing data (already in
+    ``clinic_public``), and the token source is named, never valued.
+    ``reason`` is ``connected`` / ``no_number`` / ``no_token`` /
+    ``number_mismatch``.
+    """
+    from app.modules.conversations.worker import whatsapp_connection_status
+
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    status = await whatsapp_connection_status(session, clinic.tenant_id)
+    return {
+        "clinic_id": str(clinic.id),
+        "connected": status["connected"],
+        "reason": status["reason"],
+        "phone_number_id": status["phone_number_id"],
+        "saved_phone_number_id": status["saved_phone_number_id"],
+        "credential_phone_number_id": status["credential_phone_number_id"],
+        "token_source": status["token_source"],
+        "number_source": status["number_source"],
+        "display_name": status["display_name"],
+    }
+
+
 _CLINIC_SCALARS = (
     "name", "specialty", "timezone", "currency",
     "response_language", "greeting", "persona_prompt", "show_prices",
@@ -1512,20 +1551,21 @@ async def update_appointment(
     appointment_id: str, body: dict, auth: DashboardAuth = Auth,
     session: AsyncSession = Depends(_get_session),
 ):
-    """Dashboard ``setAppointmentStatus`` + reschedule (manager/admin only,
-    audit P0-1). Status ``no_show`` goes through ``mark_no_show`` so the
-    follow-up job is enqueued; ``cancelled`` offers the freed slot to the
-    waitlist and cancels pending reminder jobs for the appointment.
+    """Dashboard ``setAppointmentStatus`` (manager/admin only, audit
+    P0-1). Status ``no_show`` goes through ``mark_no_show`` so the
+    follow-up job is enqueued; ``cancelled`` offers the freed slot to
+    the waitlist and cancels pending reminder jobs for the appointment.
 
-    A time/doctor change goes through the ONE shared rulebook
-    (``app.modules.ai.agents.clinic.booking_validation``) — the same
-    rules as the agent, the manual booking path and the reschedule
-    endpoint: past is 422, outside the doctor's (or clinic's) working
-    hours or an overlapping appointment for the same doctor is 409, the
-    advisory lock serializes the move, and the appointment itself is
-    excluded from the overlap check. Moving a cancelled / completed /
-    no-show appointment is 409. Times are stored as UTC datetimes, never
-    as the raw strings the old code wrote.
+    Slot fields are FORBIDDEN here (review-2 P1-4, stricter than the
+    validate-on-PATCH rule the finish-sale-ready merge added): any
+    ``starts_at`` / ``ends_at`` / ``doctor_id`` / ``service_id`` key in
+    the body is a 422 pointing at the dedicated reschedule endpoint
+    (``POST /api/appointments/{id}/reschedule``), even when the value
+    equals the current one — PATCH is not a slot endpoint at all, so
+    there is no second, half-validated way to move an appointment.
+    Only non-slot fields are allowed: ``status`` transitions (already
+    validated) plus ``notes``, ``patient_name``, ``service_name``,
+    ``doctor_name``, ``price`` and ``preferred_time``.
 
     Idempotency (desktop outbox replay): a body carrying
     ``idempotency_key`` equal to the key of the last PATCH applied to
@@ -1535,17 +1575,26 @@ async def update_appointment(
     already guarded inside ``mark_no_show``), so setting the same
     status twice never double-offers the freed slot.
     """
-    from sqlalchemy.exc import IntegrityError
-
-    from app.modules.ai.agents.clinic import booking_validation as _bv
     from app.modules.ai.agents.clinic.jobs import cancel_pending_jobs
-    from app.modules.ai.agents.clinic.tools._shared import as_utc_aware
 
     _require_manage(auth)
     aid = _parse_uuid(appointment_id)
     appt = (await session.execute(select(Appointment).where(Appointment.id == aid))).scalar_one_or_none() if aid else None
     if appt is None or (not auth.is_admin and appt.tenant_id != auth.tenant_id):
         raise HTTPException(status_code=404, detail="appointment not found")
+    # Slot fields are forbidden on PATCH, full stop — before any
+    # mutation, so a body mixing a status change with a slot change
+    # applies neither half. The reschedule endpoint owns every slot
+    # move (time, doctor and service), with the shared rulebook.
+    _slot_keys = [key for key in ("starts_at", "ends_at", "doctor_id", "service_id") if key in body]
+    if _slot_keys:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "cannot change " + ", ".join(_slot_keys) + " with PATCH — "
+                "use POST /api/appointments/" + str(appt.id) + "/reschedule instead"
+            ),
+        )
     # Idempotent retry of the last PATCH on this row.
     patch_key = body.get("idempotency_key")
     if patch_key is not None and appt.patch_idempotency_key == patch_key:
@@ -1565,149 +1614,32 @@ async def update_appointment(
             was_cancelled = appt.status == "cancelled"
             appt.status = new_status
             if new_status == "cancelled" and not was_cancelled:
+                # Cancel EVERY pending job for the appointment first
+                # (confirmation, reminders, post-visit, review, treatment
+                # and no-show follow-ups) — the old code hard-deleted only
+                # the two reminders and left the rest to fire. Only then
+                # offer the freed slot to the waitlist, so the fresh
+                # waitlist_offer job is not cancelled with the rest.
+                # Flipping jobs to "cancelled" (not deleting them) is
+                # what the desktop delta feed needs: the rows surface
+                # via updated_at, so no sync tombstones are required.
+                await cancel_pending_jobs(session, appt.id)
                 await _offer_waitlist_on_cancel(session, clinic, appt)
-                # The pending reminders are hard-deleted: tombstone them
-                # first, or the desktop delta sync would never learn
-                # they vanished (reschedule flips them to "cancelled"
-                # instead — that path already surfaces via updated_at).
-                for (job_id,) in (await session.execute(
-                    select(ClinicAgentJob.id).where(
-                        ClinicAgentJob.tenant_id == appt.tenant_id,
-                        ClinicAgentJob.appointment_id == appt.id,
-                        ClinicAgentJob.status == "pending",
-                        ClinicAgentJob.kind.in_(("reminder_24h", "reminder_2h")),
-                    )
-                )).all():
-                    await record_sync_deletion(session, appt.tenant_id, "jobs", job_id)
-                await session.execute(
-                    sa_delete(ClinicAgentJob).where(
-                        ClinicAgentJob.tenant_id == appt.tenant_id,
-                        ClinicAgentJob.appointment_id == appt.id,
-                        ClinicAgentJob.status == "pending",
-                        ClinicAgentJob.kind.in_(("reminder_24h", "reminder_2h")),
-                    )
-                )
         await _audit(session, auth, action=f"appointment.{new_status}",
                      resource_type="appointment", resource_id=str(appt.id))
-    # Doctor / service resolution first: the slot check below needs the
-    # effective doctor (new when given, else the existing one).
-    doctor = None
-    doctor_changed = "doctor_id" in body
-    if doctor_changed:
-        did = _parse_uuid(body.get("doctor_id"))
-        doctor = (await session.execute(select(Doctor).where(Doctor.id == did))).scalar_one_or_none() if did else None
-        if did and (doctor is None or doctor.clinic_id != clinic.id):
-            raise HTTPException(status_code=422, detail="unknown doctor for this clinic")
-    elif appt.doctor_id is not None:
-        doctor = (await session.execute(select(Doctor).where(Doctor.id == appt.doctor_id))).scalar_one_or_none()
-    service = None
-    if "service_id" in body:
-        sid = _parse_uuid(body.get("service_id"))
-        service = (await session.execute(select(ClinicService).where(ClinicService.id == sid))).scalar_one_or_none() if sid else None
-        if sid and (service is None or service.clinic_id != clinic.id):
-            raise HTTPException(status_code=422, detail="unknown service for this clinic")
-    elif appt.service_id is not None:
-        service = (await session.execute(select(ClinicService).where(ClinicService.id == appt.service_id))).scalar_one_or_none()
-    # Slot change: validate with the shared rulebook. A doctor change
-    # alone revalidates the existing slot under the new doctor's hours
-    # and bookings; a time change on a cancelled / completed / no-show
-    # appointment is 409, same as the reschedule endpoint.
-    time_changed = "starts_at" in body or "ends_at" in body or doctor_changed
-    new_starts = new_ends = None
-    if time_changed:
-        if appt.status not in ("confirmed", "requested"):
-            raise HTTPException(
-                status_code=409, detail=f"cannot move a {appt.status} appointment")
-        now = _bv.clinic_now(clinic.timezone)
-        try:
-            if "starts_at" in body and body["starts_at"] is not None:
-                new_starts = _bv.parse_starts_at(str(body["starts_at"]), now=now)
-            elif appt.starts_at is not None:
-                new_starts = as_utc_aware(appt.starts_at)
-            if new_starts is None:
-                raise HTTPException(
-                    status_code=422, detail="starts_at is required to move an appointment")
-            if "ends_at" in body and body["ends_at"] is not None:
-                new_ends = _bv.parse_starts_at(str(body["ends_at"]), now=now)
-            else:
-                if service is not None:
-                    minutes = service.duration_minutes
-                elif appt.starts_at is not None and appt.ends_at is not None:
-                    minutes = int((as_utc_aware(appt.ends_at) - as_utc_aware(appt.starts_at)).total_seconds() // 60) or 30
-                else:
-                    minutes = 30
-                new_ends = new_starts + timedelta(minutes=minutes)
-            if new_ends <= new_starts:
-                raise HTTPException(status_code=422, detail="ends_at must be after starts_at")
-        except _bv.DomainError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        try:
-            await _bv.validate_slot(
-                session, tenant_id=clinic.tenant_id, clinic=clinic,
-                doctor=doctor, starts=new_starts, ends=new_ends,
-                exclude_appointment_id=appt.id, now=now)
-        except _bv.SlotRejected as rejected:
-            if rejected.reason == "past":
-                raise HTTPException(status_code=422, detail="cannot move to a past time") from rejected
-            if rejected.reason == "outside_hours":
-                raise HTTPException(
-                    status_code=409,
-                    detail="new time is outside the doctor's working hours"
-                    if doctor is not None
-                    else "new time is outside the clinic's working hours") from rejected
-            raise HTTPException(status_code=409, detail="slot already booked") from rejected
+    # Non-slot fields only (slot fields were rejected above): display
+    # names ride along without their ids — the ids themselves can only
+    # change via the reschedule endpoint.
     for key in ("notes", "patient_name", "service_name",
                 "doctor_name", "price", "preferred_time"):
         if key in body and body[key] is not None:
             setattr(appt, key, body[key])
-    # Doctor/service changes ride inside the savepoint below, together
-    # with the new time: entering begin_nested() autoflushes pending
-    # changes, so setting the doctor here would flush (new doctor, OLD
-    # time) and trip the (clinic, doctor, starts_at) index against the
-    # appointment currently holding that slot. A service-only change
-    # (no time/doctor move) is not index-relevant and applies directly.
-    if "service_id" in body and not time_changed:
-        appt.service_id = service.id if service else None
-        if service is not None and "service_name" not in body:
-            appt.service_name = service.name
-    moved = False
-    if time_changed:
-        old_start = as_utc_aware(appt.starts_at) if appt.starts_at is not None else None
-        # The partial unique index is the backstop for anything that
-        # slipped through (another booking took the slot after our
-        # check): the savepoint rolls back ONLY this move. Doctor and
-        # service change here too, in the same flush, so the index only
-        # ever sees the final (doctor, time) pair.
-        try:
-            async with session.begin_nested():
-                if doctor_changed:
-                    appt.doctor_id = doctor.id if doctor else None
-                    if doctor is not None and "doctor_name" not in body:
-                        appt.doctor_name = doctor.name
-                if "service_id" in body:
-                    appt.service_id = service.id if service else None
-                    if service is not None and "service_name" not in body:
-                        appt.service_name = service.name
-                appt.starts_at = new_starts.astimezone(UTC)
-                appt.ends_at = new_ends.astimezone(UTC)
-                await session.flush()
-        except IntegrityError:
-            raise HTTPException(status_code=409, detail="slot already booked") from None
-        moved = old_start != new_starts.astimezone(UTC)
-        if moved:
-            await _audit(session, auth, action="appointment.updated",
-                         resource_type="appointment", resource_id=str(appt.id),
-                         details=f"moved to {appt.starts_at.isoformat() if appt.starts_at else None}")
-    if moved and appt.status == "confirmed":
-        # The old time's reminders are now wrong: cancel the pending ones
-        # and arm fresh ones for the new time (same as reschedule).
-        await cancel_pending_jobs(
-            session, appt.id,
-            kinds=("reminder_24h", "reminder_2h", "booking_confirmation"),
-        )
-        await _enqueue_appointment_jobs(session, clinic, appt)
     # Remember the replay key of this PATCH so a retried call with the
     # same key is a no-op (checked at the top of this handler).
+    # NOTE: the desktop slot-move block that used to live here is gone
+    # on purpose — PATCH no longer moves slots (review-2 P1-4 rejects
+    # starts_at/ends_at/doctor_id/service_id with 422); the reschedule
+    # endpoint owns every slot move.
     if patch_key is not None:
         appt.patch_idempotency_key = patch_key
     await session.commit()
@@ -2571,6 +2503,22 @@ async def get_conversation(conversation_id: str, auth: DashboardAuth = Auth, ses
     previews = await _last_previews(session, conv.tenant_id, [conv.id])
     item["last_preview"] = previews.get(str(conv.id))
     item["clinic_id"] = str(clinic.id) if clinic else None
+    # Enforced-limit state for this thread (audit review-2 item 7c):
+    # how many bot messages it sent today and whether it hit the cap.
+    # Plus the customer's current marketing consent (7a) — the gate
+    # the promotional door checks before sending.
+    if clinic is not None:
+        from app.modules.ai.agents.clinic.limits import bot_cap_state
+
+        cap = await bot_cap_state(session, clinic, conv.id)
+        item["bot_msgs_today"] = cap["sent_today"]
+        item["bot_cap"] = cap["cap"]
+        item["bot_cap_reached"] = cap["reached"]
+    from app.core.consent import get_marketing_consent
+
+    item["marketing_consent"] = await get_marketing_consent(
+        session, conv.tenant_id, customer_id=conv.customer_id, channel=conv.channel
+    )
     return item
 
 
@@ -2691,6 +2639,57 @@ async def set_bot_paused(
     return {"id": str(conv.id), "bot_paused": body.paused, "status": conv.status}
 
 
+class ConsentRecordRequest(BaseModel):
+    """Record one marketing-consent event for the conversation's customer.
+
+    ``status`` is ``opt_in`` or ``opt_out``; ``channel`` defaults to the
+    conversation's channel (``null`` = every channel); ``source`` says
+    where the record came from (default ``dashboard`` — staff recording
+    what the patient asked for).
+    """
+
+    status: str = Field(pattern="^(opt_in|opt_out)$")
+    channel: str | None = None
+    purpose: str = "marketing"
+    source: str = "dashboard"
+
+
+@router.post("/conversations/{conversation_id}/consent", status_code=201)
+async def record_conversation_consent(
+    conversation_id: str, body: ConsentRecordRequest,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    """Record marketing consent for the conversation's customer (7a).
+
+    The operational door for the consent store: staff record an opt-out
+    the moment a patient asks to stop receiving offers, and the
+    promotional gate honors it immediately on the next send. Returns
+    the customer's current consent afterwards.
+    """
+    from app.core.consent import get_marketing_consent, record_consent
+
+    cid = _parse_uuid(conversation_id)
+    conv = (await session.execute(select(Conversation).where(Conversation.id == cid))).scalar_one_or_none() if cid else None
+    if conv is None or (not auth.is_admin and conv.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="conversation not found")
+    await record_consent(
+        session, conv.tenant_id, customer_id=conv.customer_id,
+        status=body.status, channel=body.channel or conv.channel,
+        purpose=body.purpose, source=body.source,
+    )
+    await _audit(session, auth, action=f"consent.{body.status}",
+                 resource_type="conversation", resource_id=str(conv.id),
+                 details=f"marketing consent {body.status} on {body.channel or conv.channel}")
+    await session.commit()
+    return {
+        "conversation_id": str(conv.id),
+        "customer_id": str(conv.customer_id),
+        "marketing_consent": await get_marketing_consent(
+            session, conv.tenant_id, customer_id=conv.customer_id, channel=conv.channel
+        ),
+    }
+
+
 # ---------------------------------------------------------------- agent config
 
 @router.get("/agent/config")
@@ -2702,8 +2701,19 @@ async def get_agent_config(clinic_id: str | None = None, auth: DashboardAuth = A
     every option id was verified on the Vercel AI Gateway model list.
     The dialect is NOT settable here: it follows the clinic's country
     (``country`` + ``country_options`` below) — see countries.py.
+
+    The daily limits are enforced, not just displayed (audit review-2
+    item 7): ``llm_budget_exceeded`` is True once today's spend hits
+    the budget (further turns hand over with no reply), and
+    ``bot_message_cap`` reports how many conversations hit the daily
+    bot-message cap today.
     """
     from app.modules.ai.agents.clinic.countries import COUNTRY_OPTIONS
+    from app.modules.ai.agents.clinic.limits import (
+        conversations_at_bot_cap_today,
+        llm_budget_state,
+        max_bot_msgs_per_conversation_per_day,
+    )
     from app.modules.ai.agents.clinic.llm import MODEL_OPTIONS
     from app.modules.ai.agents.clinic.llm_keys import effective_llm_model
 
@@ -2718,6 +2728,7 @@ async def get_agent_config(clinic_id: str | None = None, auth: DashboardAuth = A
         )
     ).scalar_one()
     limits = clinic.limits or {}
+    budget_state = await llm_budget_state(session, clinic, today)
     model, model_source = await effective_llm_model(session, clinic.tenant_id)
     return {
         "clinic_id": str(clinic.id),
@@ -2734,6 +2745,12 @@ async def get_agent_config(clinic_id: str | None = None, auth: DashboardAuth = A
             "llm_daily_budget_usd": limits.get("llm_daily_budget_usd", 3),
         },
         "spend_today_usd": float(spend or 0),
+        "llm_budget_usd": budget_state["budget_usd"],
+        "llm_budget_exceeded": budget_state["exceeded"],
+        "bot_message_cap": {
+            "max_per_conversation_per_day": max_bot_msgs_per_conversation_per_day(clinic),
+            "conversations_at_cap_today": await conversations_at_bot_cap_today(session, clinic, today),
+        },
         "faq": await _faq_items(session, clinic),
     }
 
@@ -3040,6 +3057,13 @@ async def get_reports(
     )).scalar_one()
     limits = clinic.limits or {}
     budget = float(limits.get("llm_daily_budget_usd") or 3)
+    # Enforced-limit state (audit review-2 item 7): whether today's
+    # spend already hit the budget, and how many conversations hit the
+    # daily bot-message cap — the same numbers the agent enforces on.
+    from app.modules.ai.agents.clinic.limits import conversations_at_bot_cap_today
+
+    budget_exceeded = float(spend or 0) >= budget
+    conversations_at_cap = await conversations_at_bot_cap_today(session, clinic, day)
     # Bookings by day, last 14 days (clinic-timezone dates).
     since = datetime.now(ZoneInfo(clinic.timezone or "Asia/Riyadh")) - timedelta(days=13)
     starts = (await session.execute(
@@ -3076,6 +3100,8 @@ async def get_reports(
             "conversations": int(conversations), "messages": int(messages),
             "handoffs": int(handoffs),
             "spendToday": round(float(spend or 0), 4), "budget": budget,
+            "budgetExceeded": budget_exceeded,
+            "conversationsAtBotCap": conversations_at_cap,
         },
         "byStatus": [{"status": s, "value": counts.get(s, 0)}
                      for s in ("requested", "confirmed", "completed", "cancelled", "no_show")],
@@ -3233,6 +3259,68 @@ async def list_jobs(
     return {"jobs": [_job_out(j) for j in rows]}
 
 
+def job_idempotency_key(job: ClinicAgentJob) -> str:
+    """Deterministic idempotency key for the one message a job may send.
+
+    One job sends at most one message, so the job id alone identifies it.
+    The key is stored on the queued ``Message`` (partial unique index on
+    (tenant_id, idempotency_key)) so a re-run converges on the existing
+    row instead of queueing a second message.
+    """
+    return f"job:{job.id}"
+
+
+async def claim_job(
+    session: AsyncSession, job: ClinicAgentJob, *, now: datetime | None = None
+) -> bool:
+    """Atomically claim one due job for this runner (P1-5).
+
+    A single ``UPDATE ... WHERE status='pending'`` (or a stale ``'running'``
+    lease) is the claim: the database applies it to at most one row and
+    reports how many rows matched, so of two concurrent runners exactly
+    one gets rowcount 1 and proceeds. Portable — no ``FOR UPDATE SKIP
+    LOCKED``, which SQLite lacks. The claim also bumps ``attempts`` (one
+    claim = one run) and is committed at once, so the losing runner sees
+    it immediately instead of blocking on a row lock until the batch ends.
+    Returns True only for the runner that won the claim.
+    """
+    now = now or datetime.now(UTC)
+    lease_cutoff = now - timedelta(minutes=JOB_CLAIM_LEASE_MIN)
+    result = await session.execute(
+        update(ClinicAgentJob)
+        .where(
+            ClinicAgentJob.id == job.id,
+            ClinicAgentJob.tenant_id == job.tenant_id,
+            ClinicAgentJob.clinic_id == job.clinic_id,
+            ClinicAgentJob.run_at <= now,
+            or_(
+                ClinicAgentJob.status == "pending",
+                (ClinicAgentJob.status == "running")
+                & (ClinicAgentJob.claimed_at.is_not(None))
+                & (ClinicAgentJob.claimed_at < lease_cutoff),
+            ),
+        )
+        .values(
+            status="running",
+            claimed_at=now,
+            attempts=ClinicAgentJob.attempts + 1,
+        )
+        # No in-Python criteria evaluation: the ORM's default
+        # synchronize_session evaluates the WHERE against the session's
+        # objects, and SQLite returns naive datetimes, so ``run_at <=
+        # now`` (aware) raises TypeError there. The claim is decided by
+        # the database (rowcount) and the winner is refreshed below.
+        .execution_options(synchronize_session=False)
+    )
+    if (result.rowcount or 0) != 1:
+        return False
+    await session.commit()
+    # The UPDATE ran on the row, not on this ORM object — reload it so
+    # the attempts count (and status) read below are the claimed values.
+    await session.refresh(job)
+    return True
+
+
 async def _send_job_message(
     session: AsyncSession, clinic: Clinic, job: ClinicAgentJob,
     body: str, template_name: str | None = None,
@@ -3240,7 +3328,15 @@ async def _send_job_message(
 ) -> None:
     """Queue one job's outbound message (WhatsApp) through the same
     policy-checked ``add_message`` path as a staff reply. The provider
-    send itself is the outbox worker's job — this only durably queues it."""
+    send itself is the outbox worker's job — this only durably queues it.
+
+    The send carries the job's idempotency key, and runs inside a
+    savepoint: if a lease-overlap race let a second runner queue this
+    job's message first, the unique index refuses the second insert and
+    only the savepoint rolls back (the session stays usable); the
+    already-queued message is then the send, so no duplicate is ever
+    created.
+    """
     customer = await CustomerService.get_or_create_by_identity(
         session, clinic.tenant_id, channel="whatsapp",
         external_id=job.patient_phone,
@@ -3248,11 +3344,26 @@ async def _send_job_message(
     conversation = await ConversationService.get_or_create(
         session, clinic.tenant_id, customer_id=customer.id, channel="whatsapp",
     )
-    await ConversationService.add_message(
-        session, clinic.tenant_id, conversation_id=conversation.id,
-        direction="outbound", sender_type="ai", body=body,
-        template_name=template_name, template_vars=template_vars or {},
-    )
+    key = job_idempotency_key(job)
+    try:
+        async with session.begin_nested():
+            await ConversationService.add_message(
+                session, clinic.tenant_id, conversation_id=conversation.id,
+                direction="outbound", sender_type="ai", body=body,
+                template_name=template_name, template_vars=template_vars or {},
+                idempotency_key=key,
+            )
+    except IntegrityError:
+        existing = (await session.execute(
+            select(Message).where(
+                Message.tenant_id == clinic.tenant_id,
+                Message.idempotency_key == key,
+            )
+        )).scalar_one_or_none()
+        if existing is None:
+            raise
+        # Another runner queued this job's message first; that row is the
+        # send. Nothing more to do — the job completes as normal below.
 
 
 async def run_due_jobs_for_clinic(
@@ -3267,6 +3378,14 @@ async def run_due_jobs_for_clinic(
     template, which this assembly does not automate). Unknown kinds are
     ``cancelled`` (``module_disabled``). A failed job is retried with
     backoff (5m → 30m → 2h) and only marked ``failed`` after 3 attempts.
+    Concurrency (P1-5): two cron runs must never send one job's message
+    twice. Each job is first claimed with an atomic UPDATE (see
+    ``claim_job``) — only the claimer processes it — and the queued
+    message carries the job's idempotency key, so even a claim race that
+    slips through (a lease expiring mid-run) converges on one message.
+
+    A job whose appointment was cancelled is never sent — it is marked
+    ``cancelled`` (``appointment_cancelled``) instead.
     """
     from app.modules.ai.agents.clinic.jobs import (
         build_booking_confirmation,
@@ -3277,18 +3396,30 @@ async def run_due_jobs_for_clinic(
     )
 
     now = datetime.now(UTC)
+    lease_cutoff = now - timedelta(minutes=JOB_CLAIM_LEASE_MIN)
     jobs = (await session.execute(
         select(ClinicAgentJob).where(
             ClinicAgentJob.tenant_id == clinic.tenant_id,
             ClinicAgentJob.clinic_id == clinic.id,
-            ClinicAgentJob.status == "pending",
             ClinicAgentJob.run_at <= now,
+            # Due = pending, or a claim whose runner died (lease expired).
+            or_(
+                ClinicAgentJob.status == "pending",
+                (ClinicAgentJob.status == "running")
+                & (ClinicAgentJob.claimed_at.is_not(None))
+                & (ClinicAgentJob.claimed_at < lease_cutoff),
+            ),
         ).order_by(ClinicAgentJob.run_at).limit(limit)
     )).scalars().all()
     done = failed = skipped = retried = 0
     for job in jobs:
-        attempts = (job.attempts or 0) + 1
-        job.attempts = attempts
+        if not await claim_job(session, job, now=now):
+            # Another runner claimed this job first (or it stopped being
+            # due) — it owns the send; this run must not touch it.
+            continue
+        # The claim already bumped attempts (one claim = one run); this is
+        # the attempt number the retry policy below decides on.
+        attempts = job.attempts or 0
         try:
             if job.kind not in (
                 "booking_confirmation", "reminder_24h", "reminder_2h",
@@ -3296,6 +3427,7 @@ async def run_due_jobs_for_clinic(
                 "treatment_followup", "waitlist_offer", "recall_sweep",
             ):
                 job.status = "cancelled"
+                job.claimed_at = None
                 job.last_error = "module_disabled"
                 skipped += 1
                 continue
@@ -3312,6 +3444,7 @@ async def run_due_jobs_for_clinic(
                 job.payload = {**(job.payload or {}), "stale_patients": int(stale),
                                "sent": 0, "note": "recall sends are not automated"}
                 job.status = "done"
+                job.claimed_at = None
                 done += 1
                 continue
             appt = None
@@ -3337,10 +3470,20 @@ async def run_due_jobs_for_clinic(
                 )
                 entry.status = "offered"
                 job.status = "done"
+                job.claimed_at = None
                 done += 1
                 continue
             if appt is None:
                 raise ValueError("appointment not found for job")
+            if appt.status == "cancelled":
+                # Belt and braces for any job a cancel path missed: never
+                # message a patient about an appointment that no longer
+                # exists. (waitlist_offer is handled above — its job is
+                # *about* a cancelled appointment by design.)
+                job.status = "cancelled"
+                job.last_error = "appointment_cancelled"
+                skipped += 1
+                continue
             if job.kind == "booking_confirmation":
                 body = build_booking_confirmation(appt, clinic.name)
                 await _send_job_message(session, clinic, job, body)
@@ -3373,6 +3516,7 @@ async def run_due_jobs_for_clinic(
                     template_vars={"service": appt.service_name or "زيارتك"},
                 )
             job.status = "done"
+            job.claimed_at = None
             job.last_error = None
             done += 1
         except Exception as exc:  # noqa: BLE001 — one job must not stop the batch
@@ -3380,10 +3524,12 @@ async def run_due_jobs_for_clinic(
             if attempts < MAX_JOB_ATTEMPTS:
                 minutes = JOB_RETRY_DELAYS_MIN[min(max(attempts, 1) - 1, len(JOB_RETRY_DELAYS_MIN) - 1)]
                 job.status = "pending"
+                job.claimed_at = None
                 job.run_at = datetime.now(UTC) + timedelta(minutes=minutes)
                 retried += 1
             else:
                 job.status = "failed"
+                job.claimed_at = None
                 failed += 1
         await session.flush()
     await session.commit()
@@ -3432,12 +3578,7 @@ async def run_jobs_cron(
     worker cycle per clinic (webhook drain + outbound drain) so the
     jobs' messages actually go out. One clinic failing never stops
     the rest."""
-    expected = get_settings().jobs_run_secret
-    if not expected:
-        raise HTTPException(status_code=503, detail="JOBS_RUN_SECRET is not configured")
-    provided = (request.headers.get("x-jobs-secret") or "") if request else ""
-    if not hmac.compare_digest(provided.encode(), expected.encode()):
-        raise HTTPException(status_code=401, detail="unauthorized")
+    _require_jobs_secret(request)
     if body and body.clinic_id:
         cid = _parse_uuid(body.clinic_id)
         clinic = (await session.execute(select(Clinic).where(Clinic.id == cid))).scalar_one_or_none() if cid else None
@@ -3460,6 +3601,186 @@ async def run_jobs_cron(
         except Exception as exc:  # noqa: BLE001 — per-clinic isolation
             results.append({"clinic_id": str(clinic.id), "error": str(exc)[:200]})
     return {"ok": True, "clinics": len(results), "results": results}
+
+
+# ------------------------------------------------------- jobs health
+
+#: ``GET /api/jobs/health`` thresholds (see API-CONTRACT.md §Jobs
+#: health). Degraded when the oldest still-pending work is older than
+#: one Railway jobs-cron interval (5 min), when any webhook event is
+#: dead or any job failed (both need a human), or when no drain has
+#: completed successfully in an hour — a silent scheduler looks
+#: healthy on empty queues, so the last-run age is the tripwire for it.
+JOBS_HEALTH_MAX_PENDING_AGE_SECONDS = 300
+JOBS_HEALTH_MAX_LAST_RUN_AGE_SECONDS = 3600
+
+
+def _require_jobs_secret(request: Request) -> None:
+    """Shared-secret gate for the cron surface (audit P0-3). Unset
+    secret → 503; wrong secret → 401 (constant-time compare)."""
+    expected = get_settings().jobs_run_secret
+    if not expected:
+        raise HTTPException(status_code=503, detail="JOBS_RUN_SECRET is not configured")
+    provided = (request.headers.get("x-jobs-secret") or "") if request else ""
+    if not hmac.compare_digest(provided.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+
+def _health_as_utc(value: datetime | None) -> datetime | None:
+    """Naive datetimes read back from SQLite are UTC by convention
+    (the worker module has the same rule); aware values pass through."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value
+
+
+async def get_jobs_health(
+    session: AsyncSession, *, now: datetime | None = None
+) -> dict:
+    """Queue-depth health of the worker drain, across all tenants.
+
+    ``status`` is ``healthy`` unless one of the thresholds above is
+    crossed. ``oldest_pending_age_seconds`` is the age of the oldest
+    still-unprocessed work (pending webhook event, due job, or queued
+    outbound WhatsApp message) — the inbound-wait latency a patient
+    is experiencing right now. ``last_successful_run`` is the latest
+    timestamp at which a drain demonstrably completed work (a webhook
+    event marked ``processed``, or its ``webhook.ingest`` outbox event
+    marked done); it is ``null`` until the first successful drain.
+    Counts are exact, not sampled.
+    """
+    from app.core.events.writer import OutboxEvent
+
+    now = _health_as_utc(now) or datetime.now(UTC)
+
+    async def _count(stmt) -> int:
+        return int((await session.execute(stmt)).scalar_one() or 0)
+
+    async def _min_ts(stmt):
+        return _health_as_utc((await session.execute(stmt)).scalar_one_or_none())
+
+    pending_webhook_oldest = await _min_ts(
+        select(func.min(WebhookEvent.created_at)).where(
+            WebhookEvent.processing_status == "pending"
+        )
+    )
+    due_job_oldest = await _min_ts(
+        select(func.min(ClinicAgentJob.run_at)).where(
+            ClinicAgentJob.status == "pending",
+            ClinicAgentJob.run_at <= now,
+        )
+    )
+    queued_message_oldest = await _min_ts(
+        select(func.min(Message.created_at)).where(
+            Message.direction == "outbound",
+            Message.channel == "whatsapp",
+            Message.status == "queued",
+        )
+    )
+    pending_oldest = min(
+        (ts for ts in (pending_webhook_oldest, due_job_oldest, queued_message_oldest)
+         if ts is not None),
+        default=None,
+    )
+    oldest_pending_age = (
+        max(0, int((now - pending_oldest).total_seconds()))
+        if pending_oldest is not None else None
+    )
+
+    last_processed = _health_as_utc(
+        (await session.execute(
+            select(func.max(WebhookEvent.updated_at)).where(
+                WebhookEvent.processing_status == "processed"
+            )
+        )).scalar_one_or_none()
+    )
+    last_outbox = _health_as_utc(
+        (await session.execute(
+            select(func.max(OutboxEvent.processed_at)).where(
+                OutboxEvent.event_type == "webhook.ingest",
+                OutboxEvent.processed_at.is_not(None),
+            )
+        )).scalar_one_or_none()
+    )
+    last_run = max(
+        (ts for ts in (last_processed, last_outbox) if ts is not None),
+        default=None,
+    )
+    last_run_age = (
+        max(0, int((now - last_run).total_seconds()))
+        if last_run is not None else None
+    )
+
+    pending = {
+        "webhook_events": await _count(
+            select(func.count(WebhookEvent.id)).where(
+                WebhookEvent.processing_status == "pending")),
+        "due_jobs": await _count(
+            select(func.count(ClinicAgentJob.id)).where(
+                ClinicAgentJob.status == "pending",
+                ClinicAgentJob.run_at <= now)),
+        "queued_messages": await _count(
+            select(func.count(Message.id)).where(
+                Message.direction == "outbound",
+                Message.channel == "whatsapp",
+                Message.status == "queued")),
+    }
+    failed = {
+        "webhook_events": await _count(
+            select(func.count(WebhookEvent.id)).where(
+                WebhookEvent.processing_status == "failed")),
+        "jobs": await _count(
+            select(func.count(ClinicAgentJob.id)).where(
+                ClinicAgentJob.status == "failed")),
+        "messages": await _count(
+            select(func.count(Message.id)).where(
+                Message.direction == "outbound",
+                Message.channel == "whatsapp",
+                Message.status == "failed")),
+    }
+    dead = {
+        "webhook_events": await _count(
+            select(func.count(WebhookEvent.id)).where(
+                WebhookEvent.processing_status == "dead")),
+    }
+    degraded = (
+        (oldest_pending_age is not None
+         and oldest_pending_age > JOBS_HEALTH_MAX_PENDING_AGE_SECONDS)
+        or dead["webhook_events"] > 0
+        or failed["jobs"] > 0
+        or (last_run_age is not None
+            and last_run_age > JOBS_HEALTH_MAX_LAST_RUN_AGE_SECONDS)
+    )
+    return {
+        "status": "degraded" if degraded else "healthy",
+        "checked_at": now.isoformat(),
+        "oldest_pending_age_seconds": oldest_pending_age,
+        "pending": pending,
+        "failed": failed,
+        "dead": dead,
+        "last_successful_run": last_run.isoformat() if last_run else None,
+        "last_successful_run_age_seconds": last_run_age,
+        "thresholds": {
+            "max_pending_age_seconds": JOBS_HEALTH_MAX_PENDING_AGE_SECONDS,
+            "max_last_run_age_seconds": JOBS_HEALTH_MAX_LAST_RUN_AGE_SECONDS,
+        },
+    }
+
+
+@router.get("/jobs/health")
+async def jobs_health(
+    request: Request, session: AsyncSession = Depends(_get_session),
+):
+    """Queue health for the worker drain — same shared secret as
+    ``POST /api/jobs/run`` (503 when ``JOBS_RUN_SECRET`` is unset,
+    401 on a wrong secret). Point an uptime monitor at it: ``healthy``
+    means the drain is keeping up; ``degraded`` means pending work is
+    older than 5 min, something is dead/failed, or no drain has
+    completed in an hour. See ``get_jobs_health`` for the fields."""
+    _require_jobs_secret(request)
+    return await get_jobs_health(session)
 
 
 # ------------------------------------------------------------------- waitlist

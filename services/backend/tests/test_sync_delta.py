@@ -255,10 +255,26 @@ class TestSyncDelta(unittest.TestCase):
         self.assertEqual(body["services"], [])
         self.assertEqual(body["doctors"], [])
         # The appointment's own jobs (created after the watermark);
-        # its pending reminders were hard-deleted by the cancel and
-        # surface as tombstones instead.
+        # cancel flips every pending job to "cancelled" (review-2 P1-3)
+        # instead of hard-deleting the two reminders, so they surface
+        # in the jobs section with their new status and no tombstones
+        # are needed — the rows are still there, visible via updated_at.
         self.assertEqual({j["appointment_id"] for j in body["jobs"]}, {appt["id"]})
-        self.assertTrue(body["deleted"]["jobs"])
+        self.assertTrue(body["jobs"])
+        # Every pre-existing job was flipped to "cancelled"; a
+        # waitlist_offer created by the cancel itself (if an earlier
+        # test left a waiting entry for this clinic) is pending by
+        # design — the offer is armed AFTER the pending jobs are
+        # cancelled, so it survives the cancel.
+        self.assertTrue(all(
+            j["status"] == "cancelled"
+            for j in body["jobs"] if j["kind"] != "waitlist_offer"
+        ))
+        self.assertTrue(all(
+            j["status"] == "pending"
+            for j in body["jobs"] if j["kind"] == "waitlist_offer"
+        ))
+        self.assertEqual(body["deleted"]["jobs"], [])
         # The next watermark moves forward.
         self.assertGreater(body["server_time"], watermark)
 

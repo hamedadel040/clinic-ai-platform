@@ -17,6 +17,7 @@ from app.core.db import Base
 
 # Import model modules so every table registers on Base.metadata.
 import app.core.audit  # noqa: F401
+import app.core.consent  # noqa: F401
 import app.core.events.writer  # noqa: F401
 import app.modules.ai.agents.clinic.models  # noqa: F401
 import app.modules.ai.handover  # noqa: F401

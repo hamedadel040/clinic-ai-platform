@@ -960,6 +960,12 @@ async def _cancel_appointment(ctx: ToolContext, *, appointment_id: str | None = 
         }
     resolved.status = "cancelled"
     await set_last_appointment(ctx.session, ctx.tenant_id, ctx.conversation_id, resolved.id)
+    # The patient must hear nothing more about this appointment: cancel
+    # EVERY pending job for it (confirmation, reminders, post-visit,
+    # review, treatment and no-show follow-ups), not just the reminders.
+    from app.modules.ai.agents.clinic.jobs import cancel_pending_jobs
+
+    await cancel_pending_jobs(ctx.session, resolved.id)
     # Waitlist: the freed slot goes to the first waiting patient for the
     # same service/doctor. This tool only surfaces them — offering the slot
     # is a worker's job (see jobs.py).

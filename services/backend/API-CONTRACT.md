@@ -50,7 +50,11 @@ under `/api`. Base URL (production): `https://backend-production-b97c4a17.up.rai
   `whatsapp_phone_number_id` / `whatsapp_display` are routing data and
   are returned; `PATCH /api/clinics/{id}` with `whatsapp_token` in the
   patch is **422**. The token lives in the channel `Integration`
-  credentials / env secrets only.
+  credentials / env secrets only. The number saved on the clinic IS
+  the worker's send number (review-2 item 6 — one unified source, see
+  §WhatsApp worker): `GET /api/clinics/{id}/whatsapp/status` reports
+  the same connected / not-connected answer the worker uses, so the
+  settings screen can never show "connected" while the worker skips.
 - **Pagination**: `limit` (default per endpoint, max 100–500). Lists
   are newest-first unless noted.
 
@@ -69,6 +73,7 @@ under `/api`. Base URL (production): `https://backend-production-b97c4a17.up.rai
 | (new) staff booking | `POST /api/appointments` |
 | (new) calendar reschedule | `POST /api/appointments/{id}/reschedule` (slot-checked, idempotent) |
 | settings → AI key page | `PUT` / `GET …/status` / `DELETE /api/settings/llm-key` (encrypted per-clinic key) |
+| settings → WhatsApp page | `GET /api/clinics/{id}/whatsapp/status` (same connected/not-connected answer the worker uses) |
 | `listConversations` / `getThread` | `GET /api/conversations`, `GET /api/conversations/{id}/messages` |
 | `sendStaffReply` | `POST /api/conversations/{id}/messages` |
 | `setBotPaused` | `POST /api/conversations/{id}/bot-paused` |
@@ -176,6 +181,23 @@ the specialty. Response: `<Clinic>`.
 ### `GET /api/clinics/{clinic_id}` — Bearer
 Tenant-checked (403 for another tenant's id).
 
+### `GET /api/clinics/{clinic_id}/whatsapp/status` — Bearer
+The WhatsApp connection status for the settings screen — the SAME
+unified answer the delivery worker uses
+(`worker.whatsapp_connection_status`, review-2 item 6), so the screen
+and the worker can never disagree. Response: `{clinic_id, connected,
+reason, phone_number_id, saved_phone_number_id,
+credential_phone_number_id, token_source: integration|env|null,
+number_source: clinic|integration|env|null, display_name}`.
+`reason` is `connected` / `no_number` / `no_token` /
+`number_mismatch`. `connected` is true only when a send number AND an
+access token are both present and agree. `phone_number_id` is the
+number the worker will send from: the number saved on the clinic when
+one is saved, else the number the connected credentials carry.
+`number_mismatch` means the saved number differs from the connected
+credentials' number — the worker then sends nothing until they agree.
+No token value is ever returned, only which source holds it.
+
 ### `PATCH /api/clinics/{clinic_id}` — Bearer, manager+
 Request: `{patch: {<allow-listed scalars…>, services?: […],
 doctors?: […], faq?: [{q, a}]}}`. `services`/`doctors`/`faq` lists
@@ -262,25 +284,23 @@ idempotency_key)).
 ### `GET /api/appointments/{id}` — Bearer (tenant-checked, 404 across tenants)
 
 ### `PATCH /api/appointments/{id}` — Bearer, manager+
-Request: any of `{status, starts_at, ends_at, doctor_id, service_id,
-notes, patient_name, service_name, doctor_name, price,
-preferred_time, idempotency_key?}`. Status rules (P0-1): `no_show` goes through
-`mark_no_show` (enqueues the ~2 h follow-up); `cancelled` offers the
-freed slot to the first waiting waitlist entry (creates a
-`waitlist_offer` job) and cancels the appointment's pending reminder
-jobs; every change writes an audit row (`appointment.<status>`).
-A time/doctor change validates with the ONE shared rulebook
-(`app.modules.ai.agents.clinic.booking_validation`, audit §3e) — the
-same rules as the agent, the manual booking path and the reschedule
-endpoint: a past time is **422**; a time outside the doctor's (or, for
-a doctor-less move, the clinic's) working hours or overlapping another
-confirmed or requested appointment for the same doctor is **409**
-(`slot already booked`); moving a cancelled / completed / no_show
-appointment is **409**. A doctor change alone revalidates the existing
-slot under the new doctor. Times are stored as UTC datetimes; a move
-of a confirmed appointment cancels its old pending reminder /
-confirmation jobs, arms fresh ones for the new time, and writes an
-audit row (`appointment.updated`).
+Request: any of `{status, notes, patient_name, service_name,
+doctor_name, price, preferred_time, idempotency_key?}`. Status rules (P0-1): `no_show`
+goes through `mark_no_show` (enqueues the ~2 h follow-up);
+`cancelled` offers the freed slot to the first waiting waitlist entry
+(creates a `waitlist_offer` job) and cancels the appointment's
+pending reminder jobs; every change writes an audit row
+(`appointment.<status>`).
+Slot fields are FORBIDDEN here (review-2 P1-4, stricter than the
+validate-on-PATCH rule the finish-sale-ready merge added): any
+`starts_at` / `ends_at` / `doctor_id` / `service_id` key in the body —
+even a value equal to the current one, even a move that would pass
+validation — is **422** with a detail pointing at the reschedule
+endpoint, and nothing in the body is applied. Slot moves (time,
+doctor and service — including a doctor/service-only change, which
+re-supplies the current `starts_at`) go through `POST
+/api/appointments/{id}/reschedule` only, so there is exactly one
+slot-moving path with the shared rulebook.
 
 **Idempotency** (desktop outbox replay): a retried PATCH carrying the
 same `idempotency_key` as the last PATCH applied to this row returns
@@ -795,6 +815,31 @@ automated sending needs consent + an approved template). Unknown kinds
 are `cancelled` (`module_disabled`). A failed job is retried with
 backoff 5 m → 30 m → 2 h and only marked `failed` after 3 attempts.
 
+### `GET /api/jobs/health` — shared secret, no Bearer
+
+Same `x-jobs-secret: <JOBS_RUN_SECRET>` gate as `/api/jobs/run`
+(503 when unset, 401 on a wrong secret). Point an uptime monitor at
+it — it reports the drain's queue depth across all tenants:
+`{status: healthy|degraded, checked_at, oldest_pending_age_seconds,
+pending: {webhook_events, due_jobs, queued_messages}, failed:
+{webhook_events, jobs, messages}, dead: {webhook_events},
+last_successful_run, last_successful_run_age_seconds, thresholds:
+{max_pending_age_seconds: 300, max_last_run_age_seconds: 3600}}`.
+`oldest_pending_age_seconds` is the age of the oldest still-pending
+work (pending webhook event, due job, or queued outbound message) —
+the inbound-wait latency a patient is experiencing right now.
+`last_successful_run` is the latest time a drain demonstrably
+completed work (a webhook event marked `processed`, or its
+`webhook.ingest` outbox event marked done); `null` until the first
+successful drain. `status` is `degraded` when the oldest pending
+work is older than 300 s (one Railway jobs-cron interval), when any
+webhook event is `dead` or any job `failed` (both need a human), or
+when no drain completed in 3600 s — a silent scheduler looks healthy
+on empty queues, so the last-run age is the tripwire for it. A
+`failed` webhook event alone does not degrade: it is still drained
+(retried) by the next cycle, and only becomes `dead` past its
+attempt budget.
+
 ## WhatsApp worker
 
 `app/modules/conversations/worker.py` — the delivery worker. One
@@ -819,24 +864,52 @@ this very pass is delivered by the outbound drain that follows it.
   `unknown` (reconciled by provider status events, never retried).
   Retries cover message sends only — never booking / appointment /
   job writes.
-- **Credentials**: per-tenant `Integration` row
+- **Credentials** (review-2 item 6 — one unified source): the number
+  the settings screen saved on the clinic
+  (`clinic.whatsapp_phone_number_id`) IS the send number; the token
+  comes from the per-tenant `Integration` row
   (`provider='whatsapp'`, `kind='channel'`) first, then the
-  `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` env vars.
-  No credentials → rows stay `queued`, the cycle reports
-  `skipped_no_credentials`, retries are never burned.
+  `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` env vars. When
+  the clinic has no number saved, the Integration / env number is the
+  fallback (legacy setups keep working). If the saved number
+  disagrees with the number the credentials carry, the channel is a
+  `number_mismatch` and nothing is sent until they agree — never
+  silently from a number the dashboard does not show. No credentials
+  → rows stay `queued`, the cycle reports `skipped_no_credentials`
+  with the `connection_reason` (`no_number` / `no_token` /
+  `number_mismatch`), retries are never burned. The settings screen
+  reads the same answer from `GET
+  /api/clinics/{id}/whatsapp/status` (`worker.whatsapp_connection_status`).
 - **Status**: `sent → delivered → read` from webhook status
   callbacks (`apply_status_updates`, monotonic — a late `sent` never
   regresses `read`).
 - **Activation**: set the env vars (see §Migrations — Config) and
   schedule `POST /api/jobs/run` every 5–10 min — LIVE since 2026-12-05
   as the Railway Cron service `jobs-cron` (every 5 min, `*/5 * * * *`,
-  curls the endpoint with `JOBS_RUN_SECRET`). Alternatives, if it is
-  ever removed: GitHub Actions (`docs/whatsapp-cron.yml`, copy to
-  `.github/workflows/`, repo secrets `BACKEND_URL` + `JOBS_RUN_SECRET`),
-  cron-job.org (`scripts/whatsapp-cron.sh`), or a Railway Cron service
-  (`scripts/run_worker.py`). No credentials are needed to test:
+  curls the endpoint with `JOBS_RUN_SECRET`). `jobs-cron` is the live
+  scheduler: keep it, do not replace it. Standby, if it is ever
+  removed: GitHub Actions (`.github/workflows/jobs-run.yml`, live in
+  the repo since 2026-12-05, same endpoint every 10 min; repo secrets
+  `BACKEND_URL` + `JOBS_RUN_SECRET` must exist — see
+  `docs/whatsapp-cron.yml`), cron-job.org
+  (`scripts/whatsapp-cron.sh`), or a Railway Cron service
+  (`scripts/run_worker.py`).
+- **Loop mode (low latency)**: inbound webhooks only queue
+  (`processing_status='pending'`); the agent fan-out and outbound
+  delivery happen only in the drain cycle, so with the 5-minute
+  cron an inbound message can wait up to 5 min for its reply.
+  `python scripts/run_worker.py --loop` runs the same cycle as a
+  long-running service, one cycle every 20 s (15–30 s band,
+  `--interval`; `--max-cycles N` bounds a run for tests/dry runs),
+  stopping cleanly on SIGINT/SIGTERM. Safe alongside the cron: the
+  claim is atomic, so a second consumer finds nothing to do.
+- **Health**: `GET /api/jobs/health` (same secret as `/jobs/run`) —
+  oldest pending age, failed/dead counts, last successful run, and a
+  `healthy`/`degraded` status past the thresholds (see §Jobs health).
+  No credentials are needed to test:
   `tests/test_whatsapp_worker.py` runs 16 tests against a local
-  fake Graph server.
+  fake Graph server; `tests/test_worker_loop_health.py` covers the
+  loop mode and the health endpoint.
 
 ## Waitlist
 
@@ -1147,22 +1220,31 @@ conversations thread + staff reply + pause/resume, reports + platform
 stats, jobs runner incl. secret-protected cron, webhook voice
 handoff).
 
-`tests/test_llm_key_and_reschedule.py` — 9 tests (LLM key set +
+`tests/test_llm_key_and_reschedule.py` — 14 tests (LLM key set +
 masked status + clear, reception 403 / anonymous 401, key absent from
 every response body and log record, ciphertext in the DB decrypts back
 to the key, tamper / wrong-tenant decrypt fails, env-key fallback
 source, stored-key-wins client resolution, reschedule happy path +
 range/per-day calendar queries, slot-taken 409 + past-slot 422 +
 outside-hours 409, idempotent retry, wrong-clinic 404, cancelled
-rejection, doctor change + unknown doctor 422).
+rejection, doctor change + unknown doctor 422, PATCH slot fields
+forbidden with a 422 reschedule pointer while status transitions and
+notes-only PATCH still work, WhatsApp status endpoint: the unified
+connected / no_number / no_token / number_mismatch answer with no
+token value).
 
-`tests/test_whatsapp_worker.py` — 16 tests against a local fake
+`tests/test_whatsapp_worker.py` — 21 tests against a local fake
 Graph server (send success, template outside window, window block
 without an HTTP call, transient retry then success, permanent failure
 no retry, 2xx-without-id `unknown`, duplicate provider id, error
 classification, monotonic status progression, idempotent double
 drain, stale-claim recovery, no-credentials skip, env-fallback
-credentials, webhook drain, jobs end-to-end, cron wiring).
+credentials, webhook drain, jobs end-to-end, cron wiring, plus the
+review-2 item-6 unification: the clinic's saved number drives the
+send with an env-only token, a matching Integration number sends,
+a saved-vs-credential number mismatch skips with
+`number_mismatch` and burns no retries, a saved number without a
+token skips with `no_token`, and the connection-status reasons).
 `tests/test_clinic_medical.py` gains the emergency-path tests: a
 possible emergency runs the model (prompt-ruled "call الإسعاف"
 reply, forced handover reason `emergency`, urgent packet) and a

@@ -9,12 +9,12 @@ reschedule cancels the old time's reminders and arms fresh ones.
 
 import unittest
 import uuid
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from app.modules.ai.agents.clinic.jobs import cancel_pending_jobs
+from app.modules.ai.agents.clinic.jobs import cancel_pending_jobs, mark_no_show
 from app.modules.ai.agents.clinic.models import Appointment, ClinicAgentJob, Doctor
 from app.modules.ai.agents.clinic.tools import appointments
 from app.modules.ai.agents.clinic.tools._shared import ToolContext
@@ -175,6 +175,72 @@ class TestBookingGuards(unittest.IsolatedAsyncioTestCase):
             )
         ).scalars().all()
         self.assertTrue(all(j.kind != "reminder_24h" for j in remaining))
+
+    async def test_agent_cancel_cancels_all_pending_job_kinds(self):
+        # P1-3: the agent's cancel used to leave every job behind, so a
+        # cancelled patient still got the confirmation, reminders and
+        # follow-ups. ALL pending kinds must die with the appointment.
+        day = next_weekday_at(10, 0)
+        booked = await self._book(self.seed["cleaning"], day.astimezone(UTC).isoformat())
+        self.assertEqual(booked["status"], "confirmed")
+        from uuid import UUID as _UUID
+
+        appt_uuid = _UUID(str(booked["appointment_id"]))
+        for kind in ("post_visit", "review_request", "treatment_followup", "no_show_followup"):
+            self.session.add(
+                ClinicAgentJob(
+                    tenant_id=TENANT_ID,
+                    clinic_id=self.seed["clinic"].id,
+                    kind=kind,
+                    appointment_id=appt_uuid,
+                    patient_phone=PATIENT_PHONE,
+                    run_at=datetime.now(UTC) + timedelta(days=1),
+                    status="pending",
+                    payload={},
+                )
+            )
+        await self.session.flush()
+        cancelled = await appointments._cancel_appointment(
+            self.ctx, appointment_id=booked["appointment_id"]
+        )
+        self.assertEqual(cancelled["status"], "cancelled")
+        jobs = (
+            await self.session.execute(
+                select(ClinicAgentJob).where(ClinicAgentJob.appointment_id == appt_uuid)
+            )
+        ).scalars().all()
+        self.assertTrue(jobs)
+        self.assertTrue(
+            all(j.status == "cancelled" for j in jobs),
+            [(j.kind, j.status) for j in jobs],
+        )
+
+    async def test_mark_no_show_cancels_stale_reminders(self):
+        # P1-3: a no-show used to keep its confirmation and 24h/2h
+        # reminders pending, so the patient was reminded about a visit
+        # they already missed. Only the fresh no-show follow-up survives.
+        day = next_weekday_at(10, 0)
+        booked = await self._book(self.seed["cleaning"], day.astimezone(UTC).isoformat())
+        self.assertEqual(booked["status"], "confirmed")
+        from uuid import UUID as _UUID
+
+        appt_uuid = _UUID(str(booked["appointment_id"]))
+        appt = await mark_no_show(
+            self.session, TENANT_ID, self.seed["clinic"].id, appt_uuid
+        )
+        self.assertEqual(appt.status, "no_show")
+        jobs = (
+            await self.session.execute(
+                select(ClinicAgentJob).where(ClinicAgentJob.appointment_id == appt_uuid)
+            )
+        ).scalars().all()
+        by_kind = {j.kind: j.status for j in jobs}
+        self.assertEqual(by_kind.get("booking_confirmation"), "cancelled")
+        self.assertEqual(by_kind.get("reminder_24h"), "cancelled")
+        self.assertEqual(by_kind.get("reminder_2h"), "cancelled")
+        followups = [j for j in jobs if j.kind == "no_show_followup"]
+        self.assertEqual(len(followups), 1)
+        self.assertEqual(followups[0].status, "pending")
 class TestFreeSlotsCoverTheWholeDay(unittest.IsolatedAsyncioTestCase):
     """get_free_slots must not truncate the day (live bug, run 3).
 

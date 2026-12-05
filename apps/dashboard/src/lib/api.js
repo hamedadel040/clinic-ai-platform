@@ -137,6 +137,15 @@ export const authApi = {
 // GET /api/session -> {user, isAdmin, canManage, clinics: [<Clinic>...]}
 export const getSessionContext = () => apiFetch("/api/session");
 
+// GET /api/clinics/{id}/whatsapp/status -> {connected, reason,
+// phone_number_id, saved_phone_number_id, credential_phone_number_id,
+// token_source, number_source, display_name}. The SAME answer the
+// delivery worker uses (review-2 item 6): `connected` is true only
+// when the saved number and the access token both exist and agree.
+// No token value is ever returned — only which source holds it.
+export const getWhatsappStatus = ({ data }) =>
+  apiFetch(`/api/clinics/${data.clinicId}/whatsapp/status`);
+
 // PATCH /api/clinics/{id} with the patch wrapped: {patch: {...}}.
 // The patch is the field allow-list from the old updateClinic server fn
 // (never includes any token — the backend rejects `whatsapp_token` with 422).
@@ -256,6 +265,9 @@ export const listAppointments = ({ data }) => {
 
 // PATCH /api/appointments/{id} {status} (manager+). `cancelled` offers the
 // freed slot to the waitlist; `no_show` enqueues the follow-up.
+// Slot fields are FORBIDDEN here (review-2 P1-4): starts_at / ends_at /
+// doctor_id / service_id in a PATCH body is 422 — slot moves go through
+// `rescheduleAppointment` below, never through this call.
 export const setAppointmentStatus = ({ data }) =>
   apiFetch(`/api/appointments/${data.id}`, { method: "PATCH", body: { status: data.status } });
 

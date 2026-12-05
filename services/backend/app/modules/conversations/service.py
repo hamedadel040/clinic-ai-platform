@@ -172,6 +172,11 @@ class ConversationService:
         template_name: str | None = None,
         template_vars: dict | None = None,
         media_storage: MediaStorage | None = None,
+        # P1-5: producer idempotency key (e.g. ``job:<job id>``). A second
+        # call carrying the same key returns the already-queued message
+        # instead of queueing a duplicate — the same dedupe shape as
+        # ``channel_message_id`` above, backed by the partial unique index
+        # on (tenant_id, idempotency_key).
         # Desktop outbox replay key (staff replies only): a retried send
         # carrying the same key returns the already-created message.
         # Checked BEFORE the guardrail / window policy on purpose — a
@@ -270,6 +275,18 @@ class ConversationService:
             if existing is not None:
                 return existing  # idempotent ingest
 
+        if idempotency_key is not None:
+            existing = (
+                await session.execute(
+                    select(Message).where(
+                        Message.tenant_id == tenant_id,
+                        Message.idempotency_key == idempotency_key,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                return existing  # idempotent re-send: the job already queued this message
+
         message = Message(
             tenant_id=tenant_id,
             conversation_id=conversation_id,
@@ -280,6 +297,13 @@ class ConversationService:
             media_url=media_url,
             media_type=media_type,
             channel_message_id=channel_message_id,
+            # P1-5: the producer's idempotency key (NULL for ordinary
+            # messages); the partial unique index refuses a second row
+            # with the same key, so a duplicate send fails instead of
+            # queueing twice. Also the desktop outbox replay key
+            # (staff replies only) — the same index is the backstop
+            # for a race past the lookup above.
+            idempotency_key=idempotency_key,
             # Source of truth for "which platform sent this message" — stamped
             # SERVER-SIDE from the conversation, so no caller can claim a
             # channel the message did not arrive on. Per-message channel
@@ -298,10 +322,6 @@ class ConversationService:
             template_name=template_name,
             template_vars=template_vars or {},
             status="received" if direction == "inbound" else "queued",
-            # Desktop outbox replay key (staff replies only); NULL for
-            # every other producer. The partial unique index is the
-            # backstop for a race past the lookup above.
-            idempotency_key=idempotency_key,
         )
         session.add(message)
         now = datetime.now(UTC)
