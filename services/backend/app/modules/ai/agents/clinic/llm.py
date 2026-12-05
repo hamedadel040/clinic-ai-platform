@@ -471,7 +471,7 @@ class EnvModelClient(_PooledHttpClient, ModelClient):
             )
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             raise _RetryableModelError(
-                f"model transport failed: {exc}",
+                f"model transport failed: {type(exc).__name__}: {exc}",
                 status_code=None,
             ) from exc
         except Exception as exc:
@@ -597,7 +597,7 @@ class AnthropicModelClient(_PooledHttpClient, ModelClient):
             )
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             raise _RetryableModelError(
-                f"model transport failed: {exc}",
+                f"model transport failed: {type(exc).__name__}: {exc}",
                 status_code=None,
             ) from exc
         except Exception as exc:

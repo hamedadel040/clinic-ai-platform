@@ -394,6 +394,28 @@ class TestPerClinicModel(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.api_key, DUMMY_GATEWAY_KEY)
         self.assertEqual(client.model, "anthropic/claude-sonnet-5.5")
 
+    async def test_clinic_model_without_stored_key_still_applies(self):
+        # Regression (2026-12-05): the fallback used to return
+        # default_model_client() — the platform default — so a clinic
+        # that picked Claude in the dashboard still ran on Qwen unless
+        # it also stored its own gateway key. The clinic's choice
+        # applies with the platform gateway key.
+        session = await make_session()
+        ids = await seed_clinic(session)
+        tenant = ids["clinic"].tenant_id
+        ids["clinic"].llm_model = "anthropic/claude-sonnet-5.5"
+        await session.commit()
+        with (
+            patch.object(get_settings(), "anthropic_api_key", ""),
+            patch.object(get_settings(), "llm_base_url", "https://ai-gateway.vercel.sh/v1"),
+            patch.object(get_settings(), "llm_api_key", DUMMY_GATEWAY_KEY),
+            patch.object(get_settings(), "llm_model", "alibaba/qwen3.8-omni-flash"),
+        ):
+            client = await model_client_for_tenant(session, tenant)
+        self.assertIsInstance(client, EnvModelClient)
+        self.assertEqual(client.api_key, DUMMY_GATEWAY_KEY)
+        self.assertEqual(client.model, "anthropic/claude-sonnet-5.5")
+
     async def test_direct_anthropic_wins_when_key_configured(self):
         session = await make_session()
         ids = await seed_clinic(session)

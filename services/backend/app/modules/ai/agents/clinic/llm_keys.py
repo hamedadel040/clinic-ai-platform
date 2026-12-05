@@ -42,7 +42,6 @@ from app.modules.ai.agents.clinic.llm import (
     AnthropicModelClient,
     EnvModelClient,
     ModelClient,
-    default_model_client,
     is_anthropic_model,
     model_client_for,
 )
@@ -218,4 +217,10 @@ async def model_client_for_tenant(session: AsyncSession, tenant_id: uuid.UUID) -
         client = model_client_for(model, gateway_api_key=stored)
         if client.configured:
             return client
-    return default_model_client()
+    # No stored key and no direct key: the clinic's model choice still
+    # applies, served by the platform gateway key. (Was
+    # ``default_model_client()`` — the platform default — which silently
+    # ignored a clinic's llm_model whenever it had no stored key: a
+    # clinic that picked Claude Sonnet 5.5 in the dashboard still ran
+    # on Qwen. Found 2026-12-05 via the timings.model field.)
+    return model_client_for(model, gateway_api_key=None)

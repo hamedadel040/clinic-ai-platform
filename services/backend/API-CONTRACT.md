@@ -418,6 +418,14 @@ like any other model. The per-clinic stored key (`PUT
 /api/settings/llm-key`) is always a *gateway* key and is never sent
 to api.anthropic.com; the direct path uses only `ANTHROPIC_API_KEY`.
 
+Fixed 2026-12-05 (branch `sale-ready-latency`): a clinic's
+`llm_model` used to be silently ignored when it had no stored key —
+the fallback returned the platform default, so a clinic that picked
+Claude Sonnet 5.5 in the dashboard still ran on Qwen. The fallback
+now applies the clinic's resolved model with the platform gateway
+key. Behaviour change on deploy: the dev clinic (configured for
+Claude Sonnet 5.5) will actually start running on Claude.
+
 **Env vars** (also in `.env.example`): `ANTHROPIC_API_KEY` (empty =
 no direct Anthropic client), `ANTHROPIC_BASE_URL`
 (default `https://api.anthropic.com`), `LLM_MAX_TOKENS` (default
