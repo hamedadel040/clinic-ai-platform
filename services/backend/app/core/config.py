@@ -27,6 +27,15 @@ class Settings(BaseSettings):
     # Shared secret protecting POST /api/jobs/run (the external cron entry
     # point, audit P0-3). Empty = the endpoint answers 503, never runs jobs.
     jobs_run_secret: str = ""
+    # Shared secret for direct server-to-server calls to POST
+    # /agent/clinic/chat and POST /agent/clinic/handback
+    # (``X-Agent-Service-Token`` header, constant-time compare).
+    # Empty = service-token auth disabled; those endpoints then accept
+    # only staff Bearer tokens. The webhook path and the dashboard
+    # simulator never call these endpoints over HTTP (both run the turn
+    # in-process), so no legitimate caller needs this unset. Never
+    # expose this value to clients or the dashboard.
+    agent_service_token: str = ""
     # Tenant used when a request carries no X-Tenant-Id header (local dev).
     default_tenant_id: str = "00000000-0000-0000-0000-000000000001"
     # Create all tables on startup (SQLite dev convenience; harmless on an

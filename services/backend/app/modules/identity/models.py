@@ -5,10 +5,12 @@ state, checked by the SSE stream auth), ``users`` (active flag +
 ``auth_version``, checked by the same), and ``tenant_users``
 (membership, checked by stream auth and the assign route).
 
-DEV AUTH WARNING: this assembly has no real login flow. ``deps.py``
-builds a ``TenantContext`` from request headers; these tables are only
-consulted by the stream auth path and the membership check in the
-assign route. Production must restore the platform's identity service.
+DEV AUTH NOTE (audit §3c, fixed 2026-12-05): ``deps.py`` now builds the
+``TenantContext`` from a verified Bearer staff token (DB-backed user +
+membership + role-derived permissions); the ``X-Tenant-Id`` /
+``X-User-Id`` / ``X-Role`` / ``X-Permissions`` headers are ignored.
+These tables are consulted by that auth path, by the SSE stream auth,
+and by the assign route.
 """
 
 from __future__ import annotations

@@ -9,16 +9,27 @@ Hosts two things:
 2. The clinic agent (kind ``clinic`` — ``app.modules.ai.agents.clinic``):
    one-turn chat endpoint ``POST /agent/clinic/chat``.
 
-Auth here is DEV-ONLY (headers, see ``app/modules/identity/deps.py``).
-Do not expose this service publicly as-is.
+Auth (sale-readiness audit §3c, fixed 2026-12-05): the inbox routers
+take a verified Bearer staff token (``app.modules.identity.deps`` —
+the token's tenant is authoritative; ``X-Tenant-Id`` / ``X-User-Id`` /
+``X-Role`` / ``X-Permissions`` headers are ignored). ``POST
+/agent/clinic/chat`` and ``POST /agent/clinic/handback`` take either a
+staff Bearer token (token tenant authoritative) or the shared service
+token ``AGENT_SERVICE_TOKEN`` (``X-Agent-Service-Token`` header) for
+server-to-server calls. Channel webhooks verify the provider signature
+(``app.modules.conversations.gateway`` adapters, fail closed without a
+secret); the webhook worker and the dashboard simulator run agent turns
+in-process and never call these endpoints over HTTP.
 """
 
 from __future__ import annotations
 
+import hmac
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
@@ -189,10 +200,89 @@ async def clinic_tools() -> dict:
 
     return {"tools": list(CLINIC_TOOLS)}
 
+@dataclass
+class AgentCaller:
+    """Who may drive the agent over HTTP.
+
+    * Staff (``is_service=False``): a signed-in dashboard user;
+      ``tenant_id`` is the token's tenant and is authoritative.
+    * Service (``is_service=True``): a server-to-server caller holding
+      ``AGENT_SERVICE_TOKEN``; ``tenant_id`` is None and the tenant
+      comes from the request body (the service is trusted to name it).
+    """
+
+    tenant_id: uuid.UUID | None
+    is_service: bool = False
+
+
+async def require_agent_caller(request: Request) -> AgentCaller:
+    """Auth for ``POST /agent/clinic/chat`` and ``/agent/clinic/handback``.
+
+    A Bearer staff token wins when present — an invalid one is a 401,
+    never a silent fall-through to the service token. Otherwise a valid
+    ``X-Agent-Service-Token`` (``AGENT_SERVICE_TOKEN`` env, constant-time
+    compare, fail closed when unset) admits a service caller. Anything
+    else is 401. Webhook-originated turns never reach this endpoint (the
+    webhook worker runs the turn in-process) and the dashboard simulator
+    uses ``POST /api/agent/simulate`` with its own Bearer auth, so no
+    legitimate in-repo caller needs the unauthenticated path.
+    """
+    from app.modules.identity.deps import authenticate_staff
+
+    auth_header = request.headers.get("authorization") or ""
+    if auth_header.lower().startswith("bearer "):
+        async with SessionLocal() as session:
+            _user, tenant_id, _role = await authenticate_staff(request, session)
+        return AgentCaller(tenant_id=tenant_id, is_service=False)
+    service_token = request.headers.get("x-agent-service-token") or ""
+    if service_token:
+        expected = get_settings().agent_service_token
+        if not expected or not hmac.compare_digest(
+            service_token.encode(), expected.encode()
+        ):
+            raise HTTPException(status_code=401, detail="invalid service token")
+        return AgentCaller(tenant_id=None, is_service=True)
+    raise HTTPException(
+        status_code=401, detail="missing bearer token or service token"
+    )
+
+
+def _agent_tenant_id(
+    caller: AgentCaller,
+    body_tenant_id: str | None,
+    header_tenant_id: str | None,
+) -> uuid.UUID:
+    """The tenant an agent call runs under.
+
+    Staff: the token tenant is authoritative — a body/header tenant that
+    disagrees is a cross-tenant attempt (403). Service: the caller names
+    the tenant (body, then header, then the default).
+    """
+    if caller.is_service:
+        raw = body_tenant_id or header_tenant_id or get_settings().default_tenant_id
+        try:
+            return uuid.UUID(raw)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="invalid tenant_id")
+    requested = body_tenant_id or header_tenant_id
+    if requested is not None:
+        try:
+            requested_id = uuid.UUID(requested)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="invalid tenant_id")
+        if requested_id != caller.tenant_id:
+            raise HTTPException(
+                status_code=403,
+                detail="tenant mismatch: the token tenant is authoritative",
+            )
+    assert caller.tenant_id is not None
+    return caller.tenant_id
+
 
 @app.post("/agent/clinic/chat", response_model=ChatResponse)
 async def clinic_chat(
     body: ChatRequest,
+    caller: AgentCaller = Depends(require_agent_caller),
     x_tenant_id: str | None = Header(default=None),
 ) -> ChatResponse:
     """Run one clinic-agent turn for a patient message."""
@@ -203,7 +293,7 @@ async def clinic_chat(
     from app.modules.customers.service import CustomerService
     from sqlalchemy import select
 
-    tenant_id = uuid.UUID(body.tenant_id or x_tenant_id or get_settings().default_tenant_id)
+    tenant_id = _agent_tenant_id(caller, body.tenant_id, x_tenant_id)
     conversation_id = uuid.UUID(body.conversation_id) if body.conversation_id else uuid.uuid4()
 
     async with SessionLocal() as session:
@@ -349,6 +439,7 @@ class HandbackRequest(BaseModel):
 @app.post("/agent/clinic/handback")
 async def clinic_handback(
     body: HandbackRequest,
+    caller: AgentCaller = Depends(require_agent_caller),
     x_tenant_id: str | None = Header(default=None),
 ) -> dict:
     """Hand a waiting_human thread back to the agent (report §10 item 5).
@@ -362,7 +453,7 @@ async def clinic_handback(
     from app.modules.ai.handover import Handover
     from app.modules.conversations.service import ConversationService
 
-    tenant_id = uuid.UUID(body.tenant_id or x_tenant_id or get_settings().default_tenant_id)
+    tenant_id = _agent_tenant_id(caller, body.tenant_id, x_tenant_id)
     conversation_id = uuid.UUID(body.conversation_id)
     async with SessionLocal() as session:
         conversation = await ConversationService.get(session, tenant_id, conversation_id)

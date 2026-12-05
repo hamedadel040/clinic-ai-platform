@@ -529,6 +529,7 @@ class TestHandbackEndpoint(unittest.TestCase):
         from fastapi.testclient import TestClient
 
         import app.main
+        from app.core.config import settings as _settings
         from app.core.db import SessionLocal, init_db
         from app.modules.identity.models import Tenant
 
@@ -536,6 +537,11 @@ class TestHandbackEndpoint(unittest.TestCase):
         cls.client = TestClient(cls.app)
         asyncio.run(init_db())
         cls.tenant_id = uuid.uuid4()
+        # Audit §3c: the agent endpoints need a staff Bearer token or the
+        # shared service token — this test uses the latter.
+        cls._prev_service_token = _settings.agent_service_token
+        _settings.agent_service_token = "handback-test-service-token"
+        cls._svc = {"X-Agent-Service-Token": "handback-test-service-token"}
 
         async def _seed():
             async with SessionLocal() as session:
@@ -545,6 +551,12 @@ class TestHandbackEndpoint(unittest.TestCase):
                 await session.commit()
 
         asyncio.run(_seed())
+
+    @classmethod
+    def tearDownClass(cls):
+        from app.core.config import settings as _settings
+
+        _settings.agent_service_token = cls._prev_service_token
 
     def test_awaiting_human_then_handback(self):
         from app.modules.ai.agents.clinic.models import Clinic
@@ -592,6 +604,7 @@ class TestHandbackEndpoint(unittest.TestCase):
         # The agent stays quiet while the thread is waiting_human.
         response = self.client.post(
             "/agent/clinic/chat",
+            headers=self._svc,
             json={
                 "tenant_id": str(self.tenant_id),
                 "conversation_id": conversation_id,
@@ -605,6 +618,7 @@ class TestHandbackEndpoint(unittest.TestCase):
         # Handback returns the thread to the agent.
         response = self.client.post(
             "/agent/clinic/handback",
+            headers=self._svc,
             json={
                 "tenant_id": str(self.tenant_id),
                 "conversation_id": conversation_id,
@@ -615,6 +629,7 @@ class TestHandbackEndpoint(unittest.TestCase):
         # After handback the agent runs again (503 here: no LLM in tests).
         response = self.client.post(
             "/agent/clinic/chat",
+            headers=self._svc,
             json={
                 "tenant_id": str(self.tenant_id),
                 "conversation_id": conversation_id,
