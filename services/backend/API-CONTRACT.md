@@ -263,6 +263,18 @@ preferred_time}`. Status rules (P0-1): `no_show` goes through
 freed slot to the first waiting waitlist entry (creates a
 `waitlist_offer` job) and cancels the appointment's pending reminder
 jobs; every change writes an audit row (`appointment.<status>`).
+A time/doctor change validates with the ONE shared rulebook
+(`app.modules.ai.agents.clinic.booking_validation`, audit §3e) — the
+same rules as the agent, the manual booking path and the reschedule
+endpoint: a past time is **422**; a time outside the doctor's (or, for
+a doctor-less move, the clinic's) working hours or overlapping another
+confirmed or requested appointment for the same doctor is **409**
+(`slot already booked`); moving a cancelled / completed / no_show
+appointment is **409**. A doctor change alone revalidates the existing
+slot under the new doctor. Times are stored as UTC datetimes; a move
+of a confirmed appointment cancels its old pending reminder /
+confirmation jobs, arms fresh ones for the new time, and writes an
+audit row (`appointment.updated`).
 
 ### `POST /api/appointments/{id}/cancel` — Bearer, manager+
 Shorthand for `PATCH … {status: "cancelled"}`.
@@ -791,10 +803,12 @@ this very pass is delivered by the outbound drain that follows it.
   callbacks (`apply_status_updates`, monotonic — a late `sent` never
   regresses `read`).
 - **Activation**: set the env vars (see §Migrations — Config) and
-  schedule `POST /api/jobs/run` every 5–10 min — GitHub Actions
-  (`docs/whatsapp-cron.yml`, copy to `.github/workflows/`, repo
-  secrets `BACKEND_URL` + `JOBS_RUN_SECRET`), cron-job.org
-  (`scripts/whatsapp-cron.sh`), or a Railway Cron service
+  schedule `POST /api/jobs/run` every 5–10 min — LIVE since 2026-12-05
+  as the Railway Cron service `jobs-cron` (every 5 min, `*/5 * * * *`,
+  curls the endpoint with `JOBS_RUN_SECRET`). Alternatives, if it is
+  ever removed: GitHub Actions (`docs/whatsapp-cron.yml`, copy to
+  `.github/workflows/`, repo secrets `BACKEND_URL` + `JOBS_RUN_SECRET`),
+  cron-job.org (`scripts/whatsapp-cron.sh`), or a Railway Cron service
   (`scripts/run_worker.py`). No credentials are needed to test:
   `tests/test_whatsapp_worker.py` runs 16 tests against a local
   fake Graph server.
