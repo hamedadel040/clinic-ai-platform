@@ -233,8 +233,13 @@ class TestRunnerMemoryAndStyle(unittest.IsolatedAsyncioTestCase):
             ],
         )
         roles = [m["role"] for m in client.messages_seen]
-        self.assertEqual(roles[-3:], ["user", "assistant", "user"])
-        self.assertEqual(client.messages_seen[-3]["content"], "عايز فينير")
+        # History still rides before the current message; the tail is
+        # the current user message plus the prefetch's fabricated tool
+        # round (assistant call + tool result) for "بكام الفينير؟".
+        self.assertEqual(roles[-3:], ["user", "assistant", "tool"])
+        self.assertEqual(client.messages_seen[-3]["content"], "بكام الفينير؟")
+        self.assertEqual(client.messages_seen[-5]["content"], "عايز فينير")
+        self.assertEqual(client.messages_seen[-4]["content"], "تمام")
         self.assertEqual(result.content, "الفينير متاح عندنا")
 
     async def test_egyptian_dialect_and_greeting_from_clinic(self):

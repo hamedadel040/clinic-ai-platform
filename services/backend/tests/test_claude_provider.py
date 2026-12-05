@@ -164,7 +164,9 @@ class TestAnthropicTranslation(unittest.TestCase):
         )
 
     def test_runner_tool_call_arguments_string_is_parsed(self):
-        # The runner re-sends assistant tool calls with arguments "{}".
+        # The translation tolerates an arguments "{}" string (the runner
+        # itself now re-sends the real arguments — this pins the parser,
+        # not the runner).
         messages = [
             {
                 "role": "assistant",

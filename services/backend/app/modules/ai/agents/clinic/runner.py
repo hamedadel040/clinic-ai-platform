@@ -37,9 +37,11 @@ from app.modules.ai.agents.clinic.grounding import (
 from app.modules.ai.agents.clinic.ledger import facts_from_tool_calls
 from app.modules.ai.agents.clinic.llm import ModelClient, default_model_client
 from app.modules.ai.agents.clinic.models import Clinic
+from app.modules.ai.agents.clinic.prefetch import run_prefetch
 from app.modules.ai.agents.clinic.prompts import StyleDirective, compose_system_prompt
 from app.modules.ai.agents.clinic.tools import specs as tool_specs
 from app.modules.ai.agents.clinic.tools._shared import ToolContext
+from app.core.errors import DomainError
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +67,8 @@ class AgentRunResult:
     # ``model_calls`` is one entry per ``client.complete()`` call
     # (round, kind, seconds, attempts, retry_wait_s, tokens), ``tools``
     # is one entry per tool dispatch (name, seconds), ``regen_s`` /
-    # ``reask_s`` are the grounded-regen and empty-reply re-ask calls.
+    # ``reask_s`` are the grounded-regen and empty-reply re-ask calls,
+    # ``prefetch_s`` is the deterministic pre-fetch before round 1.
     timings: dict = field(default_factory=dict)
 
 
@@ -94,6 +97,10 @@ class SimpleRunner:
         image_urls: list[str] | None = None,
         timeout_seconds: float = 45.0,
         history: list[dict] | None = None,
+        # The booking being collected (service/doctor/day), when the
+        # coordinator loaded one — the prefetch uses it to resolve the
+        # service and the day without re-asking the model.
+        pending_booking: dict | None = None,
     ) -> AgentRunResult:
         run_id = uuid.uuid4()
         started = time.monotonic()
@@ -163,13 +170,109 @@ class SimpleRunner:
         tool_call_timings: list[dict] = []
         regen_s = 0.0
         reask_s = 0.0
+        prefetch_s = 0.0
         round_no = 0
+
+        def _build_timings() -> dict:
+            """Timings snapshot — also attached to a model failure, so a
+            turn that dies on retries still reports what it spent."""
+            return {
+                "model_calls": model_call_timings,
+                "model_total_s": round(sum(m["seconds"] for m in model_call_timings), 3),
+                "tools": tool_call_timings,
+                "tools_total_s": round(sum(t["seconds"] for t in tool_call_timings), 3),
+                "regen_s": regen_s,
+                "reask_s": reask_s,
+                "prefetch_s": prefetch_s,
+                "runner_total_s": round(time.monotonic() - started, 3),
+            }
+
+        def _attach_timings(exc: Exception) -> None:
+            """Carry the partial timings on a model failure (read by the
+            coordinator, which reports them instead of losing the whole
+            turn's breakdown to the exception)."""
+            exc.runner_timings = _build_timings()  # type: ignore[attr-defined]
+
         # Identical tool calls in one turn: the model sometimes re-asks
         # for a result it already has (a second search for the same
         # service). Re-dispatching is wasted work and, worse, a second
         # booking-shaped call could double-apply a side effect — serve
         # the cached outcome instead.
         tool_cache: dict[str, dict] = {}
+
+        # Deterministic pre-fetch (see prefetch.py): the lookups this
+        # turn would need anyway — service search, and free slots for a
+        # booking — run with the REAL tools before the first model call,
+        # so the model answers (or proposes) in one round instead of
+        # searching first. The outcomes ride the transcript as genuine
+        # tool calls with genuine results, and are recorded in
+        # tool_calls_made, so grounding and the verifier see the same
+        # facts as if the model had called the tools itself. The reply
+        # is still composed live by the model — nothing here writes
+        # patient-facing text.
+        import json as _json
+
+        _prefetch_started = time.monotonic()
+        prefetched = await run_prefetch(
+            ctx,
+            user_message=user_message if isinstance(user_message, str) else "",
+            pending_booking=pending_booking,
+            clinic_timezone=clinic.timezone,
+        )
+        prefetch_s = round(time.monotonic() - _prefetch_started, 3)
+        if prefetched:
+            _prefetch_calls = []
+            _prefetch_results = []
+            for _index, _item in enumerate(prefetched):
+                _call_id = f"prefetch-{uuid.uuid4().hex[:12]}-{_index}"
+                _outcome = _item["outcome"]
+                _cache_key = _json.dumps(
+                    {"name": _item["name"], "arguments": _item["arguments"]},
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    default=str,
+                )
+                tool_cache[_cache_key] = _outcome
+                tool_call_timings.append(
+                    {
+                        "name": _item["name"],
+                        "seconds": _item.get("seconds", 0.0),
+                        "cached": False,
+                        "prefetched": True,
+                    }
+                )
+                _record = {"name": _item["name"], "status": _outcome["status"]}
+                if _outcome["status"] == "ok":
+                    _record["result"] = _outcome["result"]
+                else:
+                    _record["error"] = _outcome.get("error")
+                tool_calls_made.append(_record)
+                self._collect_shown(
+                    _item["name"], _outcome, shown_service_ids, media
+                )
+                _prefetch_calls.append(
+                    {
+                        "id": _call_id,
+                        "type": "function",
+                        "function": {
+                            "name": _item["name"],
+                            "arguments": _json.dumps(
+                                _item["arguments"], ensure_ascii=False, default=str
+                            ),
+                        },
+                    }
+                )
+                _prefetch_results.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": _call_id,
+                        "content": _tool_result_text(_outcome),
+                    }
+                )
+            messages.append(
+                {"role": "assistant", "content": "", "tool_calls": _prefetch_calls}
+            )
+            messages.extend(_prefetch_results)
 
         for _round in range(self.max_iterations):
             if _remaining_timeout() <= 0:
@@ -178,9 +281,13 @@ class SimpleRunner:
                 break
             round_no = _round + 1
             _call_started = time.monotonic()
-            response = await self.client.complete(
-                messages, tools=tool_specs.tool_schemas(), timeout=_remaining_timeout()
-            )
+            try:
+                response = await self.client.complete(
+                    messages, tools=tool_specs.tool_schemas(), timeout=_remaining_timeout()
+                )
+            except DomainError as exc:
+                _attach_timings(exc)
+                raise
             model_call_timings.append(
                 {
                     "round": round_no,
@@ -245,7 +352,18 @@ class SimpleRunner:
                     {
                         "id": call.id,
                         "type": "function",
-                        "function": {"name": call.name, "arguments": "{}"},
+                        # The REAL arguments, not "{}": the transcript is
+                        # the model's own memory of what it called, and
+                        # the gateway's Claude translation turns these
+                        # into the tool_use inputs it reasons from. An
+                        # empty-arguments echo made the model re-ask for
+                        # results it already had.
+                        "function": {
+                            "name": call.name,
+                            "arguments": _json.dumps(
+                                call.arguments, ensure_ascii=False, default=str
+                            ),
+                        },
                     }
                 )
                 tool_messages.append(
@@ -263,9 +381,13 @@ class SimpleRunner:
             # if the budget allows.
             if _remaining_timeout() > 0:
                 _call_started = time.monotonic()
-                response = await self.client.complete(
-                    messages, tools=None, timeout=_remaining_timeout()
-                )
+                try:
+                    response = await self.client.complete(
+                        messages, tools=None, timeout=_remaining_timeout()
+                    )
+                except DomainError as exc:
+                    _attach_timings(exc)
+                    raise
                 model_call_timings.append(
                     {
                         "round": round_no + 1,
@@ -292,9 +414,13 @@ class SimpleRunner:
                 }
             )
             _call_started = time.monotonic()
-            response = await self.client.complete(
-                messages, tools=None, timeout=_remaining_timeout()
-            )
+            try:
+                response = await self.client.complete(
+                    messages, tools=None, timeout=_remaining_timeout()
+                )
+            except DomainError as exc:
+                _attach_timings(exc)
+                raise
             reask_s = round(time.monotonic() - _call_started, 3)
             model_call_timings.append(
                 {
@@ -330,9 +456,13 @@ class SimpleRunner:
                 logger.info("clinic.grounding_regen reason=%s", reason)
                 messages.append({"role": "user", "content": CORRECTION_INSTRUCTION})
                 _call_started = time.monotonic()
-                regen = await self.client.complete(
-                    messages, tools=None, timeout=_remaining_timeout()
-                )
+                try:
+                    regen = await self.client.complete(
+                        messages, tools=None, timeout=_remaining_timeout()
+                    )
+                except DomainError as exc:
+                    _attach_timings(exc)
+                    raise
                 regen_s = round(time.monotonic() - _call_started, 3)
                 model_call_timings.append(
                     {
@@ -359,15 +489,7 @@ class SimpleRunner:
             tokens_out=tokens_out,
             run_id=run_id,
             handover_reason=handover_reason,
-            timings={
-                "model_calls": model_call_timings,
-                "model_total_s": round(sum(m["seconds"] for m in model_call_timings), 3),
-                "tools": tool_call_timings,
-                "tools_total_s": round(sum(t["seconds"] for t in tool_call_timings), 3),
-                "regen_s": regen_s,
-                "reask_s": reask_s,
-                "runner_total_s": round(time.monotonic() - started, 3),
-            },
+            timings=_build_timings(),
         )
 
     @staticmethod

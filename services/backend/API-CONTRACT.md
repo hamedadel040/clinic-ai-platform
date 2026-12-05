@@ -321,6 +321,44 @@ faq?: [{q, a}]}` (`faq` replaces the FAQ knowledge items).
 clears back to the platform default; an unknown id is **422**.
 Response: the updated config (same shape as `GET`).
 
+### `POST /agent/clinic/chat` — agent turn (no auth in dev)
+`{tenant_id?, patient_phone, patient_name?, channel?, text?,
+content_type?, attachments?, transcript?, image_urls?}`. Runs one
+clinic-agent turn and persists the exchange. Response
+`{reply, media, grounding, blocked_reason, handed_over,
+handover_reason, handover_packet, state_version, tool_calls:
+[{name, status}], tokens_in, tokens_out, timings}`.
+
+`timings` is a per-stage breakdown (seconds, wall clock):
+`total_s` plus `client_resolve_s`, `clinic_load_s`, `state_load_s`,
+`medical_gate_s`, `draft_s`, `context_load_s`, `runner_s`,
+`grounding_s`, `verifier_s`, `state_patch_s`, `handover_packet_s`,
+`endpoint_s` (persistence around the turn), `model` (the model id
+that served this turn), and a nested `runner` object — one entry per
+model call (`round`, `kind`: `tool_loop` / `final_after_rounds` /
+`reask_empty` / `grounding_regen`, `seconds`, `attempts`,
+`retry_wait_s`, `retry_statuses`, `tokens_in`, `tokens_out`) and one
+per tool dispatch (`name`, `seconds`, `cached`, `prefetched`).
+`prefetch_s` is the deterministic pre-fetch (below) inside `runner`.
+
+Latency shape (2026-12-05): before its first model call the runner
+pre-fetches the lookups the turn would need anyway — a service search
+for a service the patient named (or the booking being collected), plus
+free slots for a booking day — with the real tools, injected into the
+transcript as genuine tool calls. A price question is therefore
+usually 1 model call, a booking proposal 2. The reply itself is
+always composed live by the model; the pre-fetch never writes
+patient-facing text. Model-call retries are bounded by the turn's
+remaining budget (a 429's `Retry-After` is honored only up to what
+the turn has left), and a model call's partial timings survive a
+failure in `timings.runner`, so a `model_error` turn still reports
+what it spent.
+
+`blocked_reason: "empty_reply"` (the model returned nothing even
+after its one re-ask) hands the thread to a human
+(`handover_reason: "policy"`, `handed_over: true`) with no reply —
+no canned line is ever sent in place of a model reply.
+
 ## Models — Claude (per-clinic model choice)
 
 The agent runs on the platform default model (``LLM_MODEL`` env,

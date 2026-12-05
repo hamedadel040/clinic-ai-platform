@@ -17,7 +17,11 @@ deltas):
 * The runner sees the thread's history (``history.py``), the booking
   being collected (``pending_booking``), the appointment in focus
   (``last_appointment_id``) and one digit-free line about the patient —
-  the agent remembers across turns instead of re-asking.
+  the agent remembers across turns instead of re-asking. Before its
+  first model call it also runs the deterministic pre-fetch
+  (``prefetch.py``): the service search — and free slots for a booking
+  — the turn would need anyway, so the model answers in one round
+  instead of searching first.
 * The clinic's dialect / response language / greeting feed the prompt
   when the caller doesn't supply a style directive.
 * State patch vocabulary is ``shown_services`` / ``sent_media``
@@ -535,7 +539,33 @@ async def run_clinic_turn(
 
         client = await model_client_for_tenant(session, params.tenant_id)
     _timings["client_resolve_s"] = round(time.monotonic() - _t0, 3)
+    # Which model served this turn (the clinic's own choice, else the
+    # platform default) — latency numbers are meaningless without it.
+    _timings["model"] = getattr(client, "model", None) or None
     _runner = runner or SimpleRunner(client=client)
+
+    # The runner's HTTP client is owned by this turn when the turn
+    # resolved it itself (production path): close its pooled connection
+    # when the turn is done, in every exit path that used it. An
+    # injected runner or client belongs to its caller and is left alone.
+    _owned_client = model_client is None and runner is None
+
+    async def _close_owned_client() -> None:
+        """Close the turn-owned model client's pooled HTTP connection.
+
+        No-op when the client was injected (not ours) or never posted
+        (no pooled client was created). Best-effort: a close failure
+        must not fail the turn.
+        """
+        if not _owned_client:
+            return
+        _close = getattr(client, "aclose", None)
+        if _close is None:
+            return
+        try:
+            await _close()
+        except Exception:  # noqa: BLE001 — close is best-effort
+            pass
 
     turn = build_turn(
         body=params.body,
@@ -662,6 +692,7 @@ async def run_clinic_turn(
                 key,
                 classified_kind.value,
             )
+            await _close_owned_client()
             return _out(
                 reply=await _outside_hours_reply(SENSITIVE_IMAGE_ACK, "policy"),
                 handover_reason="policy",
@@ -676,6 +707,7 @@ async def run_clinic_turn(
                 "clinic.image_handover_medical storage_key=%s",
                 key,
             )
+            await _close_owned_client()
             return _out(
                 reply=await _outside_hours_reply(CLINICAL_PHOTO_ACK, "medical"),
                 handover_reason="medical",
@@ -835,6 +867,7 @@ async def run_clinic_turn(
             image_urls=image_urls_for_model or None,
             timeout_seconds=deadline_seconds,
             history=history or None,
+            pending_booking=state.pending_booking if state else None,
         )
     except ModelNotConfigured:
         _timings["runner_s"] = round(time.monotonic() - _t0, 3)
@@ -854,11 +887,19 @@ async def run_clinic_turn(
         # grounding never trips on it.
         logger.warning("clinic.turn_model_error error=%s", exc)
         _timings["runner_s"] = round(time.monotonic() - _t0, 3)
+        # The runner attaches its partial timings to the failure, so a
+        # turn that dies on retries still reports what it spent (live
+        # runs used to lose the whole breakdown to the exception).
+        _partial = getattr(exc, "runner_timings", None)
+        if _partial:
+            _timings["runner"] = _partial
         return _out(
             reply="حصلت مشكلة مؤقتة في الاتصال ومقدرتش أكمل ردّي دلوقتي — جرّب تبعت رسالتك تاني بعد شوية.",
             state_version=state_version,
             blocked_reason="model_error",
         )
+    finally:
+        await _close_owned_client()
 
     _timings["runner_s"] = round(time.monotonic() - _t0, 3)
     _timings["runner"] = result.timings
@@ -988,6 +1029,15 @@ async def run_clinic_turn(
         handover_note = blocked_reason
     elif blocked_reason == "guardrail:medical_advice":
         handover_reason = "medical"
+        handover_note = blocked_reason
+    elif blocked_reason == "empty_reply":
+        # The model failed to produce any reply (its one re-ask came
+        # back empty, or the turn budget ran out first): hand the
+        # thread to a human instead of leaving the patient unanswered.
+        # No canned line is ever sent in its place — every reply the
+        # patient sees is computed live by the model, and a failed
+        # model means a human takes over.
+        handover_reason = "policy"
         handover_note = blocked_reason
     elif result.handover_reason is not None:
         # The model itself escalated (the tool already recorded the

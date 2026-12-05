@@ -86,16 +86,22 @@ class TestLatencyTimings(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(timings["total_s"], 0.0)
         self.assertIn("runner", timings)
         model_calls = timings["runner"]["model_calls"]
-        # One tool round + one draft round.
+        # One tool round + one draft round (the prefetch adds no model call).
         self.assertEqual(len(model_calls), 2)
         for call in model_calls:
             self.assertGreaterEqual(call["seconds"], 0.0)
             self.assertEqual(call["attempts"], 1)
             self.assertEqual(call["retry_wait_s"], 0.0)
-        # One tool dispatch (search_services), timed.
-        self.assertEqual(len(timings["runner"]["tools"]), 1)
+        # Two tool entries: the prefetched search (real dispatch, before
+        # round 1) and the model's own search for the same query, served
+        # from the prefetch-seeded cache instead of re-dispatching.
+        self.assertEqual(len(timings["runner"]["tools"]), 2)
         self.assertEqual(timings["runner"]["tools"][0]["name"], "search_services")
+        self.assertTrue(timings["runner"]["tools"][0]["prefetched"])
         self.assertGreaterEqual(timings["runner"]["tools"][0]["seconds"], 0.0)
+        self.assertTrue(timings["runner"]["tools"][1]["cached"])
+        self.assertIn("prefetch_s", timings["runner"])
+        self.assertGreaterEqual(timings["runner"]["prefetch_s"], 0.0)
         # Model dominates the runner; stages sum below the total.
         self.assertGreaterEqual(
             timings["total_s"], timings["runner"]["model_total_s"]
