@@ -61,7 +61,7 @@ function DashboardPage() {
         actions={
           <>
             <Link
-              to="/simulator"
+              to="/assistant"
               className="inline-flex items-center gap-2 rounded-full bg-brand px-4 py-2 text-[15px] text-primary-foreground"
             >
               {t("dash.try_chat")}

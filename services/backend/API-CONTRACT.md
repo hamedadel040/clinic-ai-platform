@@ -78,6 +78,7 @@ under `/api`. Base URL (production): `https://backend-production-b97c4a17.up.rai
 | `sendStaffReply` | `POST /api/conversations/{id}/messages` |
 | `setBotPaused` | `POST /api/conversations/{id}/bot-paused` |
 | `simulateMessage` | `POST /api/agent/simulate` |
+| (new) Clinic Assistant chat | `POST /api/assistant/chat` (read-only, stateless; §Agent) |
 | agent settings pages (incl. model choice) | `GET`/`PATCH /api/agent/config` (model: verified ids only, null = platform default) |
 | `getReports` | `GET /api/reports` |
 | `getPlatformStats` | `GET /api/reports/platform` (admin) |
@@ -87,7 +88,7 @@ under `/api`. Base URL (production): `https://backend-production-b97c4a17.up.rai
 | `seedDemoConversation` | **not ported** — demo seeding has no place in the production API |
 | `Patient` reads (registry `recall_sweep`) | `GET /api/patients`, `GET /api/patients/{id}`, `POST /api/patients` |
 | `WaitlistEntry` (registry `waitlist`) | `GET`/`POST /api/waitlist`, `PATCH /api/waitlist/{id}` |
-| `LlmUsage` (orchestrator budget) | `GET /api/llm-usage`, recorded by `/api/agent/simulate` + WhatsApp fan-out |
+| `LlmUsage` (orchestrator budget) | `GET /api/llm-usage`, recorded by `/api/agent/simulate` + `/api/assistant/chat` (`purpose="assistant"`) + WhatsApp fan-out |
 | `WebhookEvent` (platform page) | `GET /api/webhook-events` |
 | services/doctors (embedded on Clinic) | `GET`/`POST /api/clinics/{id}/services|doctors`, `PATCH`/`DELETE /api/services/{id}`, `/api/doctors/{id}` |
 | desktop delta sync | `GET /api/sync/delta?since=` (+ `?since=` on the lists above) — see §Desktop sync |
@@ -731,6 +732,64 @@ handoff_reason, grounding, toolCalls: [{name, status}], tokens_in,
 tokens_out, messages: [<Message>…]}`. Token usage is recorded in
 `llm_usage` (estimated cost, §Reports).
 
+### `POST /api/assistant/chat` — Bearer (Clinic Assistant)
+`{text (1..4000), history? [{role: "user"|"assistant", content}] (≤8), clinic_id?}`.
+The staff-facing Clinic Assistant (مساعد العيادة): answers the
+clinic's own staff from the clinic's own records. It is SEPARATE
+from the patient agent (Noor) and shares none of its prompts, tools,
+or behavior — it only imports the patient agent's proven machinery
+(`model_client_for_tenant`, grounding, `classify_medical`, the shared
+date/time formatters and Arabic folding). **V1 is read-only**: it
+answers questions; it does not book, cancel, reschedule, send
+messages, or change settings. Any staff role (admin/owner/manager/
+reception) may use it — v1 data is operational-only (schedules,
+contact + booking history, services/prices, inbox, booking/no-show
+counts; no clinical notes, no revenue). Role enforcement is at
+retrieval: each tool declares `allowed_roles` and dispatch refuses a
+disallowed tool before any data is read, so v2 can restrict future
+tools (finance → owner/manager only; clinical notes → doctor/owner
+only).
+
+Response: `{reply: str | null, blocked_reason: null | "model_error" |
+"grounding_failed" | "medical_refusal" | "no_llm", toolCalls:
+[{name, status}], tokens_in, tokens_out}`. History is client-held;
+the backend is stateless per turn and persists **no** assistant chat
+rows (assistant chats must not pollute the inbox `conversations`
+list). Token usage is recorded in `llm_usage` with
+`purpose="assistant"` (same pattern as the simulator's
+`purpose="simulator"`).
+
+- **Four tools only** (few broad tools, not many narrow ones):
+  `get_clinic_data` (section: profile/services/service_details/
+  doctors), `query_appointments` (today by default, or search by
+  patient/doctor/service/date/status), `get_patient` (lookup by
+  name/phone + appointment history), `get_clinic_overview` (section:
+  inbox/reports/both). A model inventing a write tool (e.g.
+  `book_appointment`) gets an error, never a booking. Results are
+  capped at 10 rows inline.
+- **Grounding**: at most 6 tool rounds; after the draft,
+  `check_grounding` (or `check_unsourced_numerals` when the run has
+  no tool facts) runs against the tool results of this turn; one
+  regen with `CORRECTION_INSTRUCTION`, then `reply: null` +
+  `blocked_reason: "grounding_failed"`. An empty model reply is
+  re-asked once, then `model_error`. 45 s turn deadline.
+- **Medical gate**: `classify_medical()` on the staff question —
+  `emergency` / `medical` → `reply: null` + `blocked_reason:
+  "medical_refusal"` with no model call; `possibly_clinical`
+  proceeds (service information is legitimate clinic data). Staff
+  questions go through `assistant/medical.py`'s
+  `classify_staff_medical()`, which neutralizes the inbox word
+  "محادثة" before delegating: the patient gate matches the emergency
+  stem "حادث" (accident) as a substring, and it sits inside
+  "محادثة" (conversation), so the raw gate would refuse every inbox
+  question as an emergency. A real accident report ("المريض عمل
+  حادث", "حصل حادث في المحادثة") still gates.
+- **No LLM configured → 503** (never a fake reply). Model failure
+  after retries → `reply: null` + `blocked_reason: "model_error"`.
+  The system prompt is Modern Standard Arabic (الفصحى): answer /
+  clarify / abstain per turn, numbers only from tool results, sources
+  named in words, no Noor persona.
+
 ## Reports
 
 ### `GET /api/reports?date=&clinic_id=` — Bearer
@@ -1260,6 +1319,25 @@ deriving `ends_at` from the service duration + double-book 409, owner
 staff management incl. the 403 guards, invitations end to end
 without a mailer + with a fake SMTP server + accept with an existing
 account + expired token).
+
+`tests/test_assistant.py` + `tests/evals/assistant_dataset.py` +
+`tests/test_assistant_evals.py` — 35 tests (Clinic Assistant,
+2026-12-05): four read-only tools (clinic data incl. service
+details found/missing, today's schedule + patient/doctor/status
+filters + day-total fallback, patient lookup by name/phone, reports
+incl. no-show counts, tenant isolation), role refusal at dispatch
+(a test-only owner/manager tool refuses reception before any read;
+all four v1 tools allow all staff roles), unknown-tool refusal
+(`book_appointment` is an error, never a booking), runner grounding
+(fabricated price → `grounding_failed` after the one regen,
+regen recovery, unsourced numeral with no tool facts, honest abstain
+with no fabricated values, empty-reply re-ask, model failure →
+`model_error`, history passthrough, read-only row counts), the staff
+medical-gate wrapper (the inbox word "محادثة" is not an accident;
+a real "حادث" still gates), endpoint auth/tenancy/503/medical
+refusal/stubbed turns over HTTP, and a 20-case golden set
+(schedule 4, price 4, patient 4, inbox 3, reports 3, ambiguity 1,
+medical 1) run against the real runner with a scripted model.
 
 `tests/test_sync_delta.py` — 23 tests (desktop offline sync,
 2026-12-05): delta full pull + `since` filtering (only changed rows,

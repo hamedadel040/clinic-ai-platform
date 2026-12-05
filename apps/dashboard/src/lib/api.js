@@ -77,7 +77,7 @@ export async function apiFetch(path, { method = "GET", body, auth = true } = {})
     // Network failure (not an HTTP error): in the desktop app, answer
     // from the offline store / outbox when the store can answer it.
     // Anything it cannot answer rethrows the original error — and the
-    // agent/simulator are never faked (desktop.js throws a clear
+    // agent/assistant are never faked (desktop.js throws a clear
     // offline error for them instead of a reply).
     if (isDesktop()) {
       const fallback = await tryDesktopFallback(method, path, body);
@@ -358,14 +358,17 @@ export const updateAgentConfig = ({ data }) =>
     body: data.patch,
   });
 
-// POST /api/agent/simulate {phone?, name?, text, clinic_id?} ->
-// {paused, conversationId, reply, handoff, handoff_reason, grounding,
-//  toolCalls: [{name, status}], tokens_in, tokens_out, messages}.
-// No LLM configured -> 503 (never a fake reply).
-export const simulateMessage = ({ data }) =>
-  apiFetch("/api/agent/simulate", {
+// POST /api/assistant/chat {text, history?, clinic_id?} ->
+// {reply, blocked_reason, toolCalls: [{name, status}], tokens_in,
+// tokens_out}. The staff-facing Clinic Assistant (read-only, answers
+// from the clinic's own records). History is client-held: the page
+// sends the last ≤8 turns. No LLM configured -> 503 (never a fake
+// reply); a failed turn answers reply: null with a blocked_reason
+// (model_error | grounding_failed | medical_refusal | no_llm).
+export const assistantChat = ({ data }) =>
+  apiFetch("/api/assistant/chat", {
     method: "POST",
-    body: { phone: data.phone, text: data.text, name: data.name, clinic_id: data.clinicId },
+    body: { text: data.text, history: data.history, clinic_id: data.clinicId },
   });
 
 // --- Settings — LLM key (contract §Settings — LLM key) ----------------------

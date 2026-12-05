@@ -143,7 +143,7 @@ needs a serverless function.
   `useMutation` + `queryClient.invalidateQueries` for writes. Read
   `window`/`document`/browser storage only in effects and handlers, never
   in render or a `useState` initializer.
-- Pages are Arabic-first (RTL); the auth pages and simulator copy are
+- Pages are Arabic-first (RTL); the auth pages and assistant copy are
   bilingual where noted. Keep user-facing strings in the page/i18n files,
   not in `src/lib/api.js`.
 - Secret scan before finishing: `grep -rniE "token|secret|api[_-]?key|password"

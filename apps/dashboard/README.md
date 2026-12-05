@@ -1,7 +1,7 @@
 # Clinic AI Dashboard — استقبال
 
 Clinic dashboard (React 19, plain JavaScript): appointments, inbox, agent
-settings, simulator, reports and the platform page for a WhatsApp AI
+settings, assistant, reports and the platform page for a WhatsApp AI
 receptionist. A static Vite SPA — all data comes from our own FastAPI
 backend, never from the browser directly.
 

@@ -120,11 +120,11 @@ function ApiKeySettings() {
                 {t("set.agent_spend_today", { spent: `$${spend.toFixed(2)}`, budget: `$${budget.toFixed(2)}` })}
               </p>
               <Link
-                to="/simulator"
+                to="/assistant"
                 className="mt-3 inline-flex items-center gap-2 rounded-full bg-brand px-4 py-2 text-[15px] font-medium text-primary-foreground"
               >
                 <FlaskConical className="h-4 w-4" />
-                {t("set.apikey_try_sim")}
+                {t("set.apikey_try_assistant")}
               </Link>
             </>
           )}

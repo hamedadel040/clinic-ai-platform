@@ -20,7 +20,7 @@ import { Route as AuthedDashboardRouteImport } from "./routes/_authed/dashboard"
 import { Route as AuthedInboxRouteImport } from "./routes/_authed/inbox";
 import { Route as AuthedReportsRouteImport } from "./routes/_authed/reports";
 import { Route as AuthedSettingsRouteImport } from "./routes/_authed/settings";
-import { Route as AuthedSimulatorRouteImport } from "./routes/_authed/simulator";
+import { Route as AuthedAssistantRouteImport } from "./routes/_authed/assistant";
 import { Route as AuthedSettingsIndexRouteImport } from "./routes/_authed/settings/index";
 import { Route as AuthedSettingsAgentRouteImport } from "./routes/_authed/settings/agent";
 import { Route as AuthedSettingsApiKeyRouteImport } from "./routes/_authed/settings/api-key";
@@ -82,9 +82,9 @@ const AuthedSettingsRoute = AuthedSettingsRouteImport.update({
   path: "/settings",
   getParentRoute: () => AuthedRoute,
 });
-const AuthedSimulatorRoute = AuthedSimulatorRouteImport.update({
-  id: "/simulator",
-  path: "/simulator",
+const AuthedAssistantRoute = AuthedAssistantRouteImport.update({
+  id: "/assistant",
+  path: "/assistant",
   getParentRoute: () => AuthedRoute,
 });
 const AuthedSettingsIndexRoute = AuthedSettingsIndexRouteImport.update({
@@ -135,7 +135,7 @@ const AuthedRouteChildren = {
   AuthedInboxRoute,
   AuthedReportsRoute,
   AuthedSettingsRoute: AuthedSettingsRouteWithChildren,
-  AuthedSimulatorRoute,
+  AuthedAssistantRoute,
 };
 
 const AuthedRouteWithChildren = AuthedRoute._addFileChildren(AuthedRouteChildren);

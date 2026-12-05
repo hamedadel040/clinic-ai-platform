@@ -12,12 +12,12 @@
 //   AppShell; renders null on the web.
 // - `DesktopOfflineNotice` — the honest offline boundary for the agent
 //   ("offline — the agent answers when you're back online", Arabic MSA)
-//   and for the simulator, which needs a connection.
+//   and for the assistant, which needs a connection.
 // - `tryDesktopFallback(method, path, body)` — used by apiFetch's
 //   network-error path only: reads come from the local SQLite store,
 //   supported writes are applied locally + queued in the outbox.
 //   Anything the store cannot answer returns `undefined` and the
-//   original error is rethrown. The AI agent / simulator is NEVER faked:
+//   original error is rethrown. The AI agent / assistant is NEVER faked:
 //   it throws a clear offline error instead.
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -70,9 +70,9 @@ const STR = {
     ar: "أنت غير متصل بالإنترنت — الوكيل الذكي يجيب عند عودة الاتصال، ولا يرسل أي رد الآن.",
     en: "You're offline — the AI agent answers when you're back online, and sends no reply now.",
   },
-  simOffline: {
-    ar: "المحاكي يحتاج إلى اتصال بالإنترنت — الوكيل الذكي لا يعمل دون اتصال، ولا يُرسَل أي رد وهمي.",
-    en: "The simulator needs an internet connection — the AI agent doesn't work offline, and no fake reply is sent.",
+  assistantOffline: {
+    ar: "المساعد يحتاج إلى اتصال بالإنترنت — لا يعمل دون اتصال، ولا يُرسَل أي رد وهمي.",
+    en: "The assistant needs an internet connection — it doesn't work offline, and no fake reply is sent.",
   },
   offlineError: {
     ar: "لا يوجد اتصال بالإنترنت — أُنجز العمل محليًا وسيُزامَن عند عودة الاتصال.",
@@ -249,14 +249,14 @@ export function DesktopStatusPill({ collapsed }) {
   );
 }
 
-// --- offline boundary notice (agent page + simulator) -----------------------
+// --- offline boundary notice (agent page + assistant) -----------------------
 
 export function DesktopOfflineNotice({ kind }) {
   const { isDesktop: desktop, online } = useDesktopOnline();
   if (!desktop || online) return null;
   return (
     <div className="rounded-2xl border border-gold/30 bg-gold-soft p-4 text-[15px] leading-7 text-gold-ink">
-      {kind === "simulator" ? s("simOffline") : s("agentOffline")}
+      {kind === "assistant" ? s("assistantOffline") : s("agentOffline")}
     </div>
   );
 }
@@ -264,7 +264,7 @@ export function DesktopOfflineNotice({ kind }) {
 // --- offline fallback for apiFetch (network errors only) --------------------
 //
 // `undefined` = "the local store cannot answer this" — api.js rethrows
-// the original error. Never returns fake agent/simulator output.
+// the original error. Never returns fake agent/assistant output.
 
 function parseQuery(path) {
   const idx = path.indexOf("?");
@@ -290,10 +290,10 @@ export async function tryDesktopFallback(method, path, body) {
   const clean = path.split("?")[0];
   const q = parseQuery(path);
 
-  // The agent / simulator need the internet (LLM). Never fake a reply:
+  // The agent / assistant need the internet (LLM). Never fake a reply:
   // surface a clear offline error instead.
-  if (clean === "/api/agent/simulate") {
-    const err = new Error(s("simOffline"));
+  if (clean === "/api/assistant/chat") {
+    const err = new Error(s("assistantOffline"));
     err.status = 0;
     throw err;
   }
