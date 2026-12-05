@@ -16,6 +16,15 @@ from app.core.config import settings as _settings
 #: they require a staff Bearer token or the shared service token now).
 _SMOKE_SERVICE_TOKEN = "smoke-test-service-token"
 
+#: AUTH_SECRET the smoke tests boot with. Since P0-1 the app refuses to
+#: boot with the shipped default secret when DEV_MODE is false, and these
+#: tests fire the startup hook (``with TestClient(...)``) — so they set a
+#: long test secret here, the same way they set the service token above.
+#: (``tests/__init__.py`` also sets one via the environment, but that
+#: only runs when the tests package itself is imported, which
+#: ``python -m unittest discover -s tests`` does not do.)
+_SMOKE_AUTH_SECRET = "test-auth-secret-for-unit-tests-32"
+
 
 class TestSmoke(unittest.TestCase):
     @classmethod
@@ -25,11 +34,14 @@ class TestSmoke(unittest.TestCase):
         cls.app = app.main.app
         cls._prev_service_token = _settings.agent_service_token
         _settings.agent_service_token = _SMOKE_SERVICE_TOKEN
+        cls._prev_auth_secret = _settings.auth_secret
+        _settings.auth_secret = _SMOKE_AUTH_SECRET
         cls._svc = {"X-Agent-Service-Token": _SMOKE_SERVICE_TOKEN}
 
     @classmethod
     def tearDownClass(cls):
         _settings.agent_service_token = cls._prev_service_token
+        _settings.auth_secret = cls._prev_auth_secret
 
     def test_health(self):
         with TestClient(self.app) as client:
