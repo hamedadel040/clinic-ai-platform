@@ -12,6 +12,13 @@ from __future__ import annotations
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+#: The placeholder ``auth_secret`` shipped in code. It must never sign
+#: anything outside local dev — see :func:`validate_auth_secret`.
+DEFAULT_AUTH_SECRET = "dev-only-change-me"
+#: Minimum length for ``auth_secret`` outside local dev (256-bit entropy
+#: when generated randomly; short strings are refused outright).
+MIN_AUTH_SECRET_LENGTH = 32
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
@@ -27,8 +34,11 @@ class Settings(BaseSettings):
     # or unreadable file fails startup instead of connecting unverified.
     database_ssl_ca_file: str = ""
     # HMAC secret for the dev auth tokens (stream + webchat visitor tokens).
-    # MUST be set to a long random value outside local dev.
-    auth_secret: str = "dev-only-change-me"
+    # It ALSO signs file URLs and derives per-clinic LLM keys, so a weak
+    # value compromises all three. MUST be a long random value outside
+    # local dev: startup refuses to boot otherwise (see
+    # ``validate_auth_secret``).
+    auth_secret: str = DEFAULT_AUTH_SECRET
     # Dev mode enables the /auth/dev-token helper. Never True in production.
     dev_mode: bool = False
     # Shared secret protecting POST /api/jobs/run (the external cron entry
@@ -145,3 +155,42 @@ settings = Settings()
 def get_settings() -> Settings:
     """Return the process-wide settings object."""
     return settings
+
+
+def validate_auth_secret(cfg: Settings | None = None) -> None:
+    """Fail closed on a weak ``auth_secret`` outside local dev.
+
+    ``auth_secret`` signs session tokens (``app.core.security``), signed
+    file URLs (``app.core.storage``) and derives per-clinic LLM keys
+    (``app.modules.ai.agents.clinic.llm_keys``) — a known or short value
+    breaks all three at once. When ``dev_mode`` is False the secret must
+    be set, must not be the shipped placeholder and must be at least
+    :data:`MIN_AUTH_SECRET_LENGTH` characters; otherwise startup refuses
+    to boot with a ``RuntimeError`` naming the fix. Local dev
+    (``dev_mode=True``) still allows the placeholder so a fresh checkout
+    boots without any setup.
+    """
+    cfg = cfg if cfg is not None else get_settings()
+    if cfg.dev_mode:
+        return
+    secret = cfg.auth_secret or ""
+    if not secret:
+        raise RuntimeError(
+            "AUTH_SECRET is empty but DEV_MODE is false: set AUTH_SECRET to a "
+            f"long random value (at least {MIN_AUTH_SECRET_LENGTH} characters) "
+            "before starting the backend."
+        )
+    if secret == DEFAULT_AUTH_SECRET:
+        raise RuntimeError(
+            "AUTH_SECRET still has the shipped default value "
+            f"({DEFAULT_AUTH_SECRET!r}) but DEV_MODE is false: set AUTH_SECRET "
+            f"to a long random value (at least {MIN_AUTH_SECRET_LENGTH} "
+            "characters) before starting the backend."
+        )
+    if len(secret) < MIN_AUTH_SECRET_LENGTH:
+        raise RuntimeError(
+            "AUTH_SECRET is too short "
+            f"({len(secret)} characters, need at least {MIN_AUTH_SECRET_LENGTH}) "
+            "but DEV_MODE is false: set AUTH_SECRET to a long random value "
+            "before starting the backend."
+        )
