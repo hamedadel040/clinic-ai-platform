@@ -146,12 +146,20 @@ class MessagingPolicyService:
             )
 
         anchor = getattr(conversation, "last_customer_message_at", None)
+        # SQLite returns naive datetimes (Postgres returns aware); the
+        # assembly always writes UTC, so a naive anchor IS UTC. Without
+        # this, `now < expires` raises TypeError on SQLite for every
+        # outbound send on a conversation that has an anchor.
+        if anchor is not None and anchor.tzinfo is None:
+            anchor = anchor.replace(tzinfo=UTC)
         window_hours = policy.window_hours
         expires = anchor + timedelta(hours=window_hours) if anchor is not None else None
         # Meta (28 Sep 2026): a conversation opened from a Click-to-Messenger / Click-to-Direct ad
         # keeps the standard window open for 7 days from the ad message, for a bot as well as a
         # person. It never shortens the ordinary window: the later of the two wins.
         ad_started = ad_window_started_at(getattr(conversation, "messaging_policy_state", None))
+        if ad_started is not None and ad_started.tzinfo is None:
+            ad_started = ad_started.replace(tzinfo=UTC)
         ad_expires = (
             ad_started + timedelta(hours=policy.ad_window_hours)
             if ad_started is not None and policy.ad_window_hours is not None

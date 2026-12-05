@@ -20,18 +20,22 @@ facts, the model only repeats them:
 
 from __future__ import annotations
 
+import hashlib
+import struct
 import uuid
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from pydantic import Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.core.errors import DomainError, NotFoundError
 from app.modules.ai.agents.clinic.models import (
     Appointment,
     ClinicService,
     Doctor,
+    Patient,
     WaitlistEntry,
 )
 from app.modules.ai.agents.clinic.tools._shared import (
@@ -146,6 +150,84 @@ async def _busy_intervals(
 
 def _slot_free(starts: datetime, ends: datetime, busy: list[tuple[datetime, datetime]]) -> bool:
     return all(not (starts < busy_end and ends > busy_start) for busy_start, busy_end in busy)
+
+
+async def _acquire_slot_lock(
+    ctx: ToolContext, *, doctor_id: uuid.UUID, day: date
+) -> None:
+    """Serialize concurrent bookings for one doctor+day (Postgres only).
+
+    The availability check and the insert are two statements: without a
+    lock, two turns can both see a slot free and both book it. The lock
+    is transaction-scoped (`pg_advisory_xact_lock`) — it serializes
+    every book/reschedule for this doctor+day inside the turn's
+    transaction, and releases on commit/rollback. On SQLite (tests) the
+    function does not exist — the attempt is swallowed and the partial
+    unique index on appointments is the backstop instead.
+    """
+    from sqlalchemy import text
+
+    key = struct.unpack(
+        ">q",
+        hashlib.sha256(f"{ctx.tenant_id}:{ctx.clinic.id}:{doctor_id}:{day}".encode()).digest()[:8],
+    )[0]
+    try:
+        await ctx.session.execute(
+            text("SELECT pg_advisory_xact_lock(:key)").bindparams(key=key)
+        )
+    except Exception:  # noqa: BLE001 — lock is best-effort (SQLite has no such function)
+        return
+
+
+def _slot_within_hours(
+    ctx: ToolContext, *, doctor: Doctor, starts: datetime, ends: datetime
+) -> bool:
+    """True when [starts, ends] sits inside the doctor's working hours.
+
+    A model that invents a time must not book outside hours or on a day
+    off: slot generation respects hours, but a direct book call does
+    not — this is the check that closes that hole. Times are compared in
+    the CLINIC's timezone: `starts` may arrive as UTC (the model quotes
+    ISO datetimes), while working hours are clinic-local.
+    """
+    try:
+        tz = ZoneInfo(ctx.clinic.timezone or "Asia/Riyadh")
+    except Exception:  # noqa: BLE001 — a bad tz string degrades to Riyadh
+        tz = ZoneInfo("Asia/Riyadh")
+    local_start = starts.astimezone(tz)
+    local_end = ends.astimezone(tz)
+    if local_start.date().isoformat() in (doctor.days_off or []):
+        return False
+    hours = _hours_for_day(doctor.working_hours or [], local_start.date()) or _hours_for_day(
+        ctx.clinic.working_hours or [], local_start.date()
+    )
+    if hours is None:
+        return False
+    open_at, close_at = hours
+    return local_start.time() >= open_at and local_end.time() <= close_at
+
+
+async def _upsert_patient(ctx: ToolContext, patient_name: str | None) -> None:
+    """Ensure the Patient row exists (and carries the name we know)."""
+    row = (
+        await ctx.session.execute(
+            select(Patient).where(
+                Patient.tenant_id == ctx.tenant_id,
+                Patient.phone == ctx.patient_phone,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        ctx.session.add(
+            Patient(
+                tenant_id=ctx.tenant_id,
+                clinic_id=ctx.clinic.id,
+                phone=ctx.patient_phone,
+                name=patient_name,
+            )
+        )
+    elif patient_name and row.name != patient_name:
+        row.name = patient_name
 
 
 async def _free_slots_for_day(
@@ -284,6 +366,22 @@ async def _get_free_slots(
         result["service_name"] = service_name
     if not days_out:
         result["note"] = "مفيش مواعيد متاحة في الأيام دي — اعرض طلب حجز أو قائمة الانتظار."
+    # The booking being collected, server-side: the next turn sees which
+    # service/doctor/day the patient was looking at and doesn't re-ask
+    # for them. Cleared by book_appointment (or replaced by a new query).
+    if service_id:
+        from app.modules.ai.agents.clinic.state import set_pending_booking
+
+        await set_pending_booking(
+            ctx.session,
+            ctx.tenant_id,
+            ctx.conversation_id,
+            {
+                "service_id": service_id,
+                "doctor_id": str(doctor.id) if doctor is not None else None,
+                "date": start_day.isoformat(),
+            },
+        )
     return result
 
 
@@ -307,6 +405,8 @@ async def _slot_taken(
     service: ClinicService,
     doctor: Doctor | None,
     doctors: list[Doctor],
+    *,
+    reason: str = "taken",
 ) -> dict:
     """Slot-taken outcome with the alternatives the tool computed (never invented)."""
     alternatives = await _free_slots_for_day(
@@ -317,11 +417,15 @@ async def _slot_taken(
             ctx, date=starts.date().isoformat(), service_id=str(service.id), days=3
         )
         alternatives = [s for d in next_days["days"] for s in d["slots"]][:8]
+    notes = {
+        "taken": "الوقت ده محجوز — البدائل المتاحة هي دي بس.",
+        "outside_hours": "الوقت ده بره مواعيد عمل الدكتور — البدائل المتاحة هي دي بس.",
+    }
     return {
         "status": "slot_taken",
-        "reason": "taken",
+        "reason": reason,
         "alternatives": alternatives,
-        "note": "الوقت ده محجوز — البدائل المتاحة هي دي بس.",
+        "note": notes.get(reason, notes["taken"]),
     }
 
 
@@ -335,7 +439,10 @@ async def _book_appointment(
     notes: str | None = None,
 ) -> dict:
     """Book after an availability check; alternatives when the slot is taken."""
-    from app.modules.ai.agents.clinic.jobs import enqueue_booking_confirmation
+    from app.modules.ai.agents.clinic.jobs import (
+        enqueue_booking_confirmation,
+        schedule_reminders,
+    )
     from app.modules.ai.agents.clinic.state import set_last_appointment, set_pending_booking
 
     try:
@@ -370,6 +477,15 @@ async def _book_appointment(
         doctor = next((d for d in doctors if d.id == doctor_uuid), None)
         if doctor is None:
             raise NotFoundError("doctor not found")
+        # Serialize bookings for this doctor+day (the race: two turns
+        # both see the slot free), then validate the slot is inside the
+        # doctor's working hours — a model-invented time must not book
+        # outside hours or on a day off.
+        await _acquire_slot_lock(ctx, doctor_id=doctor.id, day=starts.date())
+        if not _slot_within_hours(ctx, doctor=doctor, starts=starts, ends=ends):
+            return await _slot_taken(
+                ctx, starts, ends, service, doctor, doctors, reason="outside_hours"
+            )
         busy = await _busy_intervals(ctx, day=starts.date(), doctor_id=doctor.id)
         if not _slot_free(starts, ends, busy):
             return await _slot_taken(ctx, starts, ends, service, doctor, doctors)
@@ -377,12 +493,21 @@ async def _book_appointment(
     else:
         # No doctor requested: take the first doctor actually free then.
         chosen = None
+        any_within_hours = False
         for candidate in doctors:
+            await _acquire_slot_lock(ctx, doctor_id=candidate.id, day=starts.date())
+            if not _slot_within_hours(ctx, doctor=candidate, starts=starts, ends=ends):
+                continue
+            any_within_hours = True
             candidate_busy = await _busy_intervals(ctx, day=starts.date(), doctor_id=candidate.id)
             if _slot_free(starts, ends, candidate_busy):
                 chosen = candidate
                 break
         if chosen is None:
+            if not any_within_hours:
+                return await _slot_taken(
+                    ctx, starts, ends, service, None, doctors, reason="outside_hours"
+                )
             return await _slot_taken(ctx, starts, ends, service, None, doctors)
 
     appt = Appointment(
@@ -402,11 +527,25 @@ async def _book_appointment(
         notes=notes,
         conversation_id=ctx.conversation_id,
     )
-    ctx.session.add(appt)
-    await ctx.session.flush()
+    # The insert is the last line of defense against a double booking:
+    # the partial unique index on (clinic, doctor, starts_at) fires if
+    # another turn slipped through. A savepoint rolls back ONLY this
+    # insert (not the turn's earlier tool writes), and the patient gets
+    # the fresh alternatives instead of a crash.
+    try:
+        async with ctx.session.begin_nested():
+            ctx.session.add(appt)
+            await ctx.session.flush()
+    except IntegrityError:
+        return await _slot_taken(ctx, starts, ends, service, chosen, doctors)
     await set_last_appointment(ctx.session, ctx.tenant_id, ctx.conversation_id, appt.id)
     await set_pending_booking(ctx.session, ctx.tenant_id, ctx.conversation_id, None)
     await enqueue_booking_confirmation(ctx.session, ctx, appt)
+    # Reminders were never scheduled for agent bookings (only the staff
+    # path called schedule_reminders) — every confirmed appointment gets
+    # its 24h + 2h reminders now.
+    await schedule_reminders(ctx.session, ctx, appt)
+    await _upsert_patient(ctx, patient_name)
 
     view = _appointment_view(ctx, appt)
     view["status"] = "confirmed"
@@ -585,6 +724,7 @@ async def _reschedule_appointment(
     now = _clinic_now(ctx)
     new_start = _parse_starts_at(new_starts_at, now=now)
     duration = 30
+    service = None
     if resolved.service_id is not None:
         service = (
             await ctx.session.execute(
@@ -596,13 +736,27 @@ async def _reschedule_appointment(
     new_end = new_start + timedelta(minutes=duration)
     if new_start <= now:
         return {"status": "slot_taken", "reason": "past", "note": "الوقت ده عدى — اختار وقت تاني."}
+    doctors = await _load_doctors(ctx)
+    doctor = next((d for d in doctors if d.id == resolved.doctor_id), None)
+    if doctor is not None:
+        # Same race + hours guards as booking: serialize this doctor+day,
+        # and refuse a time outside the doctor's working hours.
+        await _acquire_slot_lock(ctx, doctor_id=doctor.id, day=new_start.date())
+        if not _slot_within_hours(ctx, doctor=doctor, starts=new_start, ends=new_end):
+            alternatives = await _free_slots_for_day(
+                ctx, day=new_start.date(), duration_minutes=duration, doctor=doctor, doctors=doctors
+            )
+            return {
+                "status": "slot_taken",
+                "reason": "outside_hours",
+                "alternatives": alternatives,
+                "note": "الوقت ده بره مواعيد عمل الدكتور — البدائل المتاحة هي دي بس.",
+            }
     busy = await _busy_intervals(ctx, day=new_start.date(), doctor_id=resolved.doctor_id)
     # The appointment itself occupies its old slot — exclude it.
     old_start = as_utc_aware(resolved.starts_at)
     busy = [(s, e) for s, e in busy if not (old_start and s == old_start)]
     if not _slot_free(new_start, new_end, busy):
-        doctors = await _load_doctors(ctx)
-        doctor = next((d for d in doctors if d.id == resolved.doctor_id), None)
         alternatives = await _free_slots_for_day(
             ctx, day=new_start.date(), duration_minutes=duration, doctor=doctor, doctors=doctors
         )
@@ -612,10 +766,41 @@ async def _reschedule_appointment(
             "alternatives": alternatives,
             "note": "الوقت ده محجوز — البدائل المتاحة هي دي بس.",
         }
-    resolved.starts_at = new_start
-    resolved.ends_at = new_end
-    resolved.status = "confirmed"
+    # The update can still collide at the DB level (another turn booked
+    # the same slot after our check): the partial unique index fires, and
+    # the savepoint rolls back ONLY this move.
+    try:
+        async with ctx.session.begin_nested():
+            resolved.starts_at = new_start
+            resolved.ends_at = new_end
+            resolved.status = "confirmed"
+            await ctx.session.flush()
+    except IntegrityError:
+        alternatives = await _free_slots_for_day(
+            ctx, day=new_start.date(), duration_minutes=duration, doctor=doctor, doctors=doctors
+        )
+        return {
+            "status": "slot_taken",
+            "reason": "taken",
+            "alternatives": alternatives,
+            "note": "الوقت ده محجوز — البدائل المتاحة هي دي بس.",
+        }
     await set_last_appointment(ctx.session, ctx.tenant_id, ctx.conversation_id, resolved.id)
+    # The old time's reminders are now wrong: cancel the pending ones
+    # for this appointment and arm fresh ones for the new time.
+    from app.modules.ai.agents.clinic.jobs import (
+        cancel_pending_jobs,
+        enqueue_booking_confirmation,
+        schedule_reminders,
+    )
+
+    await cancel_pending_jobs(
+        ctx.session,
+        resolved.id,
+        kinds=("reminder_24h", "reminder_2h", "booking_confirmation"),
+    )
+    await enqueue_booking_confirmation(ctx.session, ctx, resolved)
+    await schedule_reminders(ctx.session, ctx, resolved)
     view = _appointment_view(ctx, resolved)
     view["status"] = "rescheduled"
     return view

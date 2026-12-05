@@ -93,6 +93,8 @@ tests/                     unittest suite (grounding/intake/state/tools/turn/smo
 | `GET /agent/clinic/tools` | The clinic agent's closed tool vocabulary |
 | `POST /agent/clinic/chat` | Run one clinic-agent turn (see below) |
 | `POST /auth/dev-token` | Mint a staff token — **dev only**, 404 unless `DEV_MODE=true` |
+| `/api/…` | **Dashboard REST API** (auth, clinics, appointments, patients, staff, conversations, agent config + simulator, reports, jobs) — full contract in `API-CONTRACT.md` |
+| `POST /api/jobs/run` | External-cron job runner, `x-jobs-secret: $JOBS_RUN_SECRET` (503 when unset) |
 | `GET /files/{key}` | Serve a locally stored media object (dev signed-URL replacement) |
 | `/conversations…` | Staff inbox (list, messages, send, assign, close, read, …) |
 | `/conversations/stream` | SSE inbox stream (JWT auth — see Postgres note) |

@@ -144,3 +144,53 @@ async def init_db() -> None:
     engine = get_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_ensure_dashboard_columns)
+
+
+# Columns added after 001_init.sql (see migrations/002_dashboard_api.sql).
+# ``create_all`` never adds a column to an existing table, so a database
+# created before the dashboard API would otherwise select columns that do
+# not exist. This adds them idempotently on startup (SQLite dev DB and
+# Postgres alike); the SQL migration remains the source of truth for
+# Supabase. DDL is deliberately plain (JSON/TEXT/BOOLEAN/TIMESTAMPTZ
+# spell the same on both dialects for these columns).
+_DASHBOARD_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("users", "full_name", "VARCHAR(255)"),
+    ("users", "password_hash", "VARCHAR(255)"),
+    ("users", "is_admin", "BOOLEAN DEFAULT FALSE"),
+    ("users", "reset_token_hash", "VARCHAR(255)"),
+    ("users", "reset_expires_at", "TIMESTAMPTZ"),
+    ("clinics", "whatsapp_phone_number_id", "VARCHAR(64)"),
+    ("clinics", "whatsapp_display", "VARCHAR(255)"),
+    ("clinics", "booking_link_url", "TEXT"),
+    ("clinics", "review_link", "TEXT"),
+    ("clinics", "retention_days", "INTEGER DEFAULT 30"),
+    ("clinics", "group_name", "VARCHAR(255)"),
+    ("clinics", "size", "VARCHAR(15) DEFAULT 'solo'"),
+    ("clinics", "plan", "VARCHAR(15) DEFAULT 'standard'"),
+    ("clinics", "slug", "VARCHAR(64)"),
+    ("clinics", "modules", "JSON DEFAULT '[]'"),
+    ("clinics", "module_settings", "JSON DEFAULT '{}'"),
+    ("clinics", "limits", "JSON DEFAULT '{}'"),
+    ("clinics", "sheet_id", "VARCHAR(255)"),
+    ("clinics", "storage_adapter", "VARCHAR(31) DEFAULT 'embedded'"),
+    ("clinic_agent_jobs", "attempts", "INTEGER DEFAULT 0"),
+    ("clinic_agent_jobs", "last_error", "TEXT"),
+    ("audit_logs", "details", "TEXT"),
+)
+
+
+def _ensure_dashboard_columns(sync_conn) -> None:
+    """Add any 002_dashboard_api column missing from an existing database."""
+    import sqlalchemy as _sa
+
+    inspector = _sa.inspect(sync_conn)
+    for table, column, ddl in _DASHBOARD_COLUMNS:
+        try:
+            existing = {c["name"] for c in inspector.get_columns(table)}
+        except Exception:
+            continue  # table itself missing — create_all above owns that
+        if column not in existing:
+            sync_conn.execute(
+                _sa.text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+            )

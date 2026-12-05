@@ -41,8 +41,19 @@ class User(TimestampMixin, Base):
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     email: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    full_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # PBKDF2-HMAC-SHA256 hash (see app.core.security.hash_password); NULL
+    # for users created before password auth existed (they must reset).
+    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Platform admin (dashboard ``role == "admin"``): sees all clinics.
+    is_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     auth_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Password-reset token: only its SHA-256 is stored (never the token).
+    reset_token_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    reset_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 class TenantUser(Base):

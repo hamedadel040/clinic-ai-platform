@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     auth_secret: str = "dev-only-change-me"
     # Dev mode enables the /auth/dev-token helper. Never True in production.
     dev_mode: bool = False
+    # Shared secret protecting POST /api/jobs/run (the external cron entry
+    # point, audit P0-3). Empty = the endpoint answers 503, never runs jobs.
+    jobs_run_secret: str = ""
     # Tenant used when a request carries no X-Tenant-Id header (local dev).
     default_tenant_id: str = "00000000-0000-0000-0000-000000000001"
     # Create all tables on startup (SQLite dev convenience; harmless on an

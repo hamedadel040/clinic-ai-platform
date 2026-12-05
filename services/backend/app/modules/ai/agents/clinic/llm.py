@@ -28,12 +28,45 @@ from app.core.errors import DomainError
 
 logger = logging.getLogger(__name__)
 
+#: HTTP statuses worth one more try (rate limit / gateway / upstream).
+#: 4xx other than 429 is a request the gateway will reject again — no retry.
+_RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
+#: Attempts per model call (first try + retries) and backoff between them.
+_MAX_ATTEMPTS = 3
+_RETRY_BACKOFF_SECONDS = (0.5, 1.0, 2.0)
+#: A Retry-After header is honored, but never longer than this.
+_MAX_RETRY_AFTER_SECONDS = 10.0
+
 
 class ModelNotConfigured(DomainError):
     """No model client is configured (LLM_BASE_URL / LLM_API_KEY / LLM_MODEL)."""
 
     code = "model_not_configured"
     default_message = "no LLM model client configured"
+
+
+class _RetryableModelError(Exception):
+    """A transient model-call failure: worth one more try.
+
+    Carries the HTTP status (None for a transport failure) and the
+    server's Retry-After in seconds, if it sent one.
+    """
+
+    def __init__(self, message: str, *, status_code: int | None, retry_after: float | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+def _retry_after_seconds(response) -> float | None:
+    """The server's Retry-After header, capped — None when absent/invalid."""
+    raw = response.headers.get("retry-after") if hasattr(response, "headers") else None
+    if raw is None:
+        return None
+    try:
+        return max(0.0, min(float(raw), _MAX_RETRY_AFTER_SECONDS))
+    except (TypeError, ValueError):
+        return None
 
 
 @dataclass
@@ -97,6 +130,49 @@ class EnvModelClient(ModelClient):
                 "set LLM_BASE_URL, LLM_API_KEY and LLM_MODEL to enable the clinic agent"
             )
 
+    async def _post_once(self, payload: dict, *, timeout: float) -> dict:
+        """One POST to the chat-completions endpoint.
+
+        Raises `_RetryableModelError` for transient failures (retryable
+        HTTP status, timeout, dropped connection) and `DomainError` for
+        anything that retrying won't fix.
+        """
+        try:
+            # trust_env=False: httpx's default proxy-from-env parsing crashes
+            # on this VM's no_proxy (bracketed IPv6 entries like [::1] become
+            # the unparseable pattern "all://*[::1]"), and the model endpoint
+            # is explicitly configured via LLM_BASE_URL — it must never be
+            # silently routed through an ambient egress proxy anyway.
+            async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+                response = await client.post(
+                    f"{self.base_url}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            raise _RetryableModelError(
+                f"model transport failed: {exc}",
+                status_code=None,
+            ) from exc
+        except Exception as exc:
+            raise DomainError(f"model call failed: {exc}") from exc
+        if response.status_code in _RETRYABLE_STATUS:
+            raise _RetryableModelError(
+                f"model call failed: HTTP {response.status_code}",
+                status_code=response.status_code,
+                retry_after=_retry_after_seconds(response),
+            )
+        if response.status_code >= 400:
+            logger.warning("clinic.llm_http_error status=%s", response.status_code)
+            raise DomainError(f"model call failed: HTTP {response.status_code}")
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise DomainError("model returned invalid JSON") from exc
+
     async def complete(
         self,
         messages: list[dict],
@@ -113,28 +189,38 @@ class EnvModelClient(ModelClient):
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
-        try:
-            # trust_env=False: httpx's default proxy-from-env parsing crashes
-            # on this VM's no_proxy (bracketed IPv6 entries like [::1] become
-            # the unparseable pattern "all://*[::1]"), and the model endpoint
-            # is explicitly configured via LLM_BASE_URL — it must never be
-            # silently routed through an ambient egress proxy anyway.
-            async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
-                response = await client.post(
-                    f"{self.base_url}/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {self.api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json=payload,
+        # One transient gateway blip (429 / 502 / 503 / 504, timeout,
+        # dropped connection) must not kill the turn: retry with
+        # exponential backoff, honoring Retry-After. A non-retryable
+        # status (400 / 401 / 403 / 404 / 422) fails immediately — the
+        # gateway will reject the same request again.
+        import asyncio
+
+        data: dict | None = None
+        last_error: Exception | None = None
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
+            try:
+                data = await self._post_once(payload, timeout=timeout)
+                last_error = None
+                break
+            except _RetryableModelError as exc:
+                last_error = exc
+                logger.warning(
+                    "clinic.llm_retry attempt=%s/%s status=%s",
+                    attempt,
+                    _MAX_ATTEMPTS,
+                    exc.status_code,
                 )
-                response.raise_for_status()
-                data = response.json()
-        except httpx.HTTPStatusError as exc:
-            logger.warning("clinic.llm_http_error status=%s", exc.response.status_code)
-            raise DomainError(f"model call failed: HTTP {exc.response.status_code}") from exc
-        except Exception as exc:
-            raise DomainError(f"model call failed: {exc}") from exc
+                if attempt >= _MAX_ATTEMPTS:
+                    break
+                # The server's Retry-After wins; otherwise exponential
+                # backoff for this attempt (0.5s, then 1s).
+                wait = exc.retry_after
+                if wait is None:
+                    wait = _RETRY_BACKOFF_SECONDS[attempt - 1]
+                await asyncio.sleep(wait)
+        if data is None:
+            raise DomainError(f"model call failed: {last_error}") from last_error
         try:
             choice = data["choices"][0]["message"]
         except (KeyError, IndexError, TypeError) as exc:

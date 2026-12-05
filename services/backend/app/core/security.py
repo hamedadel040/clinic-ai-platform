@@ -112,3 +112,55 @@ def decode_visitor_token(token: str) -> dict:
     if payload.get("type") != "visitor":
         raise ValueError("not a visitor token")
     return payload
+
+
+# ---------------------------------------------------------------- passwords
+# stdlib only (hashlib.pbkdf2_hmac, no new dependency): the dashboard auth
+# flow stores ``pbkdf2_sha256$<iterations>$<salt_b64>$<hash_b64>`` in
+# ``users.password_hash``. Passwords are never logged or returned.
+
+_PBKDF2_ITERATIONS = 200_000
+
+
+def hash_password(password: str) -> str:
+    """Hash a password for storage (PBKDF2-HMAC-SHA256, random 16-byte salt)."""
+    import os
+    import secrets as _secrets  # local import: name clash with module-level none
+
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, _PBKDF2_ITERATIONS
+    )
+    return (
+        f"pbkdf2_sha256${_PBKDF2_ITERATIONS}"
+        f"${_b64encode(salt)}${_b64encode(digest)}"
+    )
+
+
+def verify_password(password: str, password_hash: str | None) -> bool:
+    """Constant-time check of a password against a stored hash."""
+    if not password_hash:
+        return False
+    try:
+        _algo, iterations, salt_b64, hash_b64 = password_hash.split("$", 3)
+        digest = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            _b64decode(salt_b64),
+            int(iterations),
+        )
+        return hmac.compare_digest(digest, _b64decode(hash_b64))
+    except Exception:
+        return False
+
+
+def hash_reset_token(token: str) -> str:
+    """Store only the SHA-256 of a password-reset token, never the token."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def create_password_reset_token() -> str:
+    """A one-time reset token (sent to the user; only its hash is stored)."""
+    import secrets
+
+    return secrets.token_urlsafe(32)

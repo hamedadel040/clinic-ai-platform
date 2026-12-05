@@ -11,6 +11,15 @@ deltas):
   photo only — payment proof / complaint → fixed ack + handover, a
   clinical photo → handover reason ``medical``, anything else → the
   model answers from the image itself.
+* A medical question in TEXT is gated the same way, before any model
+  call (``medical.py``) — the prompt alone is not a backstop — and a
+  draft that gives medical advice is withheld and handed over.
+* The runner sees the thread's history (``history.py``), the booking
+  being collected (``pending_booking``), the appointment in focus
+  (``last_appointment_id``) and one digit-free line about the patient —
+  the agent remembers across turns instead of re-asking.
+* The clinic's dialect / response language / greeting feed the prompt
+  when the caller doesn't supply a style directive.
 * State patch vocabulary is ``shown_services`` / ``sent_media``
   (append-only); ``pending_booking`` / ``last_appointment_id`` are set
   server-side by the booking tools, never by the model.
@@ -39,6 +48,7 @@ from app.modules.ai.agents.clinic.grounding import (
     check_grounding,
     check_unsourced_numerals,
 )
+from app.modules.ai.agents.clinic.history import load_history
 from app.modules.ai.agents.clinic.image_gate import (
     CLINICAL_PHOTO_ACK,
     SENSITIVE_IMAGE_ACK,
@@ -48,10 +58,22 @@ from app.modules.ai.agents.clinic.image_gate import (
 from app.modules.ai.agents.clinic.intake import InboundTurn, build_turn
 from app.modules.ai.agents.clinic.ledger import facts_from_tool_calls
 from app.modules.ai.agents.clinic.llm import ModelClient, ModelNotConfigured, default_model_client
-from app.modules.ai.agents.clinic.models import Clinic, ClinicService
+from app.modules.ai.agents.clinic.medical import (
+    MEDICAL_QUESTION_ACK,
+    draft_contains_medical_advice,
+    is_medical_question,
+)
+from app.modules.ai.agents.clinic.models import (
+    Appointment,
+    Clinic,
+    ClinicService,
+    Doctor,
+    Patient,
+)
 from app.modules.ai.agents.clinic.prompts import StyleDirective
 from app.modules.ai.agents.clinic.runner import AgentRunResult, SimpleRunner
 from app.modules.ai.agents.clinic.state import StaleStateError, apply_patch, load_state
+from app.core.errors import DomainError
 
 logger = logging.getLogger(__name__)
 
@@ -183,6 +205,168 @@ async def _shown_line(
     return "الخدمات اللي اعرضت على المريض بالترتيب:\n" + numbered
 
 
+def _relative_day_label(day_iso: str | None, timezone: str | None) -> str | None:
+    """A day as a word, never a digit: "النهارده" / "بكرة" / weekday name.
+
+    Context lines feed the model, and any numeral in them becomes an
+    ungrounded numeral the moment the model repeats it (see
+    AGENT-BRAIN-AUDIT.md §10) — so dates in context are always words.
+    The exact date/time stays a tool fact, via get_my_appointments.
+    """
+    if not day_iso:
+        return None
+    from datetime import date as _date
+
+    try:
+        day = _date.fromisoformat(day_iso[:10])
+    except ValueError:
+        return None
+    from zoneinfo import ZoneInfo
+
+    try:
+        today = datetime.now(ZoneInfo(timezone) if timezone else UTC).date()
+    except Exception:  # noqa: BLE001 — a bad tz string degrades to UTC
+        today = datetime.now(UTC).date()
+    if day == today:
+        return "النهارده"
+    from datetime import timedelta
+
+    if day == today + timedelta(days=1):
+        return "بكرة"
+    return _ARABIC_WEEKDAYS[day.weekday()]
+
+
+def _day_part_label(starts_at) -> str:
+    """Morning/afternoon/evening as a word — the time's shape, not its digits."""
+    if starts_at is None:
+        return ""
+    hour = starts_at.hour
+    if hour < 12:
+        return "الصبح"
+    if hour < 17:
+        return "بعد الضهر"
+    return "المساء"
+
+
+async def _pending_booking_line(
+    session: AsyncSession, tenant_id: uuid.UUID, pending: dict | None, timezone: str | None
+) -> str | None:
+    """The booking being collected, as a digit-free context line.
+
+    `pending_booking` is set server-side by get_free_slots (service +
+    doctor + day the patient was looking at) — this is what makes a
+    multi-turn booking survive: the model doesn't re-ask for the service
+    or the day it already has.
+    """
+    if not pending:
+        return None
+    parts = ["الحجز الجاري تجميعه:"]
+    service_id = pending.get("service_id")
+    if service_id:
+        try:
+            row = (
+                await session.execute(
+                    select(ClinicService).where(
+                        ClinicService.tenant_id == tenant_id,
+                        ClinicService.id == uuid.UUID(str(service_id)),
+                    )
+                )
+            ).scalar_one_or_none()
+            if row is not None:
+                parts.append(f"خدمة {row.name}")
+        except (ValueError, TypeError):
+            pass
+    doctor_id = pending.get("doctor_id")
+    if doctor_id:
+        try:
+            row = (
+                await session.execute(
+                    select(Doctor).where(
+                        Doctor.tenant_id == tenant_id,
+                        Doctor.id == uuid.UUID(str(doctor_id)),
+                    )
+                )
+            ).scalar_one_or_none()
+            if row is not None:
+                parts.append(f"مع {row.name}")
+        except (ValueError, TypeError):
+            pass
+    day_label = _relative_day_label(pending.get("date"), timezone)
+    if day_label:
+        parts.append(f"يوم {day_label}")
+    if len(parts) == 1:
+        return None
+    return " ".join(parts)
+
+
+async def _appointment_focus_line(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    appointment_id: uuid.UUID | None,
+    timezone: str | None,
+) -> str | None:
+    """The appointment in focus (cancel/reschedule follow-ups), digit-free."""
+    if appointment_id is None:
+        return None
+    from app.modules.ai.agents.clinic.tools._shared import as_utc_aware
+
+    row = (
+        await session.execute(
+            select(Appointment).where(
+                Appointment.tenant_id == tenant_id,
+                Appointment.id == appointment_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None or row.status not in ("confirmed", "requested"):
+        return None
+    parts = ["المعاد اللي بنتكلم عنه:"]
+    if row.service_name:
+        parts.append(row.service_name)
+    if row.doctor_name:
+        parts.append(f"مع {row.doctor_name}")
+    starts = as_utc_aware(row.starts_at)
+    if starts is not None:
+        try:
+            from zoneinfo import ZoneInfo
+
+            local = starts.astimezone(ZoneInfo(timezone) if timezone else UTC)
+        except Exception:  # noqa: BLE001 — a bad tz string degrades to UTC
+            local = starts
+        parts.append(_relative_day_label(local.date().isoformat(), timezone) or "")
+        parts.append(_day_part_label(local))
+    return " ".join(p for p in parts if p)
+
+
+async def _patient_line(session: AsyncSession, tenant_id: uuid.UUID, phone: str) -> str:
+    """One digit-free line about this patient: new / returning / missed before.
+
+    No numerals on purpose (see _relative_day_label): "زار 3 مرات" would
+    be an ungrounded numeral the moment the model repeats it.
+    """
+    patient = (
+        await session.execute(
+            select(Patient).where(Patient.tenant_id == tenant_id, Patient.phone == phone)
+        )
+    ).scalar_one_or_none()
+    if patient is None:
+        return "دي أول مرة المريض ده يتواصل."
+    no_show = (
+        await session.execute(
+            select(Appointment).where(
+                Appointment.tenant_id == tenant_id,
+                Appointment.patient_phone == phone,
+                Appointment.status == "no_show",
+            ).limit(1)
+        )
+    ).scalar_one_or_none()
+    if no_show is not None:
+        return "مريض قديم — فاته معاد قبل كده."
+    if (patient.visits or 0) > 0:
+        return "مريض قديم — زار العيادة قبل كده."
+    return "المريض ده مسجل عندنا."
+
+
 def _context_lines(
     turn: InboundTurn,
     shown_line: str | None,
@@ -193,6 +377,9 @@ def _context_lines(
     skipped_photos: int,
     audio_rides: bool = False,
     include_ambient: bool = True,
+    patient_line: str | None = None,
+    pending_booking_line: str | None = None,
+    appointment_focus_line: str | None = None,
 ) -> str | None:
     """The system-owned context block, or None when there is nothing to say.
 
@@ -213,10 +400,21 @@ def _context_lines(
         if patient_locale:
             line += f" (لغة المريض: {patient_locale})"
         lines.append(line)
+    if include_ambient and patient_line:
+        # System-owned memory lines ride with the ambient block: an
+        # empty turn (no patient text at all) must stay empty, or the
+        # empty-turn short-circuit never fires.
+        lines.append(patient_line)
     if shown_line:
         lines.append(shown_line)
+    if include_ambient and pending_booking_line:
+        lines.append(pending_booking_line)
+    if include_ambient and appointment_focus_line:
+        lines.append(appointment_focus_line)
     if skipped_photos:
-        lines.append(f"فيه {skipped_photos} صورة إضافية لم تُحلَّل في هذه الدورة.")
+        # Digit-free on purpose: a count here ("فيه 2 صورة") would be an
+        # ungrounded numeral the moment the model repeats it.
+        lines.append("فيه صور إضافية لم تُحلَّل في هذه الدورة.")
     if turn.has_voice and not turn.voice_transcript and not audio_rides:
         lines.append("بعت المريض رسالة صوتية ولسه متنسّختش — اعرض عليه يكتبها.")
     if turn.other_media:
@@ -264,6 +462,19 @@ async def run_clinic_turn(
 
     state = await load_state(session, params.tenant_id, params.conversation_id)
     state_version = state.state_version if state else 0
+
+    # Medical gate (server-side, before ANY model call): a medical
+    # question hands over immediately with reason `medical` — the prompt
+    # alone is not a backstop, a model can answer anyway. Same shape as
+    # the image gate below: fixed ack, no diagnosis, no model call.
+    if turn.text and is_medical_question(turn.text):
+        logger.info("clinic.medical_handover_text")
+        return TurnOutcome(
+            reply=MEDICAL_QUESTION_ACK,
+            handover_reason="medical",
+            handover_note="text:medical_question",
+            state_version=state_version,
+        )
 
     # Image gate: first photo only (v1); URLs are minted by the caller, keys
     # without one are acknowledged as unprocessed rather than dropped.
@@ -319,6 +530,30 @@ async def run_clinic_turn(
 
     shown = list(state.shown_services) if state else []
     shown_line = await _shown_line(session, params.tenant_id, shown)
+    # Cross-turn memory the model actually sees: the thread so far
+    # (history), the booking being collected (pending_booking), the
+    # appointment in focus (last_appointment_id), and who this patient
+    # is (Patient row). All rendered digit-free — a numeral in a context
+    # line is an ungrounded numeral the moment the model repeats it.
+    history = await load_history(
+        session,
+        params.tenant_id,
+        params.conversation_id,
+        exclude_message_id=params.inbound_message_id,
+    )
+    pending_line = await _pending_booking_line(
+        session,
+        params.tenant_id,
+        state.pending_booking if state else None,
+        params.clinic_timezone or clinic.timezone,
+    )
+    focus_line = await _appointment_focus_line(
+        session,
+        params.tenant_id,
+        state.last_appointment_id if state else None,
+        params.clinic_timezone or clinic.timezone,
+    )
+    patient_line = await _patient_line(session, params.tenant_id, params.patient_phone)
     has_content = bool(
         turn.text
         or turn.voice_transcript
@@ -337,6 +572,9 @@ async def run_clinic_turn(
         skipped_photos,
         audio_rides=params.audio_rides,
         include_ambient=has_content,
+        patient_line=patient_line,
+        pending_booking_line=pending_line,
+        appointment_focus_line=focus_line,
     )
     user_message = _message_text(turn, bool(image_urls_for_model))
     if not user_message and not context:
@@ -363,12 +601,24 @@ async def run_clinic_turn(
             style_directive=params.style_directive,
             image_urls=image_urls_for_model or None,
             timeout_seconds=deadline_seconds,
+            history=history or None,
         )
     except ModelNotConfigured:
         return TurnOutcome(
             reply=None,
             state_version=state_version,
             blocked_reason="model_not_configured",
+        )
+    except DomainError as exc:
+        # A model failure (gateway down after retries, malformed
+        # response) must not raise out of the turn: the caller gets a
+        # blocked turn it can retry, not a 500. No handover — a transient
+        # failure is not a reason to wake a human.
+        logger.warning("clinic.turn_model_error error=%s", exc)
+        return TurnOutcome(
+            reply=None,
+            state_version=state_version,
+            blocked_reason="model_error",
         )
 
     deadline_exceeded = (time.monotonic() - started) > deadline_seconds
@@ -379,6 +629,12 @@ async def run_clinic_turn(
     if result.guardrail_decision != "allow":
         reply = None
         blocked_reason = f"guardrail:{result.guardrail_reason}"
+    elif result.content and draft_contains_medical_advice(result.content):
+        # Draft-reply scan: the model diagnosed / prescribed / dosed
+        # despite the prompt. Withhold it and hand over — the patient
+        # must never receive medical advice from the agent.
+        reply = None
+        blocked_reason = "guardrail:medical_advice"
     elif result.content:
         facts = facts_from_tool_calls(result.tool_calls_made)
         if not facts:
@@ -431,6 +687,11 @@ async def run_clinic_turn(
             patched = await apply_patch(session, params.tenant_id, params.conversation_id, patch)
         final_version = patched.state_version
 
+    # An empty draft after the runner's one re-ask: say so explicitly
+    # instead of returning a silent turn with no reason.
+    if reply is None and blocked_reason is None and not result.content:
+        blocked_reason = "empty_reply"
+
     # A grounding failure withholds the reply — the caller must hand the
     # conversation over (the hook records a handover; the patient hears
     # nothing from the agent).
@@ -439,6 +700,15 @@ async def run_clinic_turn(
     if blocked_reason is not None and blocked_reason.startswith("grounding:"):
         handover_reason = "policy"
         handover_note = blocked_reason
+    elif blocked_reason == "guardrail:medical_advice":
+        handover_reason = "medical"
+        handover_note = blocked_reason
+    elif result.handover_reason is not None:
+        # The model itself escalated (the tool already recorded the
+        # handover row — idempotent, so the caller re-requesting it is
+        # safe). Surface it so the caller knows the thread is human now.
+        handover_reason = result.handover_reason
+        handover_note = "model: handover_to_human"
 
     return TurnOutcome(
         reply=reply,

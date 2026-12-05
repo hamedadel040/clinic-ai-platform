@@ -54,6 +54,7 @@ from app.modules.conversations.router import (
     templates_router,
     webhook_router,
 )
+from app.routers.dashboard import router as dashboard_router
 
 app = FastAPI(title="Clinic Platform Backend", version="0.1.0")
 
@@ -101,6 +102,7 @@ app.include_router(inbox_router)
 app.include_router(webhook_router)
 app.include_router(public_router)
 app.include_router(templates_router)
+app.include_router(dashboard_router)
 
 
 @app.get("/health")
@@ -133,12 +135,13 @@ class ChatAttachment(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    """One clinic-agent turn. Runs the turn; does NOT persist messages.
+    """One clinic-agent turn. Runs the turn and persists the exchange.
 
-    Message persistence (inbound + reply rows in the inbox) is the
-    webhook/hook's job — this endpoint only runs the agent turn and
-    returns what it decided, so a caller can test the agent without a
-    channel attached.
+    The inbound message and the agent's reply are stored in the inbox
+    (via ``ConversationService.add_message``) so the next turn can load
+    them as history — without persistence the agent would see every
+    turn as the first one. The webhook path persists the same way
+    (ingest stores the inbound row before fanning out).
     """
 
     tenant_id: str | None = None
@@ -215,6 +218,24 @@ async def clinic_chat(
         conversation_id = conversation.id
 
         agent_id = uuid.uuid5(uuid.NAMESPACE_DNS, f"clinic-agent:{tenant_id}")
+        # Persist the inbound row FIRST: the turn loads history excluding
+        # this id, and the thread keeps a record even if the turn fails.
+        inbound_id = None
+        if (body.text or "").strip():
+            try:
+                inbound = await ConversationService.add_message(
+                    session,
+                    tenant_id,
+                    conversation_id=conversation.id,
+                    direction="inbound",
+                    sender_type="customer",
+                    body=body.text,
+                    content_type=body.content_type or "text",
+                )
+                inbound_id = inbound.id
+            except Exception:
+                # Persistence must not fail the turn itself.
+                inbound_id = None
         outcome = await run_clinic_turn(
             session,
             TurnInput(
@@ -223,6 +244,7 @@ async def clinic_chat(
                 agent_id=agent_id,
                 patient_phone=body.patient_phone,
                 patient_name=body.patient_name,
+                inbound_message_id=inbound_id,
                 body=body.text,
                 content_type=body.content_type,
                 attachments=[(a.mime_type or "", a.storage_key) for a in body.attachments],
@@ -241,6 +263,20 @@ async def clinic_chat(
                 status_code=503,
                 detail="no LLM model client configured — set LLM_BASE_URL, LLM_API_KEY and LLM_MODEL",
             )
+        if outcome.reply:
+            # Store the reply so the next turn sees it as history. A
+            # guardrail block here must not fail the response itself.
+            try:
+                await ConversationService.add_message(
+                    session,
+                    tenant_id,
+                    conversation_id=conversation.id,
+                    direction="outbound",
+                    sender_type="ai",
+                    body=outcome.reply,
+                )
+            except Exception:
+                pass
         if outcome.handover_reason is not None:
             # Policy-level exits (sensitive/clinical image, grounding
             # failure): the patient hears the fixed ack (or nothing, on

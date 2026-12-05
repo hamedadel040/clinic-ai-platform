@@ -160,16 +160,21 @@ def compose_system_prompt(
     clinic_name: str,
     persona_prompt: str | None = None,
     style_directive: StyleDirective | None = None,
+    greeting: str | None = None,
 ) -> str:
     """Compose the system prompt: base rules first, persona last, style last.
 
     The base rules are fixed (not editable from settings); the persona
     only colours the voice. A clinic name is interpolated into the base
     identity line — the one fact the base prompt is allowed to carry.
+    The clinic's greeting line rides with the persona (it is the first
+    thing the patient reads, and it must survive persona edits).
     """
     parts = [CLINIC_BASE_SYSTEM_PROMPT.format(clinic_name=clinic_name)]
     if persona_prompt and persona_prompt.strip():
         parts.append("شخصية العيادة (الأسلوب والصوت):\n" + persona_prompt.strip())
+    if greeting and greeting.strip():
+        parts.append("جملة الترحيب بتاعتك:\n" + greeting.strip())
     if style_directive is not None:
         parts.append(style_directive_text(style_directive))
     return "\n\n".join(parts)

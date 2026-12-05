@@ -1,0 +1,180 @@
+"""Booking correctness tests — hours, double-booking, reminders.
+
+Pins the agent-brain booking fixes in `tools/appointments.py`:
+a model-invented time outside working hours (or on a doctor's day off)
+cannot book; the partial unique index is a hard backstop against a
+double booking; agent bookings get their 24h + 2h reminders; a
+reschedule cancels the old time's reminders and arms fresh ones.
+"""
+
+import unittest
+from datetime import UTC, timedelta
+
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+
+from app.modules.ai.agents.clinic.jobs import cancel_pending_jobs
+from app.modules.ai.agents.clinic.models import Appointment, ClinicAgentJob, Doctor
+from app.modules.ai.agents.clinic.tools import appointments
+from app.modules.ai.agents.clinic.tools._shared import ToolContext
+from tests.helpers import (
+    CONVERSATION_ID,
+    PATIENT_PHONE,
+    TENANT_ID,
+    make_session,
+    next_weekday_at,
+    seed_clinic,
+)
+
+
+def _ctx(session, clinic):
+    return ToolContext(
+        session=session,
+        tenant_id=TENANT_ID,
+        clinic=clinic,
+        conversation_id=CONVERSATION_ID,
+        patient_phone=PATIENT_PHONE,
+        patient_name="مريض الاختبار",
+    )
+
+
+class TestBookingGuards(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.session = await make_session()
+        self.seed = await seed_clinic(self.session)
+        self.ctx = _ctx(self.session, self.seed["clinic"])
+
+    async def asyncTearDown(self):
+        await self.session.close()
+
+    async def _book(self, service, starts):
+        return await appointments._book_appointment(
+            self.ctx,
+            patient_name="مريض الاختبار",
+            service_id=str(service.id),
+            starts_at=starts,
+        )
+
+    async def test_booking_outside_hours_returns_alternatives(self):
+        # 20:00 — the clinic closes at 17:00.
+        day = next_weekday_at(20, 0)
+        result = await self._book(self.seed["cleaning"], day.astimezone(UTC).isoformat())
+        self.assertEqual(result["status"], "slot_taken")
+        self.assertEqual(result["reason"], "outside_hours")
+        self.assertTrue(result["alternatives"])
+
+    async def test_booking_on_doctor_day_off_returns_alternatives(self):
+        day = next_weekday_at(10, 0)
+        doctor = self.seed["doctor"]
+        doctor.days_off = [day.date().isoformat()]
+        await self.session.flush()
+        result = await self._book(self.seed["cleaning"], day.astimezone(UTC).isoformat())
+        self.assertEqual(result["status"], "slot_taken")
+        self.assertEqual(result["reason"], "outside_hours")
+
+    async def test_booking_before_open_returns_alternatives(self):
+        day = next_weekday_at(7, 0)
+        result = await self._book(self.seed["cleaning"], day.astimezone(UTC).isoformat())
+        self.assertEqual(result["status"], "slot_taken")
+        self.assertEqual(result["reason"], "outside_hours")
+
+    async def test_unique_index_blocks_double_booking_at_db_level(self):
+        day = next_weekday_at(10, 0)
+        starts = day.astimezone(UTC)
+        booked = await self._book(self.seed["cleaning"], starts.isoformat())
+        self.assertEqual(booked["status"], "confirmed")
+        # Bypass the tool's own check: insert the same slot directly.
+        twin = Appointment(
+            tenant_id=TENANT_ID,
+            clinic_id=self.seed["clinic"].id,
+            patient_phone="+966500000099",
+            patient_name="مريض تاني",
+            doctor_id=self.seed["doctor"].id,
+            doctor_name=self.seed["doctor"].name,
+            service_id=self.seed["cleaning"].id,
+            service_name="تنظيف الأسنان",
+            starts_at=starts,
+            ends_at=starts + timedelta(minutes=30),
+            status="confirmed",
+            source="agent",
+        )
+        self.session.add(twin)
+        with self.assertRaises(IntegrityError):
+            await self.session.flush()
+        await self.session.rollback()
+
+    async def test_agent_booking_schedules_reminders(self):
+        day = next_weekday_at(10, 0)
+        booked = await self._book(self.seed["cleaning"], day.astimezone(UTC).isoformat())
+        self.assertEqual(booked["status"], "confirmed")
+        appt = (
+            await self.session.execute(
+                select(Appointment).where(
+                    Appointment.tenant_id == TENANT_ID,
+                    Appointment.patient_phone == PATIENT_PHONE,
+                    Appointment.status == "confirmed",
+                )
+            )
+        ).scalar_one()
+        jobs = (
+            await self.session.execute(
+                select(ClinicAgentJob).where(ClinicAgentJob.appointment_id == appt.id)
+            )
+        ).scalars().all()
+        kinds = sorted(j.kind for j in jobs)
+        self.assertIn("booking_confirmation", kinds)
+        self.assertIn("reminder_24h", kinds)
+        self.assertIn("reminder_2h", kinds)
+
+    async def test_reschedule_rearms_reminders(self):
+        day = next_weekday_at(10, 0)
+        booked = await self._book(self.seed["cleaning"], day.astimezone(UTC).isoformat())
+        self.assertEqual(booked["status"], "confirmed")
+        appt_id = booked["appointment_id"]
+        new_day = next_weekday_at(11, 0)
+        moved = await appointments._reschedule_appointment(
+            self.ctx,
+            appointment_id=appt_id,
+            new_starts_at=new_day.astimezone(UTC).isoformat(),
+        )
+        self.assertEqual(moved["status"], "rescheduled")
+        from uuid import UUID as _UUID
+
+        jobs = (
+            await self.session.execute(
+                select(ClinicAgentJob).where(
+                    ClinicAgentJob.appointment_id == _UUID(str(appt_id))
+                )
+            )
+        ).scalars().all()
+        by_kind = {}
+        for job in jobs:
+            by_kind.setdefault(job.kind, []).append(job.status)
+        # The old 24h reminder was cancelled; a fresh one is pending.
+        self.assertIn("cancelled", by_kind.get("reminder_24h", []))
+        self.assertIn("pending", by_kind.get("reminder_24h", []))
+        self.assertIn("pending", by_kind.get("booking_confirmation", []))
+
+    async def test_cancel_pending_jobs_helper(self):
+        day = next_weekday_at(10, 0)
+        booked = await self._book(self.seed["cleaning"], day.astimezone(UTC).isoformat())
+        from uuid import UUID as _UUID
+
+        appt_uuid = _UUID(str(booked["appointment_id"]))
+        cancelled = await cancel_pending_jobs(
+            self.session, appt_uuid, kinds=("reminder_24h",)
+        )
+        self.assertEqual(cancelled, 1)
+        remaining = (
+            await self.session.execute(
+                select(ClinicAgentJob).where(
+                    ClinicAgentJob.appointment_id == appt_uuid,
+                    ClinicAgentJob.status == "pending",
+                )
+            )
+        ).scalars().all()
+        self.assertTrue(all(j.kind != "reminder_24h" for j in remaining))
+
+
+if __name__ == "__main__":
+    unittest.main()
