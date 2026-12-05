@@ -31,6 +31,21 @@ from app.core.config import get_settings
 
 _BACKEND_ROOT = Path(__file__).resolve().parent.parent.parent
 
+# Bundled Supabase Postgres root CAs (see certs/supabase-ca.pem for
+# provenance + fingerprints). Supabase signs its database certificates
+# with its own private root, which is in no public CA bundle — the system
+# store alone cannot verify it, so the roots are pinned here.
+_SUPABASE_CA_PATH = Path(__file__).resolve().parent / "certs" / "supabase-ca.pem"
+
+# SHA-256 (DER) fingerprints of the two pinned Supabase roots, also
+# asserted by tests/test_db_ssl.py. Trust is pinned by fingerprint, not
+# by name: both roots share CN "Supabase Root 2021 CA" but have different
+# keys (Supabase rotated the root key 2025-09-03).
+SUPABASE_CA_FINGERPRINTS = (
+    "807025ad50d4ed219d2c9c7d299c004f824eb00cf7f65afef607d07b72e6cafa",  # prod-ca-2021
+    "5f9b77951a7aa1303f9b58eea9bfa89e358cfdc15f9786ff10d4930a722c9ae2",  # prod-ca-2025
+)
+
 # The tenant bound to the current task (used by bind_tenant; the copied
 # code enforces tenancy with explicit predicates, this is bookkeeping).
 _current_tenant_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -64,6 +79,81 @@ _engine = None
 _sessionmaker = None
 
 
+def _is_supabase_host(host: str | None) -> bool:
+    """True for Supabase Postgres hosts (direct + pooler)."""
+    if not host:
+        return False
+    host = host.lower().rstrip(".")
+    return host.endswith(".supabase.co") or host.endswith(".pooler.supabase.com")
+
+
+def build_ssl_context(database_url: str) -> "ssl.SSLContext":
+    """Build the TLS context for a Postgres connection — verification ON.
+
+    Always ``CERT_REQUIRED`` with hostname checking: the server's
+    certificate chain must verify and its SAN must match the host, so a
+    man-in-the-middle cannot impersonate the database. There is no
+    unverified fallback anywhere in this module.
+
+    Trust store = the system CA bundle *plus* the Supabase roots:
+
+    * Supabase Postgres (direct ``db.<ref>.supabase.co`` and pooler
+      ``*.pooler.supabase.com``) presents a chain ending in Supabase's
+      private ``Supabase Root 2021 CA``, which no public CA bundle
+      contains. Without the pinned roots every connect fails with
+      ``SELF_SIGNED_CERT_IN_CHAIN`` — that is what the old
+      verification-disabled workaround was papering over. The roots are bundled
+      at ``app/core/certs/supabase-ca.pem`` (provenance + fingerprints
+      in that file) and loaded only for Supabase hosts.
+    * Any other Postgres host verifies against the system CA bundle
+      alone, so a future move to a publicly-signed database needs no
+      code change.
+
+    ``DATABASE_SSL_CA_FILE`` (settings ``database_ssl_ca_file``) may
+    point at an operator-provided PEM bundle instead of the bundled one
+    — e.g. after a Supabase root rotation, before the bundle is
+    re-pinned. A missing or unreadable CA file raises instead of
+    connecting unverified (fail closed).
+    """
+    import ssl
+    from urllib.parse import urlparse
+
+    ctx = ssl.create_default_context()
+    # Explicit, not just inherited from create_default_context(): these
+    # two lines are the security property, and tests pin them.
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+
+    host = urlparse(database_url).hostname
+    ca_file = get_settings().database_ssl_ca_file or ""
+    if ca_file:
+        ca_path = Path(ca_file)
+        if not ca_path.is_file():
+            raise RuntimeError(
+                f"DATABASE_SSL_CA_FILE points at a missing file: {ca_file!r}; "
+                "refusing to connect to Postgres without a verifiable CA bundle."
+            )
+        try:
+            ctx.load_verify_locations(cafile=str(ca_path))
+        except ssl.SSLError as exc:
+            raise RuntimeError(
+                f"DATABASE_SSL_CA_FILE is not a readable CA bundle: {ca_file!r}"
+            ) from exc
+    elif _is_supabase_host(host):
+        if not _SUPABASE_CA_PATH.is_file():
+            raise RuntimeError(
+                f"Bundled Supabase CA missing: {_SUPABASE_CA_PATH}; refusing to "
+                "connect to Postgres without a verifiable CA bundle."
+            )
+        try:
+            ctx.load_verify_locations(cafile=str(_SUPABASE_CA_PATH))
+        except ssl.SSLError as exc:
+            raise RuntimeError(
+                f"Bundled Supabase CA is not a readable CA bundle: {_SUPABASE_CA_PATH}"
+            ) from exc
+    return ctx
+
+
 def get_engine():
     """Lazily create the async engine from settings (or the local SQLite file)."""
     global _engine
@@ -72,20 +162,13 @@ def get_engine():
         # Postgres (e.g. Supabase) requires TLS. asyncpg takes an SSLContext
         # via connect_args; keep the DATABASE_URL itself scheme-only
         # (postgresql+asyncpg://...) so no duplicate ssl kwarg is passed.
+        # The context verifies the server (CERT_REQUIRED + hostname check)
+        # against the system CA store plus the pinned Supabase roots —
+        # see build_ssl_context().
         if url.startswith("sqlite"):
             connect_args = {"check_same_thread": False}
         elif url.startswith("postgresql"):
-            import ssl
-
-            # Supabase Postgres presents a certificate chain the container's
-            # CA bundle cannot verify (self-signed cert in chain). Traffic
-            # stays TLS-encrypted; only chain verification is skipped.
-            # Keep the DATABASE_URL itself scheme-only
-            # (postgresql+asyncpg://...) so no duplicate ssl kwarg is passed.
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            connect_args = {"ssl": ctx}
+            connect_args = {"ssl": build_ssl_context(url)}
         else:
             connect_args = {}
         _engine = create_async_engine(url, connect_args=connect_args)
@@ -186,6 +269,13 @@ _DASHBOARD_COLUMNS: tuple[tuple[str, str, str], ...] = (
     # 006_claude_model: the clinic's own model choice (NULL = platform
     # default); see llm.MODEL_OPTIONS for the verified ids.
     ("clinics", "llm_model", "VARCHAR(128)"),
+    # 007_whatsapp_worker: the delivery worker's retry bookkeeping on
+    # messages, and the §24 quarantine text on webhook_events (the
+    # column mark_webhook_event_failed writes; it was missing, so a
+    # failed webhook event crashed its own quarantine path).
+    ("messages", "send_attempts", "INTEGER DEFAULT 0"),
+    ("messages", "next_attempt_at", "TIMESTAMPTZ"),
+    ("webhook_events", "last_error", "TEXT"),
 )
 
 

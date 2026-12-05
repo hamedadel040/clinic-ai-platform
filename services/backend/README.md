@@ -136,6 +136,7 @@ See `.env.example` (placeholder names only). The important ones:
 | Variable | Default | Meaning |
 |---|---|---|
 | `DATABASE_URL` | _(local SQLite `var/clinic.db`)_ | Async SQLAlchemy URL (`sqlite+aiosqlite:///...` or `postgresql+asyncpg://...`) |
+| `DATABASE_SSL_CA_FILE` | _(empty)_ | Path to a PEM CA bundle used to verify the Postgres server's TLS certificate (in addition to the system CA store). Empty = the bundled Supabase roots (`app/core/certs/supabase-ca.pem`) for Supabase hosts, system store only otherwise. Set after a Supabase root rotation, before the bundle is re-pinned. A missing/unreadable file fails startup instead of connecting unverified — Postgres TLS is always verified (`CERT_REQUIRED` + hostname check), see `app/core/db.py:build_ssl_context` |
 | `AUTH_SECRET` | `dev-only-change-me` | HMAC secret for dev tokens — set a long random value outside local dev |
 | `DEV_MODE` | `false` | Enables `POST /auth/dev-token` |
 | `DEFAULT_TENANT_ID` | `00000000-...-0001` | Tenant when no `X-Tenant-Id` header is sent |

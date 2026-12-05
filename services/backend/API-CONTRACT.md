@@ -14,10 +14,18 @@ under `/api`. Base URL (production): `https://backend-production-b97c4a17.up.rai
 ## Conventions
 
 - **Auth**: `Authorization: Bearer <access_token>` on every endpoint
-  except `POST /api/auth/register|login|forgot-password|reset-password`
-  and `POST /api/jobs/run` (shared secret, see §Jobs). Tokens are
+  except `POST /api/auth/register|login|forgot-password|reset-password`,
+  `POST /api/jobs/run` (shared secret, see §Jobs) and the direct agent
+  endpoints `POST /agent/clinic/chat|handback` (staff Bearer token OR
+  the shared service token, see §Agent endpoints). Tokens are
   HMAC-signed (stdlib only, `app/core/security.py`), 12 h, and carry
-  `sub` (user id), `tenant_id`, `role`, `auth_version`.
+  `sub` (user id), `tenant_id`, `role`, `auth_version`. The legacy
+  inbox / pages / social routes (`/conversations…`, `/facebook/…`,
+  `/social/…`, `/messenger/…`, `/whatsapp/flows…`,
+  `/message-templates…`) take the same Bearer staff token
+  (`app/modules/identity/deps.py`, audit §3c fix 2026-12-05); the
+  `X-Tenant-Id` / `X-User-Id` / `X-Role` / `X-Permissions` headers
+  they used to trust are now ignored.
 - **Tenant**: the token's `tenant_id` is authoritative. `X-Tenant-Id`
   headers are ignored. Every row is filtered by `tenant_id` (and
   `clinic_id` where present). A non-admin asking for another clinic's
@@ -492,9 +500,10 @@ dashboard shape was needed.
 | Route | Notes |
 |---|---|
 | `GET /health` | Liveness. |
-| `GET /agent/clinic/tools`, `POST /agent/clinic/chat` | Agent turn (no message persistence). Chat takes `tenant_id` or `X-Tenant-Id`; dashboard simulator should prefer `POST /api/agent/simulate`. |
+| `GET /agent/clinic/tools` | Tool vocabulary, names only, public. |
+| `POST /agent/clinic/chat`, `POST /agent/clinic/handback` | Agent turn — **auth required** (audit §3c, 2026-12-05): a staff Bearer token (token tenant authoritative; a body/header `tenant_id` that disagrees → **403**) **or** the shared service token `AGENT_SERVICE_TOKEN` (`X-Agent-Service-Token` header, constant-time compare; unset = service-token auth disabled). The webhook worker and the dashboard simulator run turns in-process and never call these over HTTP; prefer `POST /api/agent/simulate` from the dashboard. |
 | `POST /auth/dev-token` | **Dev only** (404 unless `DEV_MODE=true`). |
-| `GET /conversations`, `GET /inbox`, `GET /conversations/{id}/messages`, `POST /conversations/{id}/messages`, `…/assign`, `…/close`, `…/read`, `…/list-state`, `POST /conversations/{id}/media`, `…/reaction`, `POST /conversations/messages/reconcile`, `GET /conversations/stream` (SSE) | Full inbox feature set — but authenticated by **dev headers** (`X-Tenant-Id` / `X-User-Id` / `X-Role`, see `app/modules/identity/deps.py`), not Bearer tokens. The `/api/conversations…` wrappers are the Bearer-authenticated subset (list / thread / staff reply / bot-paused). The dashboard needs the dev-header inbox routes migrated to Bearer auth before it can use assign/close/read/SSE — see §Gaps. |
+| `GET /conversations`, `GET /inbox`, `GET /conversations/{id}/messages`, `POST /conversations/{id}/messages`, `…/assign`, `…/close`, `…/read`, `…/list-state`, `POST /conversations/{id}/media`, `…/reaction`, `POST /conversations/messages/reconcile`, `GET /conversations/stream` (SSE) | Full inbox feature set — **Bearer staff token** (audit §3c, 2026-12-05): the token is verified against the DB (active user, `auth_version`, tenant membership) and permissions come from the membership role (owner/manager: `conversations:read/write`, `pii:read`, `settings:write`; reception: same minus `settings:write`). `X-Tenant-Id` / `X-User-Id` / `X-Role` / `X-Permissions` headers are ignored. The `/api/conversations…` wrappers are the Bearer-authenticated subset (list / thread / staff reply / bot-paused). |
 | `POST /webhooks/{channel}`, `GET /webhooks/{channel}`, `POST /webhooks/meta/page` | Channel webhooks (below). |
 | `GET /webchat/{public_key}/messages`, `POST …` | Public webchat. |
 | `GET /message-templates…` | Template governance. |
@@ -590,6 +599,8 @@ Config: `JOBS_RUN_SECRET` added to `app/core/config.py` and
 `ANTHROPIC_BASE_URL`, `LLM_MAX_TOKENS` also in `app/core/config.py`
 and `.env.example` (see §Models — Claude).
 
+Postgres TLS is always verified (`CERT_REQUIRED` + hostname check); for Supabase hosts the bundled roots in `app/core/certs/supabase-ca.pem` are trusted in addition to the system CA store. `DATABASE_SSL_CA_FILE` in `app/core/config.py` and `.env.example` overrides that bundle (e.g. after a Supabase root rotation); a missing/unreadable file fails startup instead of connecting unverified.
+
 ## Tests
 
 `tests/test_dashboard_api.py` — 12 tests (auth incl. logout-revokes
@@ -641,12 +652,11 @@ normalised to UTC (Postgres behaviour unchanged).
    from, WhatsApp until a worker exists (the same gap the assembly
    already documented; the job runner and the agent fan-out are wired
    to the exact points a worker would call).
-3. **Inbox extras still on dev-header auth.** Assign / close / mark
-   read / reactions / media upload / SSE stream exist only on the
-   reused inbox router, which authenticates by `X-*` headers, not
-   Bearer tokens. Migrating `app/modules/identity/deps.py` to accept
-   Bearer session tokens would unify this; the `/api` wrappers cover
-   only list / thread / reply / pause.
+3. **Inbox extras still on dev-header auth — RESOLVED 2026-12-05
+   (audit §3c).** The reused inbox router now takes the same Bearer
+   staff token as `/api` (see §Conventions); assign / close / mark
+   read / reactions / media upload are usable by the dashboard with a
+   session token. The SSE stream already took a Bearer token.
 4. **No MFA.** The dashboard has `mfa.jsx` / `authMfa*` (Base44);
    this API has password-only sessions. TOTP would be a new
    `users.totp_secret` + challenge step on login.

@@ -19,6 +19,13 @@ class Settings(BaseSettings):
     # --- this assembly -------------------------------------------------
     # Empty = local SQLite file ``var/clinic.db`` under the backend root.
     database_url: str = ""
+    # Path to a PEM CA bundle used to verify the Postgres server's TLS
+    # certificate (in addition to the system CA store). Empty = the
+    # bundled Supabase roots (app/core/certs/supabase-ca.pem) for
+    # Supabase hosts, system store only otherwise. Set this after a
+    # Supabase root rotation, before the bundle is re-pinned. A missing
+    # or unreadable file fails startup instead of connecting unverified.
+    database_ssl_ca_file: str = ""
     # HMAC secret for the dev auth tokens (stream + webchat visitor tokens).
     # MUST be set to a long random value outside local dev.
     auth_secret: str = "dev-only-change-me"
