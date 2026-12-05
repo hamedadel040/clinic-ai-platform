@@ -203,6 +203,37 @@ end-to-end in one conversation: run 1's booking turn never arrived,
 run 2's booking turn hit L1+L2. Re-test after the L1–L4 fixes, with
 ≥60s spacing between turns.
 
+UPDATE — run 3 (2026-12-05, fixed code commit `ca300d54`, patient
++966500000003, 75s spacing): all 6 turns answered, 0 × 429, 0 ×
+grounding false positives, tokens/turn ~10k (was ~19k — fewer rounds
+after the dedupe + prompt nudges). Turn 1 veneer info grounded with a
+single tool call; price question grounded with a single tool call;
+medical handover clean (0 tokens); reschedule/cancel correctly
+reported no appointment. BUT the booking itself never happened: the
+model asked the patient to pick a time + confirm a full name, and the
+scripted flow never answered. Two new findings:
+
+### L5. Slot list truncated at 8 — the agent invents "taken" / "doesn't exist" (HIGH)
+`_free_slots_for_day(..., limit=8)` returned only the first 8 slots.
+A 60-minute service on a 09:00–21:00 day shows 09:00–16:00 only, so
+the model told the patient "بكرة الساعة ٥ العصر محجوزة" and later
+"مافي ٧ الليل" — while the appointments table was EMPTY. The
+grounding check cannot catch this: every numeral the model quoted WAS
+in the tool result; the tool lied by omission. Fix (commit 3):
+limit 8 → 24 (a full day at 30-minute steps), plus a prompt rule —
+a time missing from the list is NOT "taken", offer the closest
+available instead. Test: `TestFreeSlotsCoverTheWholeDay` in
+`test_clinic_booking_brain.py` (12 slots for a 12-hour day, 17:00 /
+19:00 / 20:00 labels present).
+
+### L6. Model asks for the patient's full name before booking (note, not a bug)
+Turn 2 asked "أكّد لي اسمك الكامل عشان أحجز" even though the request
+carried `patient_name: "مريض الاختبار"` — the context line DOES show
+it (`_context_lines` includes `اسم المريض:`), but "مريض الاختبار" is
+obviously a placeholder, so asking for a real name is reasonable.
+In production the name comes from the WhatsApp profile. No fix; the
+next live run answers the name question conversationally.
+
 ## Repo divergence found while branching
 `main` on GitHub (@3b9dd7ea) does NOT contain `webhook_reply.py`,
 `app/routers/dashboard.py` (jobs runner + `/api/jobs/run`),

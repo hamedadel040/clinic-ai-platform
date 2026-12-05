@@ -237,7 +237,13 @@ async def _free_slots_for_day(
     duration_minutes: int,
     doctor: Doctor | None,
     doctors: list[Doctor],
-    limit: int = 8,
+    # A full working day at 30-minute steps is 24 slots (09:00-21:00).
+    # The old cap of 8 truncated the day: a 60-minute service only ever
+    # showed 09:00-16:00, so the model told a live patient that 17:00
+    # was "taken" and that 19:00 "doesn't exist" — both were free
+    # (live test run 3, 2026-12-05). The cap must cover the whole day,
+    # or the list lies by omission.
+    limit: int = 24,
 ) -> list[dict]:
     """Free slots for one day, earliest first (labels ready to quote)."""
     now = _clinic_now(ctx)

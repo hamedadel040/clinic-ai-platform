@@ -174,6 +174,45 @@ class TestBookingGuards(unittest.IsolatedAsyncioTestCase):
             )
         ).scalars().all()
         self.assertTrue(all(j.kind != "reminder_24h" for j in remaining))
+class TestFreeSlotsCoverTheWholeDay(unittest.IsolatedAsyncioTestCase):
+    """get_free_slots must not truncate the day (live bug, run 3).
+
+    With the old cap of 8, a 60-minute service on a 09:00-21:00 day only
+    ever showed 09:00-16:00 — the model then told a live patient that
+    17:00 was "taken" and 19:00 "doesn't exist", while the appointments
+    table was empty. The cap is now 24 (a full day at 30-minute steps).
+    """
+
+    async def asyncSetUp(self):
+        self.session = await make_session()
+        self.seed = await seed_clinic(self.session)
+        self.ctx = _ctx(self.session, self.seed["clinic"])
+
+    async def asyncTearDown(self):
+        await self.session.close()
+
+    async def test_evening_slots_are_listed(self):
+        from datetime import date as _date
+
+        clinic = self.seed["clinic"]
+        clinic.working_hours = [
+            {"weekday": d, "open": "09:00", "close": "21:00"} for d in range(7)
+        ]
+        await self.session.flush()
+        day = _date.today() + timedelta(days=3)
+        result = await appointments._get_free_slots(
+            self.ctx,
+            date=day.isoformat(),
+            service_id=str(self.seed["veneer"].id),
+        )
+        self.assertEqual(len(result["days"]), 1)
+        slots = result["days"][0]["slots"]
+        labels = [s["label"] for s in slots]
+        # 60-minute steps over 09:00-21:00: 12 slots, 09:00 through 20:00.
+        self.assertEqual(len(slots), 12)
+        self.assertTrue(any("5:00 م" in label for label in labels))
+        self.assertTrue(any("7:00 م" in label for label in labels))
+        self.assertTrue(any("8:00 م" in label for label in labels))
 
 
 if __name__ == "__main__":
