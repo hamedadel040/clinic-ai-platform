@@ -408,6 +408,12 @@ class ClinicAgentJob(AppendOnlyCreatedAtMixin, TenantMixin, Base):
     # failed; backoff 5m → 30m → 2h). ``attempts`` counts runs, not enqueues.
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # P1-5: when this runner claimed the job (``status='running'``). The
+    # claim is a lease, not a permanent state — a runner that dies after
+    # claiming leaves the row 'running', and a later run may reclaim it
+    # once ``claimed_at`` is older than JOB_CLAIM_LEASE_MIN. NULL unless
+    # the job is currently claimed.
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class LlmUsage(TenantMixin, AppendOnlyCreatedAtMixin, Base):

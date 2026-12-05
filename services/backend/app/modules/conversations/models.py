@@ -137,6 +137,20 @@ class Message(TenantMixin, AppendOnlyCreatedAtMixin, WorkspaceScopeMixin, Base):
             "status",
             "created_at",
         ),
+        # P1-5: one message per job. ``idempotency_key`` is ``job:<job id>``
+        # for job sends (see app/routers/dashboard.py); the partial unique
+        # index is the hard guarantee that two runners can never queue the
+        # same job's message twice, even if a claim lease expires mid-run
+        # and both runners send. NULL for every other message, which never
+        # collides (Postgres and SQLite both treat NULLs as distinct).
+        Index(
+            "uq_messages_tenant_idempotency_key",
+            "tenant_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+            sqlite_where=text("idempotency_key IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -158,6 +172,11 @@ class Message(TenantMixin, AppendOnlyCreatedAtMixin, WorkspaceScopeMixin, Base):
     )
     # Provider message id; unique per tenant for ingest idempotency.
     channel_message_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # P1-5: idempotency key of the producer that queued this message, e.g.
+    # ``job:<job id>`` for a scheduled job send. Unique per tenant (partial
+    # unique index, NULLs never collide): a retried or double-claimed job
+    # converges on the existing row instead of queueing a second message.
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     body: Mapped[str | None] = mapped_column(Text, nullable=True)
     media_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     media_type: Mapped[str | None] = mapped_column(String(31), nullable=True)

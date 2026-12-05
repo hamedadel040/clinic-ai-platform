@@ -61,7 +61,8 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import anyio
@@ -111,6 +112,11 @@ KNOWN_MODULES = (
 )
 JOB_RETRY_DELAYS_MIN = (5, 30, 120)
 MAX_JOB_ATTEMPTS = 3
+# P1-5: a job claim is a lease. A runner that dies after claiming leaves
+# the job "running"; after this many minutes another run may reclaim it.
+# Attempts were already bumped by the claim, so a repeatedly-crashing job
+# still ends "failed" after MAX_JOB_ATTEMPTS instead of retrying forever.
+JOB_CLAIM_LEASE_MIN = 10
 SESSION_TTL_SECONDS = 12 * 3600
 
 
@@ -2998,6 +3004,68 @@ async def list_jobs(
     return {"jobs": [_job_out(j) for j in rows]}
 
 
+def job_idempotency_key(job: ClinicAgentJob) -> str:
+    """Deterministic idempotency key for the one message a job may send.
+
+    One job sends at most one message, so the job id alone identifies it.
+    The key is stored on the queued ``Message`` (partial unique index on
+    (tenant_id, idempotency_key)) so a re-run converges on the existing
+    row instead of queueing a second message.
+    """
+    return f"job:{job.id}"
+
+
+async def claim_job(
+    session: AsyncSession, job: ClinicAgentJob, *, now: datetime | None = None
+) -> bool:
+    """Atomically claim one due job for this runner (P1-5).
+
+    A single ``UPDATE ... WHERE status='pending'`` (or a stale ``'running'``
+    lease) is the claim: the database applies it to at most one row and
+    reports how many rows matched, so of two concurrent runners exactly
+    one gets rowcount 1 and proceeds. Portable — no ``FOR UPDATE SKIP
+    LOCKED``, which SQLite lacks. The claim also bumps ``attempts`` (one
+    claim = one run) and is committed at once, so the losing runner sees
+    it immediately instead of blocking on a row lock until the batch ends.
+    Returns True only for the runner that won the claim.
+    """
+    now = now or datetime.now(UTC)
+    lease_cutoff = now - timedelta(minutes=JOB_CLAIM_LEASE_MIN)
+    result = await session.execute(
+        update(ClinicAgentJob)
+        .where(
+            ClinicAgentJob.id == job.id,
+            ClinicAgentJob.tenant_id == job.tenant_id,
+            ClinicAgentJob.clinic_id == job.clinic_id,
+            ClinicAgentJob.run_at <= now,
+            or_(
+                ClinicAgentJob.status == "pending",
+                (ClinicAgentJob.status == "running")
+                & (ClinicAgentJob.claimed_at.is_not(None))
+                & (ClinicAgentJob.claimed_at < lease_cutoff),
+            ),
+        )
+        .values(
+            status="running",
+            claimed_at=now,
+            attempts=ClinicAgentJob.attempts + 1,
+        )
+        # No in-Python criteria evaluation: the ORM's default
+        # synchronize_session evaluates the WHERE against the session's
+        # objects, and SQLite returns naive datetimes, so ``run_at <=
+        # now`` (aware) raises TypeError there. The claim is decided by
+        # the database (rowcount) and the winner is refreshed below.
+        .execution_options(synchronize_session=False)
+    )
+    if (result.rowcount or 0) != 1:
+        return False
+    await session.commit()
+    # The UPDATE ran on the row, not on this ORM object — reload it so
+    # the attempts count (and status) read below are the claimed values.
+    await session.refresh(job)
+    return True
+
+
 async def _send_job_message(
     session: AsyncSession, clinic: Clinic, job: ClinicAgentJob,
     body: str, template_name: str | None = None,
@@ -3005,7 +3073,15 @@ async def _send_job_message(
 ) -> None:
     """Queue one job's outbound message (WhatsApp) through the same
     policy-checked ``add_message`` path as a staff reply. The provider
-    send itself is the outbox worker's job — this only durably queues it."""
+    send itself is the outbox worker's job — this only durably queues it.
+
+    The send carries the job's idempotency key, and runs inside a
+    savepoint: if a lease-overlap race let a second runner queue this
+    job's message first, the unique index refuses the second insert and
+    only the savepoint rolls back (the session stays usable); the
+    already-queued message is then the send, so no duplicate is ever
+    created.
+    """
     customer = await CustomerService.get_or_create_by_identity(
         session, clinic.tenant_id, channel="whatsapp",
         external_id=job.patient_phone,
@@ -3013,11 +3089,26 @@ async def _send_job_message(
     conversation = await ConversationService.get_or_create(
         session, clinic.tenant_id, customer_id=customer.id, channel="whatsapp",
     )
-    await ConversationService.add_message(
-        session, clinic.tenant_id, conversation_id=conversation.id,
-        direction="outbound", sender_type="ai", body=body,
-        template_name=template_name, template_vars=template_vars or {},
-    )
+    key = job_idempotency_key(job)
+    try:
+        async with session.begin_nested():
+            await ConversationService.add_message(
+                session, clinic.tenant_id, conversation_id=conversation.id,
+                direction="outbound", sender_type="ai", body=body,
+                template_name=template_name, template_vars=template_vars or {},
+                idempotency_key=key,
+            )
+    except IntegrityError:
+        existing = (await session.execute(
+            select(Message).where(
+                Message.tenant_id == clinic.tenant_id,
+                Message.idempotency_key == key,
+            )
+        )).scalar_one_or_none()
+        if existing is None:
+            raise
+        # Another runner queued this job's message first; that row is the
+        # send. Nothing more to do — the job completes as normal below.
 
 
 async def run_due_jobs_for_clinic(
@@ -3032,6 +3123,12 @@ async def run_due_jobs_for_clinic(
     template, which this assembly does not automate). Unknown kinds are
     ``cancelled`` (``module_disabled``). A failed job is retried with
     backoff (5m → 30m → 2h) and only marked ``failed`` after 3 attempts.
+
+    Concurrency (P1-5): two cron runs must never send one job's message
+    twice. Each job is first claimed with an atomic UPDATE (see
+    ``claim_job``) — only the claimer processes it — and the queued
+    message carries the job's idempotency key, so even a claim race that
+    slips through (a lease expiring mid-run) converges on one message.
     """
     from app.modules.ai.agents.clinic.jobs import (
         build_booking_confirmation,
@@ -3042,18 +3139,30 @@ async def run_due_jobs_for_clinic(
     )
 
     now = datetime.now(UTC)
+    lease_cutoff = now - timedelta(minutes=JOB_CLAIM_LEASE_MIN)
     jobs = (await session.execute(
         select(ClinicAgentJob).where(
             ClinicAgentJob.tenant_id == clinic.tenant_id,
             ClinicAgentJob.clinic_id == clinic.id,
-            ClinicAgentJob.status == "pending",
             ClinicAgentJob.run_at <= now,
+            # Due = pending, or a claim whose runner died (lease expired).
+            or_(
+                ClinicAgentJob.status == "pending",
+                (ClinicAgentJob.status == "running")
+                & (ClinicAgentJob.claimed_at.is_not(None))
+                & (ClinicAgentJob.claimed_at < lease_cutoff),
+            ),
         ).order_by(ClinicAgentJob.run_at).limit(limit)
     )).scalars().all()
     done = failed = skipped = retried = 0
     for job in jobs:
-        attempts = (job.attempts or 0) + 1
-        job.attempts = attempts
+        if not await claim_job(session, job, now=now):
+            # Another runner claimed this job first (or it stopped being
+            # due) — it owns the send; this run must not touch it.
+            continue
+        # The claim already bumped attempts (one claim = one run); this is
+        # the attempt number the retry policy below decides on.
+        attempts = job.attempts or 0
         try:
             if job.kind not in (
                 "booking_confirmation", "reminder_24h", "reminder_2h",
@@ -3061,6 +3170,7 @@ async def run_due_jobs_for_clinic(
                 "treatment_followup", "waitlist_offer", "recall_sweep",
             ):
                 job.status = "cancelled"
+                job.claimed_at = None
                 job.last_error = "module_disabled"
                 skipped += 1
                 continue
@@ -3077,6 +3187,7 @@ async def run_due_jobs_for_clinic(
                 job.payload = {**(job.payload or {}), "stale_patients": int(stale),
                                "sent": 0, "note": "recall sends are not automated"}
                 job.status = "done"
+                job.claimed_at = None
                 done += 1
                 continue
             appt = None
@@ -3102,6 +3213,7 @@ async def run_due_jobs_for_clinic(
                 )
                 entry.status = "offered"
                 job.status = "done"
+                job.claimed_at = None
                 done += 1
                 continue
             if appt is None:
@@ -3138,6 +3250,7 @@ async def run_due_jobs_for_clinic(
                     template_vars={"service": appt.service_name or "زيارتك"},
                 )
             job.status = "done"
+            job.claimed_at = None
             job.last_error = None
             done += 1
         except Exception as exc:  # noqa: BLE001 — one job must not stop the batch
@@ -3145,10 +3258,12 @@ async def run_due_jobs_for_clinic(
             if attempts < MAX_JOB_ATTEMPTS:
                 minutes = JOB_RETRY_DELAYS_MIN[min(max(attempts, 1) - 1, len(JOB_RETRY_DELAYS_MIN) - 1)]
                 job.status = "pending"
+                job.claimed_at = None
                 job.run_at = datetime.now(UTC) + timedelta(minutes=minutes)
                 retried += 1
             else:
                 job.status = "failed"
+                job.claimed_at = None
                 failed += 1
         await session.flush()
     await session.commit()
