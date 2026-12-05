@@ -83,12 +83,18 @@ class TestToolCallDedupe(unittest.IsolatedAsyncioTestCase):
                 clinic=self.seed["clinic"],
                 patient_phone=PATIENT_PHONE,
             )
-        # Both rounds are recorded (the model sees a result each time),
-        # but the tool itself ran once.
+        # All three rounds are recorded (the model sees a result each
+        # time), but the tool itself ran once — as the pre-fetch, before
+        # round 1; both model calls are served from the prefetch-seeded
+        # cache instead of re-dispatching.
         self.assertEqual(len(calls), 1)
-        self.assertEqual(len(result.tool_calls_made), 2)
+        self.assertEqual(calls[0][0], "search_services")
+        self.assertEqual(len(result.tool_calls_made), 3)
         self.assertEqual(result.tool_calls_made[0]["status"], "ok")
         self.assertEqual(result.tool_calls_made[1]["status"], "ok")
+        self.assertEqual(result.tool_calls_made[2]["status"], "ok")
+        self.assertTrue(result.timings["tools"][0]["prefetched"])
+        self.assertTrue(result.timings["tools"][1]["cached"])
         self.assertEqual(result.content, "الفينير متاح عندنا")
 
     async def test_different_arguments_still_dispatch_twice(self):

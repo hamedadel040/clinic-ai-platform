@@ -62,6 +62,9 @@ endpoint answers 503 instead of pretending to answer. See
   no server functions, no adapter needed.
 - **Backend** — Railway, from this repo, root `services/backend`.
   Needs `DATABASE_URL` (Supabase Postgres) and the `LLM_*` env vars.
+  Password-reset email needs the `SMTP_*` vars plus `DASHBOARD_URL`
+  (see `services/backend/.env.example`); without them the reset token
+  is stored but no email is sent.
 - **Database** — Supabase Postgres, project `hamedadel040's Project`
   (`prbfmxxgzelbpzphndoc`, eu-west-1). Migrations live in
   `services/backend/migrations/`; the inbox read model needs Postgres

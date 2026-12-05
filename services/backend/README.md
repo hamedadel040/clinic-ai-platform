@@ -95,7 +95,7 @@ tests/                     unittest suite (grounding/intake/state/tools/turn/smo
 | `POST /auth/dev-token` | Mint a staff token — **dev only**, 404 unless `DEV_MODE=true` |
 | `/api/…` | **Dashboard REST API** (auth, clinics, appointments, patients, staff, conversations, agent config + simulator, reports, jobs) — full contract in `API-CONTRACT.md` |
 | `POST /api/jobs/run` | External-cron job runner, `x-jobs-secret: $JOBS_RUN_SECRET` (503 when unset) |
-| `GET /files/{key}` | Serve a locally stored media object (dev signed-URL replacement) |
+| `GET /files/{key}` | Stored media — authenticated, tenant-scoped (Bearer <redacted> or signed `?exp=&sig=` URL; Supabase mode 302-redirects to a short-lived signed URL, local mode streams the file) |
 | `/conversations…` | Staff inbox (list, messages, send, assign, close, read, …) |
 | `/conversations/stream` | SSE inbox stream (JWT auth — see Postgres note) |
 | `/webhooks/{channel}`, `/webhooks/meta/page` | Channel webhooks (WhatsApp/Telegram/Messenger/Instagram/Facebook) |
@@ -136,15 +136,51 @@ See `.env.example` (placeholder names only). The important ones:
 | Variable | Default | Meaning |
 |---|---|---|
 | `DATABASE_URL` | _(local SQLite `var/clinic.db`)_ | Async SQLAlchemy URL (`sqlite+aiosqlite:///...` or `postgresql+asyncpg://...`) |
+| `DATABASE_SSL_CA_FILE` | _(empty)_ | Path to a PEM CA bundle used to verify the Postgres server's TLS certificate (in addition to the system CA store). Empty = the bundled Supabase roots (`app/core/certs/supabase-ca.pem`) for Supabase hosts, system store only otherwise. Set after a Supabase root rotation, before the bundle is re-pinned. A missing/unreadable file fails startup instead of connecting unverified — Postgres TLS is always verified (`CERT_REQUIRED` + hostname check), see `app/core/db.py:build_ssl_context` |
 | `AUTH_SECRET` | `dev-only-change-me` | HMAC secret for dev tokens — set a long random value outside local dev |
 | `DEV_MODE` | `false` | Enables `POST /auth/dev-token` |
 | `DEFAULT_TENANT_ID` | `00000000-...-0001` | Tenant when no `X-Tenant-Id` header is sent |
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | _(empty)_ | OpenAI-compatible chat-completions endpoint for the clinic agent |
 | `LLM_TIMEOUT_SECONDS` | `45` | Per-call model timeout (turn deadline is 45s) |
-| `STORAGE_LOCAL_ROOT` | `var/media` | Local media directory |
+| `STORAGE_SUPABASE_URL` / `STORAGE_SUPABASE_SERVICE_ROLE_KEY` / `STORAGE_SUPABASE_BUCKET` | _(empty)_ | **Object storage (Supabase Storage, private bucket)** — all three set = patient files live in the bucket with short-lived signed URLs; any empty = local dev fallback. See "Object storage" below |
+| `STORAGE_SIGNED_URL_TTL_SECONDS` | `3600` | Default lifetime of a signed URL (seconds) |
+| `STORAGE_LOCAL_ROOT` | `var/media` | Local media directory — **dev-only fallback**, never used when the Supabase vars above are set |
 | `SLA_FIRST_RESPONSE_MINUTES` | `60` | Inbox first-response SLA clock |
 | `WHATSAPP_/MESSENGER_/INSTAGRAM_…_VERIFY_TOKEN`, `…_APP_SECRET`, `META_APP_ID`, `*_WEBHOOK_SECRET` | _(empty)_ | Channel webhook verification (from Meta / providers) |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USERNAME` / `SMTP_PASSWORD` / `SMTP_USE_TLS` / `SMTP_FROM` | _(empty)_ / `587` / _(empty)_ / _(empty)_ / `true` / _(SMTP_USERNAME)_ | Password-reset mailer (plain SMTP, stdlib only — `app/core/mailer.py`); empty `SMTP_HOST` = mailer disabled, reset links are not sent |
+| `DASHBOARD_URL` | _(empty)_ | Public base URL of the dashboard (no trailing slash); the reset email links to `{DASHBOARD_URL}/reset-password?token=<token>` — empty = mailer disabled |
 | `MEDIA_SCANNER_CONFIGURED` / `MEDIA_SCANNER_HOST` / `MEDIA_SCANNER_PORT` | `false` / `127.0.0.1` / `8080` | External media scanner; off = attachments stay `pending` and the image gate refuses them |
+
+## Object storage (patient files)
+
+Patient photos, documents and voice notes live in a **private Supabase
+Storage bucket** (the same Supabase project that hosts Postgres) — never
+on local disk in production:
+
+* Uploads (inbound media ingest, avatars, outbound/publish staging) go to
+  the bucket under a tenant-scoped key (`<tenant-id>/media/…`, `…/avatars/…`,
+  `social-outbox/<tenant-id>/…`, `outbound-media/<tenant-id>/…`), so the
+  owner of any key is computable from the key alone.
+* Downloads are **short-lived signed URLs**: `storage.signed_url(key)`
+  asks Supabase to sign the object (`POST /storage/v1/object/sign/…`,
+  default 1h, `STORAGE_SIGNED_URL_TTL_SECONDS`); the local fallback mints
+  an HMAC `?exp=&sig=` URL instead. Nothing public, no long-lived links.
+* `GET /files/{key}` enforces access before serving a byte: a staff
+  **Bearer <redacted>** whose tenant matches the key's owner, or a valid
+  signed URL. Unauthenticated → 401, cross-tenant → 403, unknown or legacy
+  unscoped key → 404. With Supabase configured it 302-redirects to a fresh
+  signed URL instead of streaming bytes through the app server.
+* **Activation (Hamed):** in the Supabase dashboard create a **Private**
+  bucket (e.g. `clinic-files`), then set `STORAGE_SUPABASE_URL`,
+  `STORAGE_SUPABASE_SERVICE_ROLE_KEY` and `STORAGE_SUPABASE_BUCKET` on
+  Railway. No Storage RLS policy needs to grant access — the backend is
+  the only reader/writer (service-role key) and hands out signed URLs.
+  Until those three are set the local dev fallback stays active and logs
+  a warning on startup; storage is NOT active without them.
+
+The clinic agent's image gate is unchanged: a clinical photo still hands
+over to a human with reason `medical` — never diagnosed, never described
+back as a diagnosis (`app/modules/ai/agents/clinic/image_gate.py`).
 
 ## Shims — what was faked and what production must replace
 
@@ -161,7 +197,7 @@ shims are local.
 | `app/core/errors.py` | **Real** (same names/shapes) | — |
 | `app/core/model_kit.py` (mixins) | **Real** | — |
 | `app/core/pagination.py` | **Real** (base64 keyset cursors) | — |
-| `app/core/storage.py` | **Minimal** (local filesystem; `/files/` URLs) | Real object store + signed URLs |
+| `app/core/storage.py` | **Real** (Supabase Storage private bucket + short-lived signed URLs; local filesystem fallback is dev-only) | — |
 | `app/core/security.py` | **Minimal** (HMAC tokens, stdlib) | Real JWT issuer/verifier |
 | `app/modules/identity/deps.py` | **Stub — DEV ONLY** (trusts `X-Tenant-Id`/`X-User-Id`/`X-Permissions` headers) | Real JWT auth + permission checks |
 | `app/modules/identity/models.py`, `platform/models.py`, `customers/models.py`, `operations/models.py` | **Minimal** (tables the inbox reads/writes) | Platform tables |
@@ -192,11 +228,20 @@ shims are local.
   (read model) and `/conversations/stream` fail. Use Postgres for any
   real inbox use (`DATABASE_URL=postgresql+asyncpg://…`; note
   `asyncpg` is not in `requirements.txt` yet — add it when switching).
-* **No outbox consumer.** `outbox_events` rows accumulate (AI hook,
-  SLA worker, notifications). No worker drains them yet.
-* **No follow-up worker.** `clinic_agent_jobs` rows (booking
-  confirmations, reminders, no-show follow-up, post-visit) are
-  enqueued by the booking tools; nothing sends them yet.
+* **WhatsApp worker exists — activate it, then schedule it.**
+  `app/modules/conversations/worker.py` drains pending webhook
+  events (agent fan-out) and queued outbound WhatsApp messages on
+  every `POST /api/jobs/run` (see API-CONTRACT.md §WhatsApp worker).
+  It needs WhatsApp credentials (`WHATSAPP_ACCESS_TOKEN` +
+  `WHATSAPP_PHONE_NUMBER_ID`, or a connected Integration row) and a
+  scheduler hitting the endpoint every 5–10 min
+  (`docs/whatsapp-cron.yml`, `scripts/whatsapp-cron.sh`). Without
+  either, messages queue and the cron reports
+  `skipped_no_credentials`.
+* **No outbox consumer for the remaining event types.**
+  `outbox_events` rows other than `webhook.ingest` accumulate (AI
+  hook, SLA worker, notifications). The webhook drain marks its own
+  `webhook.ingest` rows processed.
 * **No media scanner / Redis / guardrail / consent store** (see shims).
 * **No alembic wiring.** `migrations/versions/` holds the verbatim
   inbox index migration for reference; `auto_create_tables` creates

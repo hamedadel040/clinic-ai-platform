@@ -102,7 +102,9 @@ class CustomerProfileService:
             ):
                 if profile.get(src) is not None:
                     extra[dst] = profile[src]
-            key = await CustomerProfileService._copy_avatar(profile.get("profile_pic"), storage)
+            key = await CustomerProfileService._copy_avatar(
+                profile.get("profile_pic"), storage, tenant_id=tenant_id
+            )
             if key:
                 extra["avatar_key"] = key
             identity.extra = extra
@@ -165,7 +167,9 @@ class CustomerProfileService:
                 identity.extra = extra
                 return False
             extra["profile_ok"] = True
-            key = await CustomerProfileService._copy_avatar(profile.get("profile_pic"), storage)
+            key = await CustomerProfileService._copy_avatar(
+                profile.get("profile_pic"), storage, tenant_id=tenant_id
+            )
             if key:
                 extra["avatar_key"] = key
             identity.extra = extra
@@ -194,7 +198,9 @@ class CustomerProfileService:
         )
 
     @staticmethod
-    async def _copy_avatar(url: str | None, storage: Any = None) -> str | None:
+    async def _copy_avatar(
+        url: str | None, storage: Any = None, *, tenant_id: Any = None
+    ) -> str | None:
         if not url:
             return None
         try:
@@ -203,7 +209,13 @@ class CustomerProfileService:
             mime = check_media_policy(content_type=fetched.content_type, size=len(fetched.data))
             if mime not in _AVATAR_TYPES:
                 return None
-            stored = await store.store(fetched, prefix="avatars", original_url=url)
+            stored = await store.store(
+                fetched,
+                prefix="avatars",
+                original_url=url,
+                # Tenant-scoped key so GET /files/<key> can check ownership.
+                tenant_id=str(tenant_id) if tenant_id is not None else None,
+            )
             return stored.storage_key if stored.durable else None
         except ValidationError:
             return None

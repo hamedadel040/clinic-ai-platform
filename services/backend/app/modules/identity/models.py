@@ -5,10 +5,12 @@ state, checked by the SSE stream auth), ``users`` (active flag +
 ``auth_version``, checked by the same), and ``tenant_users``
 (membership, checked by stream auth and the assign route).
 
-DEV AUTH WARNING: this assembly has no real login flow. ``deps.py``
-builds a ``TenantContext`` from request headers; these tables are only
-consulted by the stream auth path and the membership check in the
-assign route. Production must restore the platform's identity service.
+DEV AUTH NOTE (audit §3c, fixed 2026-12-05): ``deps.py`` now builds the
+``TenantContext`` from a verified Bearer staff token (DB-backed user +
+membership + role-derived permissions); the ``X-Tenant-Id`` /
+``X-User-Id`` / ``X-Role`` / ``X-Permissions`` headers are ignored.
+These tables are consulted by that auth path, by the SSE stream auth,
+and by the assign route.
 """
 
 from __future__ import annotations
@@ -69,3 +71,32 @@ class TenantUser(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(UTC)
     )
+
+
+class StaffInvitation(TimestampMixin, Base):
+    """An emailed invitation to join a clinic's staff.
+
+    Created by a clinic owner / platform admin; the invitee accepts it on
+    the dashboard's ``/register?invite=<token>`` page, which creates (or
+    links) their account and adds the ``tenant_users`` membership with the
+    invited role (manager/reception — never owner, never platform admin).
+    Only the token's SHA-256 is stored, never the token; a pending
+    invitation expires after 7 days. One pending invitation per
+    (tenant, email): re-inviting refreshes the token instead of duplicating.
+    """
+
+    __tablename__ = "staff_invitations"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "email", name="uq_staff_invitation_tenant_email"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
+    clinic_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
+    email: Mapped[str] = mapped_column(String(255), nullable=False)
+    role_code: Mapped[str] = mapped_column(String(63), nullable=False, default="reception")
+    # SHA-256 of the one-time token (see app.core.security.hash_reset_token).
+    token_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    invited_by_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)

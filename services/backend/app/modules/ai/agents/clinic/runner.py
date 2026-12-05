@@ -22,6 +22,7 @@ returning nothing.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -37,11 +38,33 @@ from app.modules.ai.agents.clinic.grounding import (
 from app.modules.ai.agents.clinic.ledger import facts_from_tool_calls
 from app.modules.ai.agents.clinic.llm import ModelClient, default_model_client
 from app.modules.ai.agents.clinic.models import Clinic
+from app.modules.ai.agents.clinic.prefetch import run_prefetch
 from app.modules.ai.agents.clinic.prompts import StyleDirective, compose_system_prompt
 from app.modules.ai.agents.clinic.tools import specs as tool_specs
 from app.modules.ai.agents.clinic.tools._shared import ToolContext
+from app.core.errors import DomainError
 
 logger = logging.getLogger(__name__)
+
+#: Tools safe to dispatch in parallel in one round: low-risk reads
+#: with NO write to the turn's session. ``get_free_slots`` is low-risk
+#: but records the pending booking on the session, and every
+#: medium-risk tool writes (draft / handover / waitlist) — those stay
+#: sequential, in order, on the turn's session. Each parallel call runs
+#: on its own fresh session (see ``SimpleRunner.session_factory``):
+#: concurrent ``session.execute`` on one AsyncSession is unsafe on
+#: asyncpg, and a fresh session is discarded uncommitted, so a read
+#: there can never leak a write into the turn.
+_PARALLEL_SAFE_TOOLS = frozenset(
+    {
+        "search_services",
+        "get_service_details",
+        "get_service_photos",
+        "get_clinic_info",
+        "get_my_appointments",
+        "find_clinic_playbook",
+    }
+)
 
 
 @dataclass
@@ -61,14 +84,88 @@ class AgentRunResult:
     # the handover row — the caller only needs to KNOW, not re-record).
     # None when the model never escalated.
     handover_reason: str | None = None
+    # Per-stage timings (seconds, wall clock) — latency instrumentation:
+    # ``model_calls`` is one entry per ``client.complete()`` call
+    # (round, kind, seconds, attempts, retry_wait_s, tokens), ``tools``
+    # is one entry per tool dispatch (name, seconds), ``regen_s`` /
+    # ``reask_s`` are the grounded-regen and empty-reply re-ask calls,
+    # ``prefetch_s`` is the deterministic pre-fetch before round 1.
+    timings: dict = field(default_factory=dict)
 
 
 class SimpleRunner:
     """Tool-loop runner over an injected ``ModelClient``."""
 
-    def __init__(self, client: ModelClient | None = None, *, max_iterations: int = 6):
+    def __init__(
+        self,
+        client: ModelClient | None = None,
+        *,
+        max_iterations: int = 6,
+        # Factory for fresh sessions used by the parallel tool batch
+        # (see _PARALLEL_SAFE_TOOLS): a fresh session per parallel call
+        # keeps concurrent ``session.execute`` off the turn's single
+        # session (unsafe on asyncpg). None = sequential dispatch only.
+        session_factory=None,
+    ):
         self.client = client or default_model_client()
         self.max_iterations = max_iterations
+        self.session_factory = session_factory
+        # Last run's per-call timings, kept on the instance: when a
+        # model call fails after retries the run() raises and no
+        # AgentRunResult exists — without this the failed call's
+        # seconds would vanish from the record entirely (found by the
+        # latency sweep: 5 model_error turns showed runner seconds
+        # with zero model calls). Adopted from the latency-probe branch
+        # (commit c568d39c).
+        self.last_model_calls: list[dict] = []
+
+    async def _complete(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None,
+        timeout: float,
+        *,
+        kind: str,
+        round_no: int,
+        timings_list: list[dict],
+    ):
+        """One model call, timed even when it fails.
+
+        Success appends the usual entry (seconds / attempts / retry
+        wait / tokens); a raise appends a ``failed: True`` entry with
+        the seconds spent and re-raises, so the caller can still see
+        where the time went.
+        """
+        started = time.monotonic()
+        entry: dict = {
+            "round": round_no,
+            "kind": kind,
+            "seconds": 0.0,
+            "attempts": None,
+            "retry_wait_s": 0.0,
+            "retry_statuses": [],
+            "tokens_in": 0,
+            "tokens_out": 0,
+        }
+        try:
+            response = await self.client.complete(
+                messages, tools=tools, timeout=timeout
+            )
+        except Exception:
+            entry["seconds"] = round(time.monotonic() - started, 3)
+            entry["failed"] = True
+            timings_list.append(entry)
+            self.last_model_calls = list(timings_list)
+            raise
+        entry["seconds"] = round(time.monotonic() - started, 3)
+        entry["attempts"] = (response.call_stats or {}).get("attempts", 1)
+        entry["retry_wait_s"] = (response.call_stats or {}).get("retry_wait_s", 0.0)
+        entry["retry_statuses"] = (response.call_stats or {}).get("statuses", [])
+        entry["tokens_in"] = int((response.usage or {}).get("prompt_tokens") or 0)
+        entry["tokens_out"] = int((response.usage or {}).get("completion_tokens") or 0)
+        timings_list.append(entry)
+        self.last_model_calls = list(timings_list)
+        return response
 
     async def run(
         self,
@@ -88,6 +185,10 @@ class SimpleRunner:
         image_urls: list[str] | None = None,
         timeout_seconds: float = 45.0,
         history: list[dict] | None = None,
+        # The booking being collected (service/doctor/day), when the
+        # coordinator loaded one — the prefetch uses it to resolve the
+        # service and the day without re-asking the model.
+        pending_booking: dict | None = None,
     ) -> AgentRunResult:
         run_id = uuid.uuid4()
         started = time.monotonic()
@@ -152,6 +253,28 @@ class SimpleRunner:
         tokens_out = 0
         draft: str | None = None
         handover_reason: str | None = None
+        # Latency instrumentation (see AgentRunResult.timings).
+        model_call_timings: list[dict] = []
+        tool_call_timings: list[dict] = []
+        regen_s = 0.0
+        reask_s = 0.0
+        prefetch_s = 0.0
+        round_no = 0
+
+        def _build_timings() -> dict:
+            """Timings snapshot — also attached to a model failure, so a
+            turn that dies on retries still reports what it spent."""
+            return {
+                "model_calls": model_call_timings,
+                "model_total_s": round(sum(m["seconds"] for m in model_call_timings), 3),
+                "tools": tool_call_timings,
+                "tools_total_s": round(sum(t["seconds"] for t in tool_call_timings), 3),
+                "regen_s": regen_s,
+                "reask_s": reask_s,
+                "prefetch_s": prefetch_s,
+                "runner_total_s": round(time.monotonic() - started, 3),
+            }
+
         # Identical tool calls in one turn: the model sometimes re-asks
         # for a result it already has (a second search for the same
         # service). Re-dispatching is wasted work and, worse, a second
@@ -159,13 +282,93 @@ class SimpleRunner:
         # the cached outcome instead.
         tool_cache: dict[str, dict] = {}
 
+        # Deterministic pre-fetch (see prefetch.py): the lookups this
+        # turn would need anyway — service search, and free slots for a
+        # booking — run with the REAL tools before the first model call,
+        # so the model answers (or proposes) in one round instead of
+        # searching first. The outcomes ride the transcript as genuine
+        # tool calls with genuine results, and are recorded in
+        # tool_calls_made, so grounding and the verifier see the same
+        # facts as if the model had called the tools itself. The reply
+        # is still composed live by the model — nothing here writes
+        # patient-facing text.
+        import json as _json
+
+        _prefetch_started = time.monotonic()
+        prefetched = await run_prefetch(
+            ctx,
+            user_message=user_message if isinstance(user_message, str) else "",
+            pending_booking=pending_booking,
+            clinic_timezone=clinic.timezone,
+        )
+        prefetch_s = round(time.monotonic() - _prefetch_started, 3)
+        if prefetched:
+            _prefetch_calls = []
+            _prefetch_results = []
+            for _index, _item in enumerate(prefetched):
+                _call_id = f"prefetch-{uuid.uuid4().hex[:12]}-{_index}"
+                _outcome = _item["outcome"]
+                _cache_key = _json.dumps(
+                    {"name": _item["name"], "arguments": _item["arguments"]},
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    default=str,
+                )
+                tool_cache[_cache_key] = _outcome
+                tool_call_timings.append(
+                    {
+                        "name": _item["name"],
+                        "seconds": _item.get("seconds", 0.0),
+                        "cached": False,
+                        "prefetched": True,
+                    }
+                )
+                _record = {"name": _item["name"], "status": _outcome["status"]}
+                if _outcome["status"] == "ok":
+                    _record["result"] = _outcome["result"]
+                else:
+                    _record["error"] = _outcome.get("error")
+                tool_calls_made.append(_record)
+                self._collect_shown(
+                    _item["name"], _outcome, shown_service_ids, media
+                )
+                _prefetch_calls.append(
+                    {
+                        "id": _call_id,
+                        "type": "function",
+                        "function": {
+                            "name": _item["name"],
+                            "arguments": _json.dumps(
+                                _item["arguments"], ensure_ascii=False, default=str
+                            ),
+                        },
+                    }
+                )
+                _prefetch_results.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": _call_id,
+                        "content": _tool_result_text(_outcome),
+                    }
+                )
+            messages.append(
+                {"role": "assistant", "content": "", "tool_calls": _prefetch_calls}
+            )
+            messages.extend(_prefetch_results)
+
         for _round in range(self.max_iterations):
             if _remaining_timeout() <= 0:
                 # Turn budget spent: stop starting new model calls.
                 logger.info("clinic.runner_deadline run_id=%s", run_id)
                 break
-            response = await self.client.complete(
-                messages, tools=tool_specs.tool_schemas(), timeout=_remaining_timeout()
+            round_no = _round + 1
+            response = await self._complete(
+                messages,
+                tool_specs.tool_schemas(),
+                _remaining_timeout(),
+                kind="tool_loop",
+                round_no=round_no,
+                timings_list=model_call_timings,
             )
             tokens_in += int((response.usage or {}).get("prompt_tokens") or 0)
             tokens_out += int((response.usage or {}).get("completion_tokens") or 0)
@@ -175,20 +378,92 @@ class SimpleRunner:
             assistant_message: dict = {"role": "assistant", "content": response.content or ""}
             assistant_tool_calls = []
             tool_messages = []
-            for call in response.tool_calls:
-                import json as _json
+            # Phase 1 — dispatch. Cached outcomes are served in place;
+            # parallel-safe reads run concurrently, each on its own
+            # fresh session; everything else runs sequentially on the
+            # turn's session, in order. Without a session factory the
+            # parallel batch falls back to sequential dispatch.
+            import json as _json
 
-                cache_key = _json.dumps(
-                    {"name": call.name, "arguments": call.arguments},
+            def _cache_key(_call) -> str:
+                return _json.dumps(
+                    {"name": _call.name, "arguments": _call.arguments},
                     sort_keys=True,
                     ensure_ascii=False,
                     default=str,
                 )
-                if cache_key in tool_cache:
-                    outcome = tool_cache[cache_key]
+
+            _outcomes: dict[int, dict] = {}
+            _sequential: list = []
+            _parallel: list = []
+            for _idx, _call in enumerate(response.tool_calls):
+                if _cache_key(_call) in tool_cache:
+                    _outcomes[_idx] = tool_cache[_cache_key(_call)]
+                    tool_call_timings.append(
+                        {"name": _call.name, "seconds": 0.0, "cached": True}
+                    )
+                elif (
+                    _call.name in _PARALLEL_SAFE_TOOLS
+                    and self.session_factory is not None
+                ):
+                    _parallel.append((_idx, _call))
                 else:
-                    outcome = await tool_specs.dispatch(ctx, call.name, call.arguments)
-                    tool_cache[cache_key] = outcome
+                    _sequential.append((_idx, _call))
+            for _idx, _call in _sequential:
+                _tool_started = time.monotonic()
+                _outcome = await tool_specs.dispatch(ctx, _call.name, _call.arguments)
+                tool_call_timings.append(
+                    {
+                        "name": _call.name,
+                        "seconds": round(time.monotonic() - _tool_started, 3),
+                        "cached": False,
+                    }
+                )
+                tool_cache[_cache_key(_call)] = _outcome
+                _outcomes[_idx] = _outcome
+            if _parallel:
+
+                async def _parallel_one(_idx: int, _call):
+                    _started = time.monotonic()
+                    _fresh = self.session_factory()
+                    try:
+                        _fctx = ToolContext(
+                            session=_fresh,
+                            tenant_id=tenant_id,
+                            clinic=clinic,
+                            conversation_id=conversation_id,
+                            patient_phone=patient_phone,
+                            patient_name=patient_name,
+                        )
+                        return (
+                            _idx,
+                            await tool_specs.dispatch(_fctx, _call.name, _call.arguments),
+                            round(time.monotonic() - _started, 3),
+                        )
+                    finally:
+                        try:
+                            await _fresh.close()
+                        except Exception:  # noqa: BLE001 — close is best-effort
+                            pass
+
+                for _idx, _outcome, _secs in await asyncio.gather(
+                    *(_parallel_one(_idx, _call) for _idx, _call in _parallel)
+                ):
+                    _call = response.tool_calls[_idx]
+                    tool_call_timings.append(
+                        {
+                            "name": _call.name,
+                            "seconds": _secs,
+                            "cached": False,
+                            "parallel": True,
+                        }
+                    )
+                    tool_cache[_cache_key(_call)] = _outcome
+                    _outcomes[_idx] = _outcome
+            # Phase 2 — records and transcript, in the model's original
+            # call order (dispatch order never leaks into the transcript).
+            for _idx, call in enumerate(response.tool_calls):
+                outcome = _outcomes[_idx]
                 record = {"name": call.name, "status": outcome["status"]}
                 if outcome["status"] == "ok":
                     record["result"] = outcome["result"]
@@ -208,7 +483,18 @@ class SimpleRunner:
                     {
                         "id": call.id,
                         "type": "function",
-                        "function": {"name": call.name, "arguments": "{}"},
+                        # The REAL arguments, not "{}": the transcript is
+                        # the model's own memory of what it called, and
+                        # the gateway's Claude translation turns these
+                        # into the tool_use inputs it reasons from. An
+                        # empty-arguments echo made the model re-ask for
+                        # results it already had.
+                        "function": {
+                            "name": call.name,
+                            "arguments": _json.dumps(
+                                call.arguments, ensure_ascii=False, default=str
+                            ),
+                        },
                     }
                 )
                 tool_messages.append(
@@ -225,8 +511,13 @@ class SimpleRunner:
             # Ran out of rounds without a final message: ask for one,
             # if the budget allows.
             if _remaining_timeout() > 0:
-                response = await self.client.complete(
-                    messages, tools=None, timeout=_remaining_timeout()
+                response = await self._complete(
+                    messages,
+                    None,
+                    _remaining_timeout(),
+                    kind="final_after_rounds",
+                    round_no=round_no + 1,
+                    timings_list=model_call_timings,
                 )
                 tokens_in += int((response.usage or {}).get("prompt_tokens") or 0)
                 tokens_out += int((response.usage or {}).get("completion_tokens") or 0)
@@ -241,9 +532,15 @@ class SimpleRunner:
                     "content": "رد على المريض بجملة قصيرة — متسيبش الرسالة من غير رد.",
                 }
             )
-            response = await self.client.complete(
-                messages, tools=None, timeout=_remaining_timeout()
+            response = await self._complete(
+                messages,
+                None,
+                _remaining_timeout(),
+                kind="reask_empty",
+                round_no=round_no + 1,
+                timings_list=model_call_timings,
             )
+            reask_s = model_call_timings[-1]["seconds"]
             tokens_in += int((response.usage or {}).get("prompt_tokens") or 0)
             tokens_out += int((response.usage or {}).get("completion_tokens") or 0)
             draft = response.content
@@ -265,13 +562,20 @@ class SimpleRunner:
             if reason is not None and _remaining_timeout() > 0:
                 logger.info("clinic.grounding_regen reason=%s", reason)
                 messages.append({"role": "user", "content": CORRECTION_INSTRUCTION})
-                regen = await self.client.complete(
-                    messages, tools=None, timeout=_remaining_timeout()
+                regen = await self._complete(
+                    messages,
+                    None,
+                    _remaining_timeout(),
+                    kind="grounding_regen",
+                    round_no=round_no + 1,
+                    timings_list=model_call_timings,
                 )
+                regen_s = model_call_timings[-1]["seconds"]
                 tokens_in += int((regen.usage or {}).get("prompt_tokens") or 0)
                 tokens_out += int((regen.usage or {}).get("completion_tokens") or 0)
                 draft = regen.content or draft
 
+        self.last_model_calls = list(model_call_timings)
         return AgentRunResult(
             content=draft,
             tool_calls_made=tool_calls_made,
@@ -281,6 +585,7 @@ class SimpleRunner:
             tokens_out=tokens_out,
             run_id=run_id,
             handover_reason=handover_reason,
+            timings=_build_timings(),
         )
 
     @staticmethod

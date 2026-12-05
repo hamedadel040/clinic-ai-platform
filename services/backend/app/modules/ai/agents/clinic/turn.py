@@ -20,7 +20,11 @@ deltas):
 * The runner sees the thread's history (``history.py``), the booking
   being collected (``pending_booking``), the appointment in focus
   (``last_appointment_id``) and one digit-free line about the patient —
-  the agent remembers across turns instead of re-asking.
+  the agent remembers across turns instead of re-asking. Before its
+  first model call it also runs the deterministic pre-fetch
+  (``prefetch.py``): the service search — and free slots for a booking
+  — the turn would need anyway, so the model answers in one round
+  instead of searching first.
 * The clinic's dialect / response language / greeting feed the prompt
   when the caller doesn't supply a style directive.
 * State patch vocabulary is ``shown_services`` / ``sent_media``
@@ -173,6 +177,12 @@ class TurnOutcome:
     # filled slots, what was done, why, priority, channel/window. The
     # caller stores it on the handover row it records.
     handover_packet: dict | None = None
+    # Per-stage timings (seconds, wall clock) — latency instrumentation:
+    # total_s plus one key per stage (client_resolve_s, clinic_load_s,
+    # state_load_s, medical_gate_s, draft_s, context_load_s, runner_s,
+    # grounding_s, verifier_s, state_patch_s, handover_packet_s) and a
+    # nested ``runner`` dict from the runner (per model call + per tool).
+    timings: dict = field(default_factory=dict)
 
 
 async def _load_clinic(session: AsyncSession, tenant_id: uuid.UUID) -> Clinic | None:
@@ -508,6 +518,17 @@ async def run_clinic_turn(
 ) -> TurnOutcome:
     """One clinic turn through the whole stack."""
     started = time.monotonic()
+    # Latency instrumentation: stage durations (seconds) recorded here
+    # and attached to every TurnOutcome via _out().
+    _timings: dict = {}
+
+    def _out(**kwargs) -> TurnOutcome:
+        t = dict(_timings)
+        t["total_s"] = round(time.monotonic() - started, 3)
+        kwargs["timings"] = t
+        return TurnOutcome(**kwargs)
+
+    _t0 = time.monotonic()
     if model_client is not None:
         client = model_client
     else:
@@ -517,7 +538,43 @@ async def run_clinic_turn(
         from app.modules.ai.agents.clinic.llm_keys import model_client_for_tenant
 
         client = await model_client_for_tenant(session, params.tenant_id)
-    _runner = runner or SimpleRunner(client=client)
+    _timings["client_resolve_s"] = round(time.monotonic() - _t0, 3)
+    # Which model served this turn (the clinic's own choice, else the
+    # platform default) — latency numbers are meaningless without it.
+    _timings["model"] = getattr(client, "model", None) or None
+    if runner is None:
+        # The runner's parallel tool batch needs fresh sessions (one
+        # per parallel call — see runner._PARALLEL_SAFE_TOOLS). The
+        # production session factory; an injected runner belongs to its
+        # caller and keeps whatever factory it was built with.
+        from app.core.db import SessionLocal
+
+        _runner = SimpleRunner(client=client, session_factory=SessionLocal)
+    else:
+        _runner = runner
+
+    # The runner's HTTP client is owned by this turn when the turn
+    # resolved it itself (production path): close its pooled connection
+    # when the turn is done, in every exit path that used it. An
+    # injected runner or client belongs to its caller and is left alone.
+    _owned_client = model_client is None and runner is None
+
+    async def _close_owned_client() -> None:
+        """Close the turn-owned model client's pooled HTTP connection.
+
+        No-op when the client was injected (not ours) or never posted
+        (no pooled client was created). Best-effort: a close failure
+        must not fail the turn.
+        """
+        if not _owned_client:
+            return
+        _close = getattr(client, "aclose", None)
+        if _close is None:
+            return
+        try:
+            await _close()
+        except Exception:  # noqa: BLE001 — close is best-effort
+            pass
 
     turn = build_turn(
         body=params.body,
@@ -526,11 +583,15 @@ async def run_clinic_turn(
         transcript=params.transcript,
     )
 
+    _t0 = time.monotonic()
     clinic = await _load_clinic(session, params.tenant_id)
+    _timings["clinic_load_s"] = round(time.monotonic() - _t0, 3)
     if clinic is None:
-        return TurnOutcome(reply=None, blocked_reason="no_clinic_configured")
+        return _out(reply=None, blocked_reason="no_clinic_configured")
 
+    _t0 = time.monotonic()
     state = await load_state(session, params.tenant_id, params.conversation_id)
+    _timings["state_load_s"] = round(time.monotonic() - _t0, 3)
     state_version = state.state_version if state else 0
 
     async def _packet_for(reason: str, note: str | None, tool_calls: list | None = None) -> dict | None:
@@ -542,7 +603,8 @@ async def run_clinic_turn(
         try:
             from app.modules.ai.handover import build_handover_packet
 
-            return await build_handover_packet(
+            _pt0 = time.monotonic()
+            packet = await build_handover_packet(
                 session,
                 params.tenant_id,
                 conversation_id=params.conversation_id,
@@ -552,6 +614,10 @@ async def run_clinic_turn(
                 tool_calls=tool_calls,
                 patient_phone=params.patient_phone,
             )
+            _timings["handover_packet_s"] = round(
+                _timings.get("handover_packet_s", 0.0) + (time.monotonic() - _pt0), 3
+            )
+            return packet
         except Exception:  # noqa: BLE001 — packet is best-effort
             logger.exception("clinic.handover_packet_failed")
             return None
@@ -568,7 +634,9 @@ async def run_clinic_turn(
     # with booking words), `medical`, and `possibly_clinical` (unsure →
     # clinical).
     if turn.text:
+        _t0 = time.monotonic()
         _medical_class = classify_medical(turn.text)
+        _timings["medical_gate_s"] = round(time.monotonic() - _t0, 3)
         if _medical_class == "emergency":
             logger.info("clinic.emergency_handover_text")
             (
@@ -587,7 +655,7 @@ async def run_clinic_turn(
                 started=started,
                 deadline_seconds=deadline_seconds,
             )
-            return TurnOutcome(
+            return _out(
                 reply=_reply,
                 handover_reason="emergency",
                 handover_note="text:emergency",
@@ -616,7 +684,7 @@ async def run_clinic_turn(
                 started=started,
                 deadline_seconds=deadline_seconds,
             )
-            return TurnOutcome(
+            return _out(
                 reply=_reply,
                 handover_reason="medical",
                 handover_note=f"text:{_medical_class}",
@@ -673,7 +741,8 @@ async def run_clinic_turn(
                 started=started,
                 deadline_seconds=deadline_seconds,
             )
-            return TurnOutcome(
+            await _close_owned_client()
+            return _out(
                 reply=_reply,
                 handover_reason="policy",
                 handover_note=f"image:{reason}",
@@ -708,7 +777,8 @@ async def run_clinic_turn(
                 started=started,
                 deadline_seconds=deadline_seconds,
             )
-            return TurnOutcome(
+            await _close_owned_client()
+            return _out(
                 reply=_reply,
                 handover_reason="medical",
                 handover_note="image:clinical_photo",
@@ -732,7 +802,9 @@ async def run_clinic_turn(
     # A draft for a CANCELLATION treats "ألغي" as a confirmation.
     from app.modules.ai.agents.clinic import booking_flow
 
+    _t0 = time.monotonic()
     draft = await booking_flow.load_draft(session, params.tenant_id, params.conversation_id)
+    _timings["draft_s"] = round(time.monotonic() - _t0, 3)
     if draft is not None and turn.text:
         _confirm = booking_flow.is_confirmation(turn.text)
         if not _confirm and draft.get("action") == "cancel":
@@ -746,10 +818,12 @@ async def run_clinic_turn(
                 patient_phone=params.patient_phone,
                 patient_name=params.patient_name,
             )
+            _t0 = time.monotonic()
             _outcome = await booking_flow.commit_draft(session, _ctx, draft)
             await booking_flow.discard_draft(session, params.tenant_id, params.conversation_id)
+            _timings["draft_s"] = round(_timings["draft_s"] + (time.monotonic() - _t0), 3)
             if _outcome.get("outcome") == "committed":
-                return TurnOutcome(
+                return _out(
                     reply=booking_flow.confirmation_text(
                         action=draft.get("action") or "book",
                         view=_outcome["view"],
@@ -760,7 +834,7 @@ async def run_clinic_turn(
                     tool_calls_made=[],
                 )
             if _outcome.get("outcome") == "slot_taken":
-                return TurnOutcome(
+                return _out(
                     reply=booking_flow.slot_taken_text(
                         alternatives=_outcome.get("alternatives") or [],
                         timezone=params.clinic_timezone or clinic.timezone,
@@ -774,7 +848,7 @@ async def run_clinic_turn(
             logger.warning(
                 "clinic.draft_commit_failed reason=%s", _outcome.get("reason")
             )
-            return TurnOutcome(
+            return _out(
                 reply=None,
                 state_version=state_version,
                 blocked_reason=f"commit:{_outcome.get('reason')}",
@@ -788,6 +862,7 @@ async def run_clinic_turn(
             await booking_flow.discard_draft(session, params.tenant_id, params.conversation_id)
             draft = None
 
+    _t0 = time.monotonic()
     shown = list(state.shown_services) if state else []
     shown_line = await _shown_line(session, params.tenant_id, shown)
     # Cross-turn memory the model actually sees: the thread so far
@@ -815,6 +890,7 @@ async def run_clinic_turn(
     )
     draft_line = await _draft_line(draft, params.clinic_timezone or clinic.timezone)
     patient_line = await _patient_line(session, params.tenant_id, params.patient_phone)
+    _timings["context_load_s"] = round(time.monotonic() - _t0, 3)
     has_content = bool(
         turn.text
         or turn.voice_transcript
@@ -841,7 +917,7 @@ async def run_clinic_turn(
     user_message = _message_text(turn, bool(image_urls_for_model))
     if not user_message and not context:
         # Nothing actionable arrived (e.g. an empty body after stripping).
-        return TurnOutcome(
+        return _out(
             reply=None,
             state_version=state_version,
             blocked_reason="empty_turn",
@@ -864,12 +940,16 @@ async def run_clinic_turn(
             image_urls=image_urls_for_model or None,
             timeout_seconds=timeout_seconds,
             history=history or None,
+            pending_booking=state.pending_booking if state else None,
         )
 
+    _t0 = time.monotonic()
     try:
         result: AgentRunResult = await _run_main(deadline_seconds)
     except ModelNotConfigured:
-        return TurnOutcome(
+        _timings["runner_s"] = round(time.monotonic() - _t0, 3)
+        await _close_owned_client()
+        return _out(
             reply=None,
             state_version=state_version,
             blocked_reason="model_not_configured",
@@ -883,6 +963,9 @@ async def run_clinic_turn(
         # attempt), and if that fails too — or there is no budget left
         # to retry — hand the thread over with the failure recorded and
         # NO patient reply. Silence + a human beats a canned line.
+        # The runner kept the failed call(s) on itself (see
+        # SimpleRunner.last_model_calls) — surface them so a
+        # model_error turn still says where the seconds went.
         logger.warning("clinic.turn_model_error error=%s", exc)
         result = None
         if time.monotonic() - started < deadline_seconds:
@@ -891,7 +974,8 @@ async def run_clinic_turn(
                     max(deadline_seconds - (time.monotonic() - started), 1.0)
                 )
             except ModelNotConfigured:
-                return TurnOutcome(
+                await _close_owned_client()
+                return _out(
                     reply=None,
                     state_version=state_version,
                     blocked_reason="model_not_configured",
@@ -899,15 +983,28 @@ async def run_clinic_turn(
             except DomainError as exc2:
                 logger.warning("clinic.turn_model_retry_error error=%s", exc2)
         if result is None:
-            return TurnOutcome(
+            _timings["runner_s"] = round(time.monotonic() - _t0, 3)
+            _last_calls = getattr(_runner, "last_model_calls", None)
+            if _last_calls:
+                _timings["runner"] = {
+                    "model_calls": _last_calls,
+                    "model_total_s": round(sum(m["seconds"] for m in _last_calls), 3),
+                    "failed": True,
+                }
+            _packet = await _packet_for("policy", "model_error", tool_calls=None)
+            await _close_owned_client()
+            return _out(
                 reply=None,
                 state_version=state_version,
                 blocked_reason="model_error",
                 handover_reason="policy",
                 handover_note="model_error",
-                handover_packet=await _packet_for("policy", "model_error"),
+                handover_packet=_packet,
             )
 
+    await _close_owned_client()
+    _timings["runner_s"] = round(time.monotonic() - _t0, 3)
+    _timings["runner"] = result.timings
     deadline_exceeded = (time.monotonic() - started) > deadline_seconds
     grounding = "skipped_no_facts"
     reply: str | None = result.content
@@ -923,6 +1020,7 @@ async def run_clinic_turn(
         reply = None
         blocked_reason = "guardrail:medical_advice"
     elif result.content:
+        _t0 = time.monotonic()
         facts = facts_from_tool_calls(result.tool_calls_made)
         if not facts:
             # No tool produced a fact, so grounding has nothing to compare
@@ -954,6 +1052,7 @@ async def run_clinic_turn(
                 grounding = "failed"
                 reply = None
                 blocked_reason = f"grounding:{reason}"
+        _timings["grounding_s"] = round(time.monotonic() - _t0, 3)
 
     # State patch: what THIS run actually SHOWED, append-only. A stale
     # version means a concurrent turn moved the row — the lists are
@@ -963,6 +1062,7 @@ async def run_clinic_turn(
     new_media = [str(m["image_id"]) for m in result.media if m.get("image_id") is not None]
     final_version = state_version
     if new_shown or new_media:
+        _t0 = time.monotonic()
         patch: dict[str, list[str]] = {}
         if new_shown:
             patch["shown_services"] = new_shown
@@ -979,6 +1079,7 @@ async def run_clinic_turn(
         except StaleStateError:
             patched = await apply_patch(session, params.tenant_id, params.conversation_id, patch)
         final_version = patched.state_version
+        _timings["state_patch_s"] = round(time.monotonic() - _t0, 3)
 
     # An empty draft after the runner's one re-ask: say so explicitly
     # instead of returning a silent turn with no reason.
@@ -991,6 +1092,7 @@ async def run_clinic_turn(
     if reply is not None:
         from app.modules.ai.agents.clinic.verify import verify_reply
 
+        _t0 = time.monotonic()
         _verifier_reason = await verify_reply(
             session,
             tenant_id=params.tenant_id,
@@ -1011,6 +1113,7 @@ async def run_clinic_turn(
             ]
             + ([clinic.phone] if getattr(clinic, "phone", None) else []),
         )
+        _timings["verifier_s"] = round(time.monotonic() - _t0, 3)
         if _verifier_reason is not None:
             reply = None
             blocked_reason = f"verifier:{_verifier_reason}"
@@ -1029,6 +1132,15 @@ async def run_clinic_turn(
     elif blocked_reason == "guardrail:medical_advice":
         handover_reason = "medical"
         handover_note = blocked_reason
+    elif blocked_reason == "empty_reply":
+        # The model failed to produce any reply (its one re-ask came
+        # back empty, or the turn budget ran out first): hand the
+        # thread to a human instead of leaving the patient unanswered.
+        # No canned line is ever sent in its place — every reply the
+        # patient sees is computed live by the model, and a failed
+        # model means a human takes over.
+        handover_reason = "policy"
+        handover_note = blocked_reason
     elif result.handover_reason is not None:
         # The model itself escalated (the tool already recorded the
         # handover row — idempotent, so the caller re-requesting it is
@@ -1042,7 +1154,7 @@ async def run_clinic_turn(
             handover_reason, handover_note, tool_calls=result.tool_calls_made
         )
 
-    return TurnOutcome(
+    return _out(
         reply=reply,
         media=result.media,
         state_version=final_version,

@@ -21,9 +21,13 @@ from app.modules.ai.agents.clinic.models import (
     Appointment,
     Clinic,
     ClinicAgentJob,
+    ClinicService,
+    Doctor,
     Patient,
     WaitlistEntry,
 )
+from app.modules.ai.agents.clinic.tools import services as services_tool
+from app.modules.ai.agents.clinic.tools._shared import ToolContext
 from app.modules.conversations.models import Conversation, Message
 from app.modules.customers.models import Customer
 from app.modules.identity.models import Tenant, TenantUser, User
@@ -71,7 +75,16 @@ class TestDashboardApi(unittest.TestCase):
                 session.add(TenantUser(tenant_id=cls.tenant_a, user_id=cls.reception_a_id, role_code="reception"))
                 session.add(TenantUser(tenant_id=cls.tenant_b, user_id=cls.owner_b_id, role_code="owner"))
                 clinic_a = Clinic(tenant_id=cls.tenant_a, name="Clinic A", specialty="dental",
-                                  timezone="Asia/Riyadh", currency="SAR")
+                                  timezone="Asia/Riyadh", currency="SAR",
+                                  # Booking validation (audit §3e) is the
+                                  # agent's rulebook: a confirmed slot must
+                                  # sit inside working hours, so the seed
+                                  # clinic has Mon–Sat 09:00–17:00 like
+                                  # Clinic C in the reschedule tests.
+                                  working_hours=[
+                                      {"weekday": d, "open": "09:00", "close": "17:00"}
+                                      for d in range(0, 6)
+                                  ])
                 clinic_b = Clinic(tenant_id=cls.tenant_b, name="Clinic B", specialty="derma",
                                   timezone="Asia/Riyadh", currency="SAR")
                 session.add_all([clinic_a, clinic_b])
@@ -174,6 +187,91 @@ class TestDashboardApi(unittest.TestCase):
         self.assertEqual(gone.status_code, 401)
         # Re-login for later tests that need owner-a.
         self._login("owner-a@example.com", "password-one")
+
+    def test_register_seeds_default_services_catalog(self):
+        """Register → new clinic seeded with the dental default catalog.
+
+        Same catalog POST /api/clinics seeds for a dental clinic; the
+        agent can quote a seeded service's price; a duplicate register
+        (409) leaves exactly one copy of each service — no re-seeding.
+        """
+        from decimal import Decimal
+
+        email = f"seed-owner-{uuid.uuid4().hex[:8]}@example.com"
+        resp = self.client.post("/api/auth/register", json={
+            "email": email, "password": "password-seed",
+            "full_name": "Seed Owner", "clinic_name": "Seed Clinic",
+        })
+        self.assertEqual(resp.status_code, 201, resp.text)
+        body = resp.json()
+        clinic = body["clinic"]
+        tenant_id = body["tenant_id"]
+        self.assertEqual(clinic["specialty"], "dental")
+        expected = [
+            ("تنظيف وتلميع", Decimal("250"), 30),
+            ("حشو تجميلي", Decimal("350"), 30),
+            ("استشارة زراعة", Decimal("150"), 30),
+        ]
+        got = sorted(
+            (s["name"], Decimal(str(s["price"])), s["duration_minutes"])
+            for s in clinic["services"]
+        )
+        self.assertEqual(got, sorted(expected))
+        # The default doctor is seeded with the catalog, so the agent can
+        # offer booking slots for the seeded services, not just quote them.
+        self.assertEqual(
+            [d["name"] for d in clinic["doctors"]], ["د. شيرين العتيبي"])
+
+        # The agent's price question finds a seeded service.
+        async def _ask_price():
+            async with SessionLocal() as session:
+                row = (await session.execute(
+                    select(Clinic).where(Clinic.id == uuid.UUID(clinic["id"]))
+                )).scalar_one()
+                ctx = ToolContext(
+                    session=session, tenant_id=uuid.UUID(tenant_id), clinic=row,
+                    conversation_id=uuid.uuid4(), patient_phone="+966500000001",
+                    patient_name="مريض الاختبار",
+                )
+                return await services_tool._search_services(
+                    ctx, query="بكام تنظيف وتلميع؟", limit=5)
+        found = _run(_ask_price())
+        self.assertGreaterEqual(found["total_matches"], 1)
+        self.assertEqual(found["services"][0]["name"], "تنظيف وتلميع")
+        self.assertEqual(
+            Decimal(str(found["services"][0]["price"])), Decimal("250"))
+
+        # Duplicate register → 409 and the catalog is NOT seeded twice.
+        dup = self.client.post("/api/auth/register", json={
+            "email": email, "password": "password-seed"})
+        self.assertEqual(dup.status_code, 409)
+        again = self.client.get(
+            f"/api/clinics/{clinic['id']}",
+            headers={"Authorization": f"Bearer {body['access_token']}"})
+        self.assertEqual(again.status_code, 200, again.text)
+        self.assertEqual(
+            sorted(s["name"] for s in again.json()["services"]),
+            sorted(name for name, _, _ in expected))
+        self.assertEqual(
+            [d["name"] for d in again.json()["doctors"]],
+            ["د. شيرين العتيبي"])
+
+        # Best-effort cleanup of this test's tenant (keeps reruns green).
+        async def _cleanup():
+            async with SessionLocal() as session:
+                tid = uuid.UUID(tenant_id)
+                await session.execute(
+                    delete(ClinicService).where(ClinicService.tenant_id == tid))
+                await session.execute(
+                    delete(Doctor).where(Doctor.tenant_id == tid))
+                await session.execute(
+                    delete(Clinic).where(Clinic.tenant_id == tid))
+                await session.execute(
+                    delete(TenantUser).where(TenantUser.tenant_id == tid))
+                await session.execute(delete(User).where(User.email == email))
+                await session.execute(delete(Tenant).where(Tenant.id == tid))
+                await session.commit()
+        _run(_cleanup())
 
     def test_forgot_and_reset_password(self):
         resp = self.client.post("/api/auth/forgot-password",
@@ -368,7 +466,11 @@ class TestDashboardApi(unittest.TestCase):
         self.assertEqual(listed.status_code, 200)
         self.assertTrue(any(s["email"] == "owner-a@example.com" for s in listed.json()))
 
-        denied = self.client.post("/api/staff", headers=self._owner_a, json={
+        # Staff management is owner-or-admin now (sale-ready §2 item 6):
+        # reception may not assign, but the clinic owner may assign their
+        # own staff. An owner still may not touch an existing owner
+        # membership of their own clinic (see test_sale_ready_dash_gaps).
+        denied = self.client.post("/api/staff", headers=self._reception_a, json={
             "email": "owner-b@example.com", "clinic_id": str(self.clinic_a_id),
             "staff_role": "manager"})
         self.assertEqual(denied.status_code, 403)

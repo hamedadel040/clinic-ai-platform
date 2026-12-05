@@ -10,6 +10,12 @@ import uuid
 
 from fastapi.testclient import TestClient
 
+from app.core.config import settings as _settings
+
+#: Service token the smoke tests use for the agent endpoints (audit §3c:
+#: they require a staff Bearer token or the shared service token now).
+_SMOKE_SERVICE_TOKEN = "smoke-test-service-token"
+
 
 class TestSmoke(unittest.TestCase):
     @classmethod
@@ -17,6 +23,13 @@ class TestSmoke(unittest.TestCase):
         import app.main
 
         cls.app = app.main.app
+        cls._prev_service_token = _settings.agent_service_token
+        _settings.agent_service_token = _SMOKE_SERVICE_TOKEN
+        cls._svc = {"X-Agent-Service-Token": _SMOKE_SERVICE_TOKEN}
+
+    @classmethod
+    def tearDownClass(cls):
+        _settings.agent_service_token = cls._prev_service_token
 
     def test_health(self):
         with TestClient(self.app) as client:
@@ -58,10 +71,25 @@ class TestSmoke(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, tools)
 
+    def test_chat_without_auth_is_401(self):
+        # Audit §3c: no Bearer token and no service token → 401, even
+        # with a tenant_id in the body.
+        with TestClient(self.app) as client:
+            response = client.post(
+                "/agent/clinic/chat",
+                json={
+                    "tenant_id": str(uuid.uuid4()),
+                    "patient_phone": "+966500000001",
+                    "text": "بكام تنظيف الأسنان؟",
+                },
+            )
+        self.assertEqual(response.status_code, 401)
+
     def test_chat_without_clinic_is_404(self):
         with TestClient(self.app) as client:
             response = client.post(
                 "/agent/clinic/chat",
+                headers=self._svc,
                 json={
                     "tenant_id": str(uuid.uuid4()),
                     "patient_phone": "+966500000001",
@@ -96,6 +124,7 @@ class TestSmoke(unittest.TestCase):
             with TestClient(self.app) as client:
                 response = client.post(
                     "/agent/clinic/chat",
+                    headers=self._svc,
                     json={
                         "tenant_id": str(tenant_id),
                         "patient_phone": "+966500000001",

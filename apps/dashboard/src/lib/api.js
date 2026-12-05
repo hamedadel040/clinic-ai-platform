@@ -137,13 +137,72 @@ export const updateClinic = ({ data }) =>
 // POST /api/clinics (admin) — removed with the platform console. Clinic
 // creation happens once, outside this dashboard.
 
-// POST /api/staff (admin) {email, clinic_id, staff_role} -> {ok: true}.
-// The user must already be registered; unknown email is 404.
+// POST /api/staff (owner or platform admin) {email, clinic_id,
+// staff_role} -> {ok: true}. The user must already be registered;
+// unknown email is 404. An owner may only link to their own clinic
+// and only to manager/reception.
 export const assignStaff = ({ data }) =>
   apiFetch("/api/staff", {
     method: "POST",
     body: { email: data.email, clinic_id: data.clinicId, staff_role: data.staffRole },
   });
+
+// PATCH /api/staff/{user_id}?clinic_id= {staff_role} -> {ok, user_id,
+// staff_role}. Owner or platform admin; an owner cannot change another
+// owner's role or their own.
+export const updateStaffRole = ({ data }) =>
+  apiFetch(`/api/staff/${data.userId}${data.clinicId ? `?clinic_id=${encodeURIComponent(data.clinicId)}` : ""}`, {
+    method: "PATCH",
+    body: { staff_role: data.staffRole },
+  });
+
+// DELETE /api/staff/{user_id}?clinic_id= -> {ok: true}. Owner or
+// platform admin; removes the membership, the account stays.
+export const removeStaff = ({ data }) =>
+  apiFetch(`/api/staff/${data.userId}?clinic_id=${encodeURIComponent(data.clinicId)}`, {
+    method: "DELETE",
+  });
+
+// --- Staff invitations ------------------------------------------------------
+// POST /api/invitations {email, staff_role, clinic_id?} -> the
+// invitation + {email_sent, mailer_configured, invite_url?}. Owner or
+// platform admin. When the mailer is not configured no email goes out
+// and `invite_url` carries the link to share by hand instead.
+// GET /api/invitations?clinic_id= -> {invitations: [...]} (status:
+// pending | accepted | expired).
+// POST /api/invitations/{id}/resend -> the refreshed invitation.
+// DELETE /api/invitations/{id} -> {ok: true} (revoke).
+// GET /api/invitations/lookup?token= -> {email, clinic_name,
+// staff_role, expires_at} (public; the token is the secret).
+// POST /api/invitations/accept {token, password, full_name?} ->
+// {access_token, user, tenant_id} (public; signs the invitee in).
+export const listInvitations = ({ data } = {}) =>
+  apiFetch(`/api/invitations${data?.clinicId ? `?clinic_id=${encodeURIComponent(data.clinicId)}` : ""}`);
+
+export const createInvitation = ({ data }) =>
+  apiFetch("/api/invitations", {
+    method: "POST",
+    body: { email: data.email, staff_role: data.staffRole, clinic_id: data.clinicId },
+  });
+
+export const resendInvitation = ({ data }) =>
+  apiFetch(`/api/invitations/${data.invitationId}/resend`, { method: "POST" });
+
+export const revokeInvitation = ({ data }) =>
+  apiFetch(`/api/invitations/${data.invitationId}`, { method: "DELETE" });
+
+export const lookupInvitation = (token) =>
+  apiFetch(`/api/invitations/lookup?token=${encodeURIComponent(token)}`, { auth: false });
+
+export const acceptInvitation = async ({ data }) => {
+  const result = await apiFetch("/api/invitations/accept", {
+    method: "POST",
+    body: { token: data.token, password: data.password, full_name: data.fullName },
+    auth: false,
+  });
+  if (result?.access_token) setToken(result.access_token);
+  return result;
+};
 
 // GET /api/staff?clinic_id= -> bare array of <Staff> (no envelope).
 export const listStaff = ({ data } = {}) =>
@@ -173,6 +232,33 @@ export const listAppointments = ({ data }) => {
 export const setAppointmentStatus = ({ data }) =>
   apiFetch(`/api/appointments/${data.id}`, { method: "PATCH", body: { status: data.status } });
 
+// POST /api/appointments {patient_phone, patient_name?, doctor_id?,
+// service_id?, starts_at?, ends_at?, status?, notes?} -> <Appointment>
+// (any staff). No `starts_at` means a `requested` booking request; a
+// confirmed slot overlapping another confirmed appointment for the
+// same doctor is 409. When `ends_at` is omitted the server derives it
+// from the service's `duration_minutes` (30 by default) — the manual
+// booking form passes the same `starts_at` the reschedule form builds,
+// so both paths share the one booking endpoint and its validation.
+export const createAppointment = ({ data }) =>
+  apiFetch("/api/appointments", {
+    method: "POST",
+    body: {
+      patient_phone: data.patientPhone,
+      patient_name: data.patientName,
+      doctor_id: data.doctorId,
+      doctor_name: data.doctorName,
+      service_id: data.serviceId,
+      service_name: data.serviceName,
+      price: data.price,
+      starts_at: data.startsAt,
+      ends_at: data.endsAt,
+      status: data.status,
+      source: data.source || "staff",
+      notes: data.notes,
+    },
+  });
+
 // POST /api/appointments/{id}/reschedule {starts_at, ends_at?, doctor_id?,
 // service_id?, idempotency_key?, notes?} -> <Appointment> (manager+).
 // Validates the new slot like the booking path: a past slot is 422, a
@@ -194,8 +280,8 @@ export const rescheduleAppointment = ({ data }) =>
 
 // --- Inbox ------------------------------------------------------------------
 // GET /api/conversations?clinic_id= -> {conversations: [...]}.
-// Note: the contract has no `last_preview` — the list shows "—" until the
-// backend adds a preview field (see the removal doc §9 gaps).
+// Each conversation carries `last_preview` — the latest message body
+// (truncated), so the list shows a real preview instead of "—".
 export const listConversations = ({ data }) =>
   apiFetch(`/api/conversations?clinic_id=${encodeURIComponent(data.clinicId)}`);
 

@@ -14,10 +14,18 @@ under `/api`. Base URL (production): `https://backend-production-b97c4a17.up.rai
 ## Conventions
 
 - **Auth**: `Authorization: Bearer <access_token>` on every endpoint
-  except `POST /api/auth/register|login|forgot-password|reset-password`
-  and `POST /api/jobs/run` (shared secret, see §Jobs). Tokens are
+  except `POST /api/auth/register|login|forgot-password|reset-password`,
+  `POST /api/jobs/run` (shared secret, see §Jobs) and the direct agent
+  endpoints `POST /agent/clinic/chat|handback` (staff Bearer token OR
+  the shared service token, see §Agent endpoints). Tokens are
   HMAC-signed (stdlib only, `app/core/security.py`), 12 h, and carry
-  `sub` (user id), `tenant_id`, `role`, `auth_version`.
+  `sub` (user id), `tenant_id`, `role`, `auth_version`. The legacy
+  inbox / pages / social routes (`/conversations…`, `/facebook/…`,
+  `/social/…`, `/messenger/…`, `/whatsapp/flows…`,
+  `/message-templates…`) take the same Bearer staff token
+  (`app/modules/identity/deps.py`, audit §3c fix 2026-12-05); the
+  `X-Tenant-Id` / `X-User-Id` / `X-Role` / `X-Permissions` headers
+  they used to trust are now ignored.
 - **Tenant**: the token's `tenant_id` is authoritative. `X-Tenant-Id`
   headers are ignored. Every row is filtered by `tenant_id` (and
   `clinic_id` where present). A non-admin asking for another clinic's
@@ -27,8 +35,9 @@ under `/api`. Base URL (production): `https://backend-production-b97c4a17.up.rai
 - **Roles**: `admin` (platform) · `owner` · `manager` · `reception`.
   `canManage` = admin, owner or manager. Appointment **status changes**,
   clinic/agent settings, and service/doctor edits require `canManage`
-  (dashboard audit rule P0-1). Staff assignment/role changes require
-  `admin`.
+  (dashboard audit rule P0-1). Staff assignment/role changes and
+  invitations require **owner or admin** (an owner manages only their
+  own clinic's team; a manager may not promote anyone).
 - **Errors**: `{detail, code?, details?}`. `401` unauthenticated ·
   `403` forbidden (incl. wrong tenant, manager-only, template-required
   staff reply) · `404` not found · `409` conflict (duplicate email /
@@ -53,7 +62,8 @@ under `/api`. Base URL (production): `https://backend-production-b97c4a17.up.rai
 | `updateClinic` | `PATCH /api/clinics/{id}` (+ `GET /api/clinics/{id}`) |
 | `saveModules` | `POST /api/clinics/{id}/modules` |
 | `createClinic` | `POST /api/clinics` (admin) |
-| `assignStaff` / `listStaff` | `POST /api/staff`, `GET /api/staff`, `PATCH /api/staff/{user_id}`, `DELETE /api/staff/{user_id}` |
+| `assignStaff` / `listStaff` | `POST /api/staff`, `GET /api/staff`, `PATCH /api/staff/{user_id}`, `DELETE /api/staff/{user_id}` (owner or admin) |
+| (new) staff invitations | `POST` / `GET /api/invitations`, `POST /api/invitations/{id}/resend`, `DELETE /api/invitations/{id}`, `GET /api/invitations/lookup?token=`, `POST /api/invitations/accept` |
 | `listAppointments` | `GET /api/appointments?date=` (day items + `requests`) |
 | `setAppointmentStatus` | `PATCH /api/appointments/{id}` `{status}` / `POST /api/appointments/{id}/cancel` |
 | (new) staff booking | `POST /api/appointments` |
@@ -81,7 +91,15 @@ under `/api`. Base URL (production): `https://backend-production-b97c4a17.up.rai
 ### `POST /api/auth/register` — 201
 Request: `{email, password (≥8), full_name?, clinic_name?}`.
 Creates user + tenant + clinic (one clinic per tenant, v1) with the
-caller as `owner`, and signs in. Duplicate email → **409**.
+caller as `owner`, and signs in. Duplicate email → **409**. The new
+clinic (always `dental` in v1) is seeded with the default services
+catalog — تنظيف وتلميع 250, حشو تجميلي 350, استشارة زراعة 150 (SAR,
+30 min each) plus the default doctor — the same catalog `POST
+/api/clinics` seeds for a dental clinic (see §Clinics); the owner can
+edit/delete the seeded rows in settings. Seeding happens once, at
+creation: it never runs on login and never overwrites an existing
+catalog. Response shape is unchanged; `clinic.services` is now
+populated instead of empty.
 Response: `{access_token, token_type: "bearer", user: {id, email,
 full_name, role: "owner", is_admin: false}, tenant_id, clinic: <Clinic>}`.
 
@@ -100,10 +118,13 @@ Response: `{user, tenant_id, role, is_admin, can_manage, clinic: <Clinic|null>}`
 
 ### `POST /api/auth/forgot-password` — 200 (always `{ok: true}`)
 Request: `{email}`. Stores only the SHA-256 of a random reset token,
-expiry 1 h. **No mailer is wired in this assembly (no SMTP settings)**,
-so in production the token cannot reach the user yet: in `DEV_MODE`
-only, the response also carries `reset_token` (for local dev / tests).
-Adding an email sender is a documented gap (§Gaps).
+expiry 1 h, and — when the mailer is configured (`SMTP_HOST`,
+`SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_USE_TLS`,
+`SMTP_FROM`, `DASHBOARD_URL` — see `.env.example`) — emails the user a link to the
+dashboard's `/reset-password?token=<token>` page. The response is
+identical for unknown emails, inactive accounts and mail failures, so
+nothing leaks whether an account exists. In `DEV_MODE` only, the
+response also carries `reset_token` (for local dev / tests).
 
 ### `POST /api/auth/reset-password` — 200
 Request: `{token, new_password (≥8)}`. Invalid/expired token → **400**.
@@ -159,8 +180,15 @@ Request: `{patch: {<allow-listed scalars…>, services?: […],
 doctors?: […], faq?: [{q, a}]}}`. `services`/`doctors`/`faq` lists
 **replace** the clinic's rows. `whatsapp_token` in the patch → **422**.
 `specialty` must be `dental|derma`; `status` must be
-`active|paused|draft`. Writes an audit row (`clinic.updated`).
-Response: `<Clinic>`.
+`active|paused|draft`. A service row needs a name; its
+`duration_minutes` is stored (the agent computes the appointment end
+from it) and defaults to 30. A doctor row needs a name; its
+`working_hours` (`[{weekday 0–6 Mon=0, open, close}]`) and `days_off`
+(`["YYYY-MM-DD"]`) are stored with the doctor — the replace used to
+drop them. Malformed hours (weekday outside 0–6, `open`/`close` not
+`HH:MM`) or days off (not `YYYY-MM-DD`) are **422**. Clinic-level
+`working_hours` in the patch goes through the same validation. Writes
+an audit row (`clinic.updated`). Response: `<Clinic>`.
 
 ### `POST /api/clinics/{clinic_id}/modules` — Bearer, admin
 Request: `{modules: [known ids…], storage_adapter?, plan?}`. Known
@@ -198,12 +226,32 @@ filtered list (`{appointments: […]}`).
 ### `POST /api/appointments` — 201 · Bearer (any staff)
 Request: `{patient_phone, patient_name?, doctor_id?, doctor_name?,
 service_id?, service_name?, price?, starts_at?, ends_at?, status?,
-source?=staff, notes?, conversation_id?, preferred_time?}`.
+source?=staff, notes?, conversation_id?, preferred_time?,
+idempotency_key?}`.
 `service_id`/`doctor_id` must belong to the clinic (**422**).
-No `starts_at` forces `status=requested`. A confirmed slot overlapping
-another confirmed appointment for the same doctor → **409**. A
-confirmed appointment enqueues its confirmation job (now) + 24 h / 2 h
-reminder jobs (future ones only). Response: `<Appointment>`.
+No `starts_at` forces `status=requested`. When `ends_at` is omitted
+it is derived from the service's `duration_minutes` (30 by default) —
+the dashboard's manual booking form on the calendar page uses this
+endpoint (same endpoint as the agent's booking path; no second booking
+endpoint exists). Validation is the ONE shared rulebook with the agent
+path
+(`app.modules.ai.agents.clinic.booking_validation`, audit §3e): a past
+slot is **422**; a slot outside the doctor's working hours — or, for a
+doctor-less booking, the clinic's hours — or overlapping any confirmed
+or requested appointment for the same doctor (any overlapping
+interval, not just an identical start) is **409** (`slot already
+booked`); a clinic/doctor with no working hours configured for that
+weekday rejects the slot (**409**). The check+insert is serialized per
+doctor+day with a PostgreSQL advisory lock, and the partial unique
+index on (clinic, doctor, starts_at) is the backstop for a race that
+slips through (also **409**, not 500). A confirmed appointment
+enqueues its confirmation job (now) + 24 h / 2 h reminder jobs (future
+ones only). Response: `<Appointment>`.
+**Idempotency**: a retried call carrying the same `idempotency_key`
+(one key per booking, client-generated) returns the already-created
+row (**200**, no second booking); the key is stored on the appointment
+(`idempotency_key`, partial unique index on (clinic,
+idempotency_key)).
 
 ### `GET /api/appointments/{id}` — Bearer (tenant-checked, 404 across tenants)
 
@@ -223,15 +271,19 @@ Shorthand for `PATCH … {status: "cancelled"}`.
 Request: `{starts_at (ISO datetime, required), ends_at?,
 doctor_id?, service_id?, idempotency_key?, notes?}`. A naive
 `starts_at` is read as clinic-local; an aware one is converted.
-Validates the new slot exactly like the booking path: a past slot is
-**422**; a time outside the doctor's working hours or overlapping
-another confirmed appointment for the same doctor is **409** (`slot
-already booked`); a cancelled / completed / no_show appointment cannot
-be rescheduled (**409**). Unknown `doctor_id` / `service_id` for the
-clinic is **422**. On success the appointment moves to the new time
-(`status` becomes `confirmed`), its old pending reminder /
-confirmation jobs are cancelled and fresh ones are armed for the new
-time, and an audit row (`appointment.rescheduled`) is written.
+Validates the new slot with the ONE shared rulebook
+(`app.modules.ai.agents.clinic.booking_validation`, audit §3e) — the
+same rules as the agent's `_reschedule_appointment` and the manual
+booking path: a past slot is **422**; a time outside the doctor's (or,
+for a doctor-less move, the clinic's) working hours or overlapping
+another confirmed or requested appointment for the same doctor is
+**409** (`slot already booked`); a cancelled / completed / no_show
+appointment cannot be rescheduled (**409**). Unknown `doctor_id` /
+`service_id` for the clinic is **422**. On success the appointment
+moves to the new time (`status` becomes `confirmed`), its old pending
+reminder / confirmation jobs are cancelled and fresh ones are armed
+for the new time, and an audit row (`appointment.rescheduled`) is
+written.
 **Idempotency**: a retried call carrying the same `idempotency_key`
 returns the already-moved row (200, no second move); the key is stored
 on the appointment (`reschedule_idempotency_key`, migration 005). A
@@ -262,15 +314,65 @@ staff_role: manager|reception, active, created_at}`.
 
 - `GET /api/staff?clinic_id=` — Bearer. Admin: all memberships (or one
   clinic's); anyone else: their own clinic's team.
-- `POST /api/staff` — Bearer, **admin**. `{email, clinic_id,
-  staff_role}`. The user must already be registered → unknown email is
-  **404** (`no registered account with this email — invite them
-  first`). Existing membership is updated, not duplicated. Response
-  `{ok: true}`.
-- `PATCH /api/staff/{user_id}?clinic_id=` — Bearer, **admin**.
-  `{staff_role}`. Response `{ok: true, user_id, staff_role}`.
-- `DELETE /api/staff/{user_id}?clinic_id=` — Bearer, **admin**.
-  Removes the membership (the user account stays). `{ok: true}`.
+- `POST /api/staff` — Bearer, **clinic owner or platform admin**.
+  `{email, clinic_id, staff_role}`. The user must already be registered
+  → unknown email is **404** (`no registered account with this email —
+  invite them first`). Existing membership is updated, not duplicated.
+  Response `{ok: true}`. An owner may only link to their own clinic
+  and only to `manager` / `reception` — `owner` is **422**, another
+  clinic's id is **403**. `is_admin` is a DB flag no endpoint here
+  touches, so no one can escalate to platform admin through this API.
+- `PATCH /api/staff/{user_id}?clinic_id=` — Bearer, **clinic owner or
+  platform admin**. `{staff_role}`. Response `{ok: true, user_id,
+  staff_role}`. An owner may only change their own clinic's staff:
+  changing another owner's role or their own membership is **403**
+  (only a platform admin may do that); another clinic's member is
+  **404**.
+- `DELETE /api/staff/{user_id}?clinic_id=` — Bearer, **clinic owner or
+  platform admin**. Removes the membership (the user account stays).
+  `{ok: true}`. Same owner guards as the role change (own membership
+  and other owners are **403** for an owner caller).
+
+## Staff invitations
+
+`<Invitation>`: `{id, email, staff_role: manager|reception, clinic_id,
+clinic_name, status: pending|accepted|expired, expires_at,
+accepted_at, created_at}`. One pending invitation per (tenant, email);
+re-inviting refreshes the token instead of duplicating. Only the
+token's SHA-256 hash is stored (`staff_invitations`, migration 008);
+a pending invitation expires after 7 days.
+
+- `GET /api/invitations?clinic_id=` — Bearer, **clinic owner or
+  platform admin**. Newest first. `{invitations: […]}`.
+- `POST /api/invitations` — 201 · Bearer, **clinic owner or platform
+  admin**. `{email, staff_role, clinic_id?}`. Creates (or refreshes)
+  the invitation and emails the invitee a link to
+  `{DASHBOARD_URL}/register?invite=<token>` — when the mailer is
+  configured (`SMTP_HOST` + `DASHBOARD_URL`, see `app/core/mailer.py`).
+  Response: the invitation + `{email_sent, mailer_configured}`. When
+  the mailer is NOT configured no email goes out and the response
+  carries `invite_url` instead, so the owner can share the link by
+  hand. Already a member → **409**; `owner` role → **422**.
+- `POST /api/invitations/{id}/resend` — Bearer, **clinic owner or
+  platform admin**. Refreshes the token + expiry and re-sends the
+  email (the old link stops working). Same response shape as create.
+  An accepted invitation is **409**.
+- `DELETE /api/invitations/{id}` — Bearer, **clinic owner or platform
+  admin**. Revokes the invitation (the link stops working; the
+  invitee's account, if any, is untouched). `{ok: true}`.
+- `GET /api/invitations/lookup?token=` — public (no auth; the token
+  is the secret). `{email, clinic_name, staff_role, expires_at}` —
+  what the register page shows before the invitee sets a password.
+  Unknown token → **404**; expired or already accepted → **400**.
+- `POST /api/invitations/accept` — public (no auth). `{token,
+  password (≥8), full_name?}`. The invitation's email is fixed. If
+  that email already has an account, the password must match it
+  (wrong password → **401**; the account is linked, not recreated);
+  otherwise the account is created. Either way the caller leaves
+  signed in (`{access_token, token_type, user, tenant_id}`) as a
+  member of the clinic with the invited role — never owner, never
+  platform admin. Invalid / expired / already-accepted token → **400**;
+  already a member → **409**.
 
 ## Conversations & messages
 
@@ -283,7 +385,10 @@ derives them: `patient_phone`/`patient_name` from the joined
 `<Conversation>`: `{id, clinic_id, patient_phone, patient_name,
 channel, status: open|waiting_customer|waiting_human|waiting_ai|
 paused|closed, state, bot_paused, unread_count, last_message_at,
-assignee_user_id, created_at, updated_at}`.
+last_preview, assignee_user_id, created_at, updated_at}`.
+`last_preview` is the latest message body (truncated to 120
+characters), `null` when the conversation has no messages — the inbox
+list shows it as the conversation preview.
 `<Message>`: `{id, conversation_id, direction: in|out, sender:
 patient|staff|bot|system, sender_type, body, channel, status,
 content_type, media_url, wa_message_id, created_at}`.
@@ -398,6 +503,70 @@ follow-up) are still fixed renderings of appointment facts, not
 conversational replies. If the clinic wants those model-phrased too,
 that is a separate change (the verifier already checks confirmation
 claims against bookings).
+### `POST /agent/clinic/chat` — agent turn (no auth in dev)
+`{tenant_id?, patient_phone, patient_name?, channel?, text?,
+content_type?, attachments?, transcript?, image_urls?}`. Runs one
+clinic-agent turn and persists the exchange. Response
+`{reply, media, grounding, blocked_reason, handed_over,
+handover_reason, handover_packet, state_version, tool_calls:
+[{name, status}], tokens_in, tokens_out, timings}`.
+
+`timings` is a per-stage breakdown (seconds, wall clock):
+`total_s` plus `client_resolve_s`, `clinic_load_s`, `state_load_s`,
+`medical_gate_s`, `draft_s`, `context_load_s`, `runner_s`,
+`grounding_s`, `verifier_s`, `state_patch_s`, `handover_packet_s`,
+`endpoint_s` (persistence around the turn), `model` (the model id
+that served this turn), and a nested `runner` object — one entry per
+model call (`round`, `kind`: `tool_loop` / `final_after_rounds` /
+`reask_empty` / `grounding_regen`, `seconds`, `attempts`,
+`retry_wait_s`, `retry_statuses`, `tokens_in`, `tokens_out`) and one
+per tool dispatch (`name`, `seconds`, `cached`, `prefetched`).
+`prefetch_s` is the deterministic pre-fetch (below) inside `runner`.
+
+Latency shape (2026-12-05): before its first model call the runner
+pre-fetches the lookups the turn would need anyway — a service search
+for a service the patient named (or the booking being collected), plus
+free slots for a booking day — with the real tools, injected into the
+transcript as genuine tool calls. A price question is therefore
+usually 1 model call, a booking proposal 2. The reply itself is
+always composed live by the model; the pre-fetch never writes
+patient-facing text. Model-call retries are bounded by the turn's
+remaining budget (a 429's `Retry-After` is honored only up to what
+the turn has left), and a model call's partial timings survive a
+failure in `timings.runner`, so a `model_error` turn still reports
+what it spent. A failed model call is recorded in
+`timings.runner.model_calls` with `failed: true` and its seconds
+(probe commit `c568d39c`).
+
+In one tool round, read-only calls (`search_services`,
+`get_service_details`, `get_service_photos`, `get_clinic_info`,
+`get_my_appointments`, `find_clinic_playbook`) run in parallel, each
+on its own fresh session, and are marked `"parallel": true` in the
+tool timings; the transcript keeps the model's original call order.
+`get_free_slots` stays sequential on the turn's session (it records
+the pending booking there), as do all medium-risk writes
+(`propose_*`, `submit_booking_request`, `join_waitlist`,
+`handover_to_human`). Without a session factory the batch falls back
+to sequential dispatch.
+
+Tool schemas sent to the model carry no pydantic `title` keys
+(~1,130 chars / ~320 tokens saved per call, prompt ~4,467 ->
+~4,144 tokens). The grounding-regen instruction is in Arabic and
+tells the model to reply in the patient's language (a regen reply
+once came back in English). The verifier's other-patient-name check
+excludes the clinic's own doctor/staff names (a patient named سارة
++ a doctor named د. سارة أحمد used to block every reply mentioning
+the doctor).
+
+`blocked_reason: "empty_reply"` (the model returned nothing even
+after its one re-ask) hands the thread to a human
+(`handover_reason: "policy"`, `handed_over: true`) with no reply —
+no canned line is ever sent in place of a model reply. The same
+applies to `blocked_reason: "model_error"`: after the retry budget
+is spent the turn fails fast, `reply` is `null`, and the thread
+hands over to a human (`handover_reason: "policy"`,
+`handover_note: "model_error"`, `handover_packet` included) — never
+a pre-written "temporary problem" line.
 
 ## Models — Claude (per-clinic model choice)
 
@@ -431,6 +600,14 @@ like any other model. The per-clinic stored key (`PUT
 /api/settings/llm-key`) is always a *gateway* key and is never sent
 to api.anthropic.com; the direct path uses only `ANTHROPIC_API_KEY`.
 
+Fixed 2026-12-05 (branch `sale-ready-latency`): a clinic's
+`llm_model` used to be silently ignored when it had no stored key —
+the fallback returned the platform default, so a clinic that picked
+Claude Sonnet 5.5 in the dashboard still ran on Qwen. The fallback
+now applies the clinic's resolved model with the platform gateway
+key. Behaviour change on deploy: the dev clinic (configured for
+Claude Sonnet 5.5) will actually start running on Claude.
+
 **Env vars** (also in `.env.example`): `ANTHROPIC_API_KEY` (empty =
 no direct Anthropic client), `ANTHROPIC_BASE_URL`
 (default `https://api.anthropic.com`), `LLM_MAX_TOKENS` (default
@@ -439,6 +616,25 @@ logged or returned; failures carry the HTTP status only.
 `POST /api/agent/simulate` records the effective model in
 `llm_usage.model` (was the literal `"automatic"`), so
 `GET /api/llm-usage` shows which model actually answered.
+
+**Rate limits are the latency bottleneck (2026-12-05, 47 live
+turns).** The free-tier Vercel AI Gateway key returns HTTP 429 on
+~55% of model calls; retry waits were 52% of all measured turn time
+(~872s of ~1,673s), and 5/47 turns (11%) died `model_error` after
+the patient waited 47–101s. The code can only bound the damage
+(retry deadline cap, fewer rounds, parallel reads) — it cannot
+remove 429s. Removing them needs one of these, provided by the
+account owner:
+* a **paid Vercel AI Gateway key** (higher quota) — set as the
+  platform `LLM_API_KEY` env var, or per clinic via
+  `PUT /api/settings/llm-key` (stored encrypted, gateway key only);
+* a **direct Anthropic API key** — set `ANTHROPIC_API_KEY` on the
+  backend service (Railway variable); with the clinic's model set to
+  a Claude id (`PATCH /api/agent/config`, `llm_model`), that clinic
+  then bypasses the gateway entirely. A clinic's `llm_model` alone
+  does NOT change the provider: without `ANTHROPIC_API_KEY`, a
+  Claude model still runs through the gateway under the platform
+  key.
 
 ## Settings — LLM key
 
@@ -527,14 +723,17 @@ recall_sweep`.
 
 - `GET /api/jobs?status=&limit=25&clinic_id=` — Bearer, `{jobs: […]}`.
 - `POST /api/jobs/run-now?clinic_id=` — Bearer. Manual run for the
-  caller's clinic. Response `{total, done, failed, skipped, retried}`.
+  caller's clinic. Response `{total, done, failed, skipped, retried,
+  webhook, whatsapp}` — `webhook` / `whatsapp` are the WhatsApp
+  worker cycle summaries for the clinic (see §WhatsApp worker).
 
 ### `POST /api/jobs/run` — shared secret, no Bearer (audit P0-3)
 Header `x-jobs-secret: <JOBS_RUN_SECRET>` (env var; unset → **503**,
 wrong → **401**, constant-time compare). Body (optional):
 `{clinic_id? | tenant_id?}` — without it, all clinics (max 100).
 Response `{ok: true, clinics, results: [{clinic_id, total, done,
-failed, skipped, retried} | {clinic_id, error}]}`. One clinic failing
+failed, skipped, retried, webhook, whatsapp} |
+{clinic_id, error}]}`. One clinic failing
 never stops the rest. External scheduler example (every 5 min):
 `curl -X POST https://<host>/api/jobs/run -H "x-jobs-secret: $SECRET" -d '{}'`.
 
@@ -543,14 +742,62 @@ never stops the rest. External scheduler example (every 5 min):
 queue their outbound message through the policy-checked
 `add_message` path (template names: `appointment_reminder`,
 `waitlist_offer`, `review_request`, `treatment_followup`; the rest
-send as text inside the window) — the provider send itself is the
-outbox worker's job, exactly as for a staff reply. `waitlist_offer`
+send as text inside the window). Each cron call then runs one
+WhatsApp worker cycle per clinic (webhook drain first, outbound
+drain second — see §WhatsApp worker), so the queued message is
+delivered by the same call that created it. Free-text kinds only
+deliver inside the 24h window; outside it the message fails with a
+window reason and the job retries → `failed` — a no-show follow-up
+for a patient whose last message is >24h old needs a Meta-approved
+Utility template named `no_show_followup` before it can go out.
+`waitlist_offer`
 also flips the entry to `offered`. `recall_sweep` only counts patients
 with no visit in 90 days and marks itself done with
 `{stale_patients, sent: 0}` — it sends nothing (recall is marketing;
 automated sending needs consent + an approved template). Unknown kinds
 are `cancelled` (`module_disabled`). A failed job is retried with
 backoff 5 m → 30 m → 2 h and only marked `failed` after 3 attempts.
+
+## WhatsApp worker
+
+`app/modules/conversations/worker.py` — the delivery worker. One
+cron call (`POST /api/jobs/run`, or the manual `/jobs/run-now`)
+carries a message through the whole path: due jobs queue → webhook
+drain (agent fan-out) → outbound drain (Graph API send), in that
+order, per clinic. The webhook drain runs first so a reply queued by
+this very pass is delivered by the outbound drain that follows it.
+
+- **Claim**: one atomic Core UPDATE (`queued`/`sending` +
+  `next_attempt_at IS NULL OR <= now` → `sending`, 10-min claim
+  deadline). Stale `sending` rows past the deadline are reclaimable;
+  a crash between Meta-accept and commit can resend once.
+- **Window**: re-checked at send time — free-form inside the 24h
+  window, approved Utility template only outside (template language
+  from `template_vars.language_code`, default `ar`); outside the
+  window without an approved template the row fails with a reason
+  and is never sent into Meta 131047.
+- **Retries**: transient (5xx / 429 / timeout) → re-queue with
+  backoff 60 s → 5 m → 15 m → 1 h → 4 h, max 5 attempts, then
+  `failed`. Meta 4xx fails at once. 2xx with no message id → status
+  `unknown` (reconciled by provider status events, never retried).
+  Retries cover message sends only — never booking / appointment /
+  job writes.
+- **Credentials**: per-tenant `Integration` row
+  (`provider='whatsapp'`, `kind='channel'`) first, then the
+  `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` env vars.
+  No credentials → rows stay `queued`, the cycle reports
+  `skipped_no_credentials`, retries are never burned.
+- **Status**: `sent → delivered → read` from webhook status
+  callbacks (`apply_status_updates`, monotonic — a late `sent` never
+  regresses `read`).
+- **Activation**: set the env vars (see §Migrations — Config) and
+  schedule `POST /api/jobs/run` every 5–10 min — GitHub Actions
+  (`docs/whatsapp-cron.yml`, copy to `.github/workflows/`, repo
+  secrets `BACKEND_URL` + `JOBS_RUN_SECRET`), cron-job.org
+  (`scripts/whatsapp-cron.sh`), or a Railway Cron service
+  (`scripts/run_worker.py`). No credentials are needed to test:
+  `tests/test_whatsapp_worker.py` runs 16 tests against a local
+  fake Graph server.
 
 ## Waitlist
 
@@ -570,14 +817,32 @@ dashboard shape was needed.
 | Route | Notes |
 |---|---|
 | `GET /health` | Liveness. |
-| `GET /agent/clinic/tools`, `POST /agent/clinic/chat` | Agent turn (no message persistence). Chat takes `tenant_id` or `X-Tenant-Id`; dashboard simulator should prefer `POST /api/agent/simulate`. |
+| `GET /agent/clinic/tools` | Tool vocabulary, names only, public. |
+| `POST /agent/clinic/chat`, `POST /agent/clinic/handback` | Agent turn — **auth required** (audit §3c, 2026-12-05): a staff Bearer token (token tenant authoritative; a body/header `tenant_id` that disagrees → **403**) **or** the shared service token `AGENT_SERVICE_TOKEN` (`X-Agent-Service-Token` header, constant-time compare; unset = service-token auth disabled). The webhook worker and the dashboard simulator run turns in-process and never call these over HTTP; prefer `POST /api/agent/simulate` from the dashboard. |
 | `POST /auth/dev-token` | **Dev only** (404 unless `DEV_MODE=true`). |
-| `GET /conversations`, `GET /inbox`, `GET /conversations/{id}/messages`, `POST /conversations/{id}/messages`, `…/assign`, `…/close`, `…/read`, `…/list-state`, `POST /conversations/{id}/media`, `…/reaction`, `POST /conversations/messages/reconcile`, `GET /conversations/stream` (SSE) | Full inbox feature set — but authenticated by **dev headers** (`X-Tenant-Id` / `X-User-Id` / `X-Role`, see `app/modules/identity/deps.py`), not Bearer tokens. The `/api/conversations…` wrappers are the Bearer-authenticated subset (list / thread / staff reply / bot-paused). The dashboard needs the dev-header inbox routes migrated to Bearer auth before it can use assign/close/read/SSE — see §Gaps. |
+| `GET /conversations`, `GET /inbox`, `GET /conversations/{id}/messages`, `POST /conversations/{id}/messages`, `…/assign`, `…/close`, `…/read`, `…/list-state`, `POST /conversations/{id}/media`, `…/reaction`, `POST /conversations/messages/reconcile`, `GET /conversations/stream` (SSE) | Full inbox feature set — **Bearer staff token** (audit §3c, 2026-12-05): the token is verified against the DB (active user, `auth_version`, tenant membership) and permissions come from the membership role (owner/manager: `conversations:read/write`, `pii:read`, `settings:write`; reception: same minus `settings:write`). `X-Tenant-Id` / `X-User-Id` / `X-Role` / `X-Permissions` headers are ignored. The `/api/conversations…` wrappers are the Bearer-authenticated subset (list / thread / staff reply / bot-paused). |
 | `POST /webhooks/{channel}`, `GET /webhooks/{channel}`, `POST /webhooks/meta/page` | Channel webhooks (below). |
 | `GET /webchat/{public_key}/messages`, `POST …` | Public webchat. |
 | `GET /message-templates…` | Template governance. |
 | `GET /facebook/…`, `/social/…`, `/messenger/…`, `/whatsapp/flows…` | Pages / social / profile / flows. |
-| `GET /files/{key}` | Local media serving (dev). |
+| `GET /files/{key}` | Stored media, authenticated + tenant-scoped: Bearer <redacted> token whose tenant matches the key's owner, or a `?exp=&sig=` signed URL from `storage.signed_url()` (401 no credentials, 403 wrong tenant/expired, 404 unknown or legacy unscoped key). With Supabase Storage configured it 302-redirects to a fresh short-lived signed URL; otherwise it streams the local dev file. See "Object storage" below. |
+
+## Object storage — patient files
+
+Uploads go to a **private Supabase Storage bucket** under tenant-scoped
+keys (`<tenant-id>/media/…`, `…/avatars/…`, `social-outbox/<tenant-id>/…`,
+`outbound-media/<tenant-id>/…`); downloads are short-lived signed URLs
+(`storage.signed_url(key)`, default TTL `STORAGE_SIGNED_URL_TTL_SECONDS`
+= 3600s). `GET /files/{key}` checks Bearer <redacted> tenant or a valid
+`?exp=&sig=` signature before serving (401/403/404 as in the table above)
+and 302-redirects to a fresh Supabase signed URL when storage is
+configured. Env vars: `STORAGE_SUPABASE_URL` (project URL),
+`STORAGE_SUPABASE_SERVICE_ROLE_KEY` (service_role key — bypasses RLS,
+server-side only), `STORAGE_SUPABASE_BUCKET` (private bucket, e.g.
+`clinic-files`). Any of the three empty = the local dev fallback
+(`var/media`, `STORAGE_LOCAL_ROOT`) stays active and logs a warning —
+storage is NOT active without them. The image gate is unchanged: clinical
+photos hand over to a human, never diagnosed.
 
 ## WhatsApp webhook — verification (§4)
 
@@ -624,12 +889,14 @@ request path, per §22):
 - **paused thread** (`waiting_human`) → agent not run.
 - Agent failure never fails ingest (swallowed + logged).
 
-**Remaining webhook gap**: `process_webhook_event` is only reached by
-the WebhookWorker, which does not exist in this assembly — inbound
-deliveries are durably queued as `webhook.ingest` outbox events and
-nothing drains them yet (same pre-existing gap as the outbox worker
-for outbound sends). Until a worker exists, live WhatsApp messages are
-stored but the agent does not reply. See §Gaps.
+**Webhook gap — closed**: `process_webhook_event` is now reached by
+the WhatsApp worker (`app/modules/conversations/worker.py:
+drain_webhook_events`), which runs on every `POST /api/jobs/run`
+before the outbound drain. Inbound deliveries are durably queued as
+`webhook.ingest` outbox events and drained by that cycle; the agent
+reply queued by the fan-out is delivered by the outbound drain in
+the same call. The remaining outbox gap is only for non-webhook
+event types (see §Gaps).
 
 ## Migrations
 
@@ -671,11 +938,52 @@ backfills the column idempotently at startup, same as 005/006):
   Existing rows default to `sa`; rows that still had the generic
   `gulf` dialect move to the new `saudi` default; legacy `egyptian`
   rows are left untouched.
+`migrations/010_whatsapp_worker.sql` (apply to Supabase; the app
+also backfills the columns idempotently at startup, same as 005/006):
+
+- `messages`: `send_attempts INTEGER NOT NULL DEFAULT 0`,
+  `next_attempt_at TIMESTAMPTZ` — the worker's retry bookkeeping
+  (also the claim stamp while a row is `sending`); index
+  `ix_messages_outbound_drain (tenant_id, channel, status,
+  created_at)` for the drain query.
+- `webhook_events`: `last_error TEXT` — the §24 quarantine text
+  `mark_webhook_event_failed` writes (the column was missing, so a
+  failed webhook event crashed its own quarantine path).
+`migrations/008_staff_invitations.sql` (apply to Supabase; the app
+also creates the table at startup via `Base.metadata.create_all`,
+so a deploy without the migration still boots, but run the migration
+as the source of truth):
+
+- New table `staff_invitations` (`tenant_id`, `clinic_id`, `email`,
+  `role_code`, `token_hash` = SHA-256 only, `expires_at`,
+  `accepted_at`, `invited_by_user_id`, `created_at`, `updated_at`;
+  unique on `(tenant_id, email)`; index on `token_hash`).
+`migrations/009_resolve_channel_tenant.sql` (apply to Supabase):
+
+- `resolve_channel_tenant(provider, key)` and
+  `resolve_whatsapp_waba_tenant(waba)` — `SECURITY DEFINER` functions
+  the webhook path uses to resolve the tenant before any tenant GUC
+  is bound (the `integrations` table is FORCE-RLS). They return ONLY
+  the tenant id — provider credentials never leave the table — and
+  return NULL instead of guessing when more than one distinct tenant
+  matches a key. Without them a correctly signed webhook raised
+  `UndefinedFunction` and answered 500.
 
 Config: `JOBS_RUN_SECRET` added to `app/core/config.py` and
-`.env.example` (empty = `/api/jobs/run` answers 503). `ANTHROPIC_API_KEY`,
+`.env.example` (empty = `/api/jobs/run` answers 503).
+`WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`,
+`WHATSAPP_GRAPH_BASE_URL`, `WORKER_DRAIN_LIMIT` also in
+`app/core/config.py` and `.env.example` (see §WhatsApp worker —
+Activation). `ANTHROPIC_API_KEY`,
 `ANTHROPIC_BASE_URL`, `LLM_MAX_TOKENS` also in `app/core/config.py`
-and `.env.example` (see §Models — Claude).
+and `.env.example` (see §Models — Claude). `SMTP_HOST`, `SMTP_PORT`,
+`SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_USE_TLS`, `SMTP_FROM`,
+`DASHBOARD_URL` also in `app/core/config.py` and `.env.example` (see
+§Staff invitations — empty host or URL = mailer disabled; invitations
+still work, the email just does not go out).
+
+
+Postgres TLS is always verified (`CERT_REQUIRED` + hostname check); for Supabase hosts the bundled roots in `app/core/certs/supabase-ca.pem` are trusted in addition to the system CA store. `DATABASE_SSL_CA_FILE` in `app/core/config.py` and `.env.example` overrides that bundle (e.g. after a Supabase root rotation); a missing/unreadable file fails startup instead of connecting unverified.
 
 ## Tests
 
@@ -696,7 +1004,33 @@ range/per-day calendar queries, slot-taken 409 + past-slot 422 +
 outside-hours 409, idempotent retry, wrong-clinic 404, cancelled
 rejection, doctor change + unknown doctor 422).
 
-Full suite: **185 tests pass** (163 pre-existing + 22 new),
+`tests/test_whatsapp_worker.py` — 16 tests against a local fake
+Graph server (send success, template outside window, window block
+without an HTTP call, transient retry then success, permanent failure
+no retry, 2xx-without-id `unknown`, duplicate provider id, error
+classification, monotonic status progression, idempotent double
+drain, stale-claim recovery, no-credentials skip, env-fallback
+credentials, webhook drain, jobs end-to-end, cron wiring).
+`tests/test_clinic_medical.py` gains the emergency-path tests: a
+possible emergency runs the model (prompt-ruled "call الإسعاف"
+reply, forced handover reason `emergency`, urgent packet) and a
+model failure on an emergency hands over silently as an emergency;
+`tests/evals/dataset.py` case `clin-emergency-43` now scripts that
+model reply instead of expecting a canned ack.
+
+`tests/test_sale_ready_dash_gaps.py` — 12 tests (sale-readiness
+Section 2: `last_preview` incl. truncation + empty thread, service
+`duration_minutes` + doctor `working_hours`/`days_off` round-trip
+through the clinic patch incl. 422s on malformed rows, manual booking
+deriving `ends_at` from the service duration + double-book 409, owner
+staff management incl. the 403 guards, invitations end to end
+without a mailer + with a fake SMTP server + accept with an existing
+account + expired token).
+
+Full suite (merged `sale-ready`, 2026-12-05, isolated SQLite DB): **343 tests, all pass**
+(204 on main HEAD at `7e467932` + 139 new across the nine branches, incl. the
+`clin-emergency-43` eval, which passes on the merged tree with main's scripted
+model reply).
 `python -m unittest discover -s tests`.
 
 `tests/test_claude_provider.py` — 21 tests (Anthropic message/tool
@@ -716,24 +1050,25 @@ normalised to UTC (Postgres behaviour unchanged).
 
 ## Gaps — what the dashboard still cannot do through the API
 
-1. **No email sender for password reset.** `forgot-password` stores
-   the token but cannot deliver it (DEV_MODE returns it in the
-   response for local use only). Needs an SMTP/transactional-mail
-   provider + a reset URL pointing at the dashboard's
-   `/reset-password?token=`.
-2. **No outbox / webhook worker.** Outbound messages (staff replies,
-   job reminders) are durably queued as outbox events and inbound
-   WhatsApp is queued as `webhook.ingest`, but no worker drains
-   either queue — so nothing is actually delivered to, or answered
-   from, WhatsApp until a worker exists (the same gap the assembly
-   already documented; the job runner and the agent fan-out are wired
-   to the exact points a worker would call).
-3. **Inbox extras still on dev-header auth.** Assign / close / mark
-   read / reactions / media upload / SSE stream exist only on the
-   reused inbox router, which authenticates by `X-*` headers, not
-   Bearer tokens. Migrating `app/modules/identity/deps.py` to accept
-   Bearer session tokens would unify this; the `/api` wrappers cover
-   only list / thread / reply / pause.
+1. **Email sender — wired, needs SMTP credentials.**
+   `forgot-password` stores the token and calls
+   `app/core/mailer.py` (`send_password_reset_email`, plain SMTP
+   via `SMTP_HOST` + `DASHBOARD_URL`); the staff-invitation flow
+   sends through the same mailer. In production the link only
+   reaches the user once the SMTP env vars are set on Railway
+   (empty host or URL = mailer disabled; `DEV_MODE` returns the
+   token in the response for local use only).
+2. **No outbox consumer for the remaining event types.** The
+   WhatsApp worker now drains `webhook.ingest` events and the
+   outbound WhatsApp queue on every `POST /api/jobs/run` (see
+   §WhatsApp worker), so messages are delivered and inbound WhatsApp
+   is answered. `outbox_events` rows of other types (AI hook, SLA
+   worker, notifications) still accumulate — no consumer reads them.
+3. **Inbox extras still on dev-header auth — RESOLVED 2026-12-05
+   (audit §3c).** The reused inbox router now takes the same Bearer
+   staff token as `/api` (see §Conventions); assign / close / mark
+   read / reactions / media upload are usable by the dashboard with a
+   session token. The SSE stream already took a Bearer token.
 4. **No MFA.** The dashboard has `mfa.jsx` / `authMfa*` (Base44);
    this API has password-only sessions. TOTP would be a new
    `users.totp_secret` + challenge step on login.

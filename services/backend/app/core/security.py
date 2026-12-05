@@ -155,12 +155,23 @@ def verify_password(password: str, password_hash: str | None) -> bool:
 
 
 def hash_reset_token(token: str) -> str:
-    """Store only the SHA-256 of a password-reset token, never the token."""
+    """Store only the SHA-256 of a one-time token, never the token itself.
+
+    Shared by the password-reset token and the staff-invitation token —
+    both are single-use secrets whose hash is what the database holds.
+    """
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def create_password_reset_token() -> str:
     """A one-time reset token (sent to the user; only its hash is stored)."""
+    import secrets
+
+    return secrets.token_urlsafe(32)
+
+
+def create_invitation_token() -> str:
+    """A one-time invitation token (same shape as a reset token)."""
     import secrets
 
     return secrets.token_urlsafe(32)

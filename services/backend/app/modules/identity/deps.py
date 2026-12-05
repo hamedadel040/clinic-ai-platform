@@ -1,19 +1,24 @@
-"""Identity dependencies — local shim of ``app.modules.identity.deps``.
+"""Identity dependencies — staff auth for the copied inbox routers.
 
-DEV AUTH (read this before deploying): the platform resolves a caller
-from a signed JWT and checks real permissions. This assembly has no
-login flow, so ``TenantContext`` is built from request headers:
+Real Bearer auth (the same HMAC access tokens the dashboard API uses —
+see ``app.core.security`` and ``app.routers.dashboard.get_current_auth``):
 
-* ``X-Tenant-Id`` — tenant (else ``settings.default_tenant_id``)
-* ``X-User-Id`` — staff user id (else a fixed dev user id)
-* ``X-Role`` — role code (else ``owner``)
-* ``X-Permissions`` — comma-separated permission codes (else a dev set
-  that includes ``conversations:read``, ``conversations:write`` and
-  ``pii:read``)
+* ``Authorization: Bearer <token>`` is REQUIRED on every route that
+  takes a ``TenantContext``. The token carries ``sub`` (user id),
+  ``tenant_id`` and ``auth_version``; the user is loaded from the DB and
+  must be active with a matching ``auth_version`` (logout / password
+  reset revokes every outstanding token).
+* The token's ``tenant_id`` is authoritative. ``X-Tenant-Id``,
+  ``X-User-Id``, ``X-Role`` and ``X-Permissions`` headers are IGNORED —
+  they used to be trusted verbatim with no signature, so anyone could
+  forge any tenant, role or permission (sale-readiness audit §3c).
+* Permissions come from the caller's ``tenant_users`` role, never from
+  the client: owner / manager get the full staff set, reception gets
+  everything except ``settings:write``, platform admins get everything.
 
 ``require_permission(code)`` returns a FastAPI dependency that builds
-the context and refuses the request when the code is absent. Nothing
-here verifies a signature — do NOT expose this service publicly as-is.
+the context and refuses the request when the code is absent from the
+role's set.
 """
 
 from __future__ import annotations
@@ -22,19 +27,32 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Annotated
 
-from fastapi import Depends, Request
+from fastapi import Depends, HTTPException, Request
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_settings
 from app.core.db import SessionLocal
 from app.core.errors import PermissionDeniedError
-from app.modules.identity.models import User
-
-DEV_USER_ID = uuid.UUID("00000000-0000-0000-0000-000000000002")
-_DEV_PERMISSIONS = frozenset({"conversations:read", "conversations:write", "pii:read"})
+from app.core.security import decode_token
+from app.modules.identity.models import TenantUser, User
 
 #: Lifecycle states allowed to use the API (stream auth, §48).
 _API_LIFECYCLE_STATES = frozenset({"active", "trial", "trialing"})
+
+#: Permissions each staff role holds. Derived server-side from the
+#: ``tenant_users`` membership row — never from a client header.
+_ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
+    "admin": frozenset(
+        {"conversations:read", "conversations:write", "pii:read", "settings:write"}
+    ),
+    "owner": frozenset(
+        {"conversations:read", "conversations:write", "pii:read", "settings:write"}
+    ),
+    "manager": frozenset(
+        {"conversations:read", "conversations:write", "pii:read", "settings:write"}
+    ),
+    "reception": frozenset({"conversations:read", "conversations:write", "pii:read"}),
+}
 
 
 @dataclass
@@ -66,40 +84,75 @@ async def get_db_session():
 DbSession = Annotated[AsyncSession, Depends(get_db_session)]
 
 
-def _parse_uuid(raw: str | None, fallback: uuid.UUID) -> uuid.UUID:
+def _parse_uuid(raw: object) -> uuid.UUID | None:
     if not raw:
-        return fallback
+        return None
     try:
-        return uuid.UUID(raw)
+        return uuid.UUID(str(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+async def authenticate_staff(
+    request: Request, session: AsyncSession
+) -> tuple[User, uuid.UUID, str]:
+    """Verify the Bearer staff token and load the caller (DB-backed).
+
+    Returns ``(user, tenant_id, role_code)``. Raises 401 for a missing /
+    invalid / expired / revoked token and 403 when the user has no
+    membership in the token's tenant. The token's tenant is
+    authoritative — no client header can change it.
+    """
+    auth_header = request.headers.get("authorization") or ""
+    if not auth_header.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="missing bearer token")
+    try:
+        payload = decode_token(auth_header[7:].strip())
     except ValueError:
-        return fallback
+        raise HTTPException(status_code=401, detail="invalid or expired token")
+    if payload.get("type") != "access":
+        raise HTTPException(status_code=401, detail="invalid token type")
+    user_id = _parse_uuid(payload.get("sub"))
+    tenant_id = _parse_uuid(payload.get("tenant_id"))
+    if user_id is None or tenant_id is None:
+        raise HTTPException(status_code=401, detail="invalid token claims")
+    user = (
+        await session.execute(select(User).where(User.id == user_id))
+    ).scalar_one_or_none()
+    if user is None or not user.is_active:
+        raise HTTPException(status_code=401, detail="user not found or inactive")
+    if int(payload.get("auth_version") or 0) != int(user.auth_version or 0):
+        raise HTTPException(status_code=401, detail="session revoked — sign in again")
+    if user.is_admin:
+        return user, tenant_id, "admin"
+    membership = (
+        await session.execute(
+            select(TenantUser).where(
+                TenantUser.tenant_id == tenant_id,
+                TenantUser.user_id == user_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if membership is None:
+        raise HTTPException(status_code=403, detail="no membership in this tenant")
+    return user, tenant_id, membership.role_code or "reception"
 
 
 async def _build_context(request: Request, session: AsyncSession) -> TenantContext:
-    tenant_id = _parse_uuid(
-        request.headers.get("x-tenant-id"), uuid.UUID(get_settings().default_tenant_id)
-    )
-    user_id = _parse_uuid(request.headers.get("x-user-id"), DEV_USER_ID)
-    role_code = request.headers.get("x-role") or "owner"
-    raw_permissions = request.headers.get("x-permissions")
-    if raw_permissions:
-        permission_codes = {p.strip() for p in raw_permissions.split(",") if p.strip()}
-    else:
-        permission_codes = set(_DEV_PERMISSIONS)
-    user = User(id=user_id, is_active=True, auth_version=0)
+    user, tenant_id, role_code = await authenticate_staff(request, session)
     return TenantContext(
         session=session,
         tenant_id=tenant_id,
         user=user,
         role_code=role_code,
-        permission_codes=permission_codes,
+        permission_codes=set(_ROLE_PERMISSIONS.get(role_code, frozenset())),
     )
 
 
 async def get_tenant_context(
     request: Request, session: AsyncSession = Depends(get_db_session)
 ) -> TenantContext:
-    """Build the tenant context from dev headers (no permission check)."""
+    """Build the tenant context from the verified Bearer token (no permission check)."""
     return await _build_context(request, session)
 
 

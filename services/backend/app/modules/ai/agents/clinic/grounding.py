@@ -39,10 +39,11 @@ _ARABIC_INDIC = str.maketrans(
 _NUMERAL_RE = re.compile(r"\d+(?:\.\d+)?")
 
 CORRECTION_INSTRUCTION = (
-    "Your previous draft contained numbers that no tool result supports. "
-    "Rewrite the reply using ONLY numbers the tools returned — exact prices, "
-    "durations, dates and times, never invented or rounded. Keep the same tone, "
-    "language, and helpfulness."
+    "مسودتك السابقة فيها أرقام مفيش نتيجة أداة بتدعمها. أعد كتابة الرد "
+    "باستخدام الأرقام اللي الأدوات رجّعتها بس — الأسعار والمدد والتواريخ "
+    "والأوقات بالظبط، من غير تأليف أو تقريب. وردّ بنفس لغة المريض ونفس "
+    "الأسلوب واللهجة — لو المريض بيكتب بالعربي رد بالعربي، ولو بيكتب "
+    "بالإنجليزي رد بالإنجليزي."
 )
 
 

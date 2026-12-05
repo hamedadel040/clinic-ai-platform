@@ -48,8 +48,17 @@ async def add_outbox_event(
     tenant_id: uuid.UUID,
     payload: dict | None = None,
     producer: str | None = None,
+    aggregate_version: int | None = None,
 ) -> None:
-    """Append an outbox row to the session (caller commits)."""
+    """Append an outbox row to the session (caller commits).
+
+    ``aggregate_version`` is accepted and ignored: the platform's
+    writer records it, but this table has no version column — and the
+    only callers that pass it are the ingest paths for append-only
+    message rows, whose version is always 1 by construction (§153).
+    Refusing the kwarg made every inbound ingest crash (the worker-side
+    ``process_webhook_event`` could never complete a message).
+    """
     session.add(
         OutboxEvent(
             tenant_id=tenant_id,

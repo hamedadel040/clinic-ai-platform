@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 
 import httpx
@@ -94,24 +95,39 @@ def _retry_after_seconds(response) -> float | None:
         return None
 
 
-async def _with_retries(post_once, *, timeout: float) -> dict:
-    """Run one POST callable with the shared retry policy; return its JSON.
+async def _with_retries(post_once, *, timeout: float) -> tuple[dict, dict]:
+    """Run one POST callable with the shared retry policy.
 
-    ``post_once`` is ``async (timeout) -> dict`` and raises
-    ``_RetryableModelError`` for transient failures or ``DomainError``
-    for anything retrying won't fix. A non-retryable failure raises
-    immediately; exhaustion after ``_MAX_ATTEMPTS`` raises ``DomainError``.
-    No key material ever appears in these errors (only the HTTP status).
+    Returns ``(data, stats)`` where stats records how hard the call
+    was: ``attempts`` (1 = no retry), ``retry_wait_s`` (total seconds
+    slept between attempts) and ``statuses`` (the HTTP status of each
+    failed attempt, None for a transport failure). A non-retryable
+    failure raises immediately; exhaustion after ``_MAX_ATTEMPTS``
+    raises ``DomainError``. No key material ever appears in these
+    errors (only the HTTP status).
+
+    ``timeout`` is a DEADLINE for the whole call, not per attempt: the
+    runner passes the turn's remaining budget, and a retry sleep is
+    capped at what is left of it. Live runs showed a single call
+    started with ~5s of budget left sleeping 20s+20s on 429s and
+    returning after 48s — the runner's 45s budget only stops STARTING
+    new calls, it cannot interrupt a call already retrying. Each
+    attempt also gets the remaining time as its socket timeout, so the
+    call can never run past the deadline by more than one attempt.
     """
+    deadline = time.monotonic() + max(0.0, timeout)
     data: dict | None = None
     last_error: Exception | None = None
+    stats: dict = {"attempts": 0, "retry_wait_s": 0.0, "statuses": []}
     for attempt in range(1, _MAX_ATTEMPTS + 1):
+        stats["attempts"] = attempt
         try:
-            data = await post_once(timeout=timeout)
+            data = await post_once(timeout=max(0.0, deadline - time.monotonic()))
             last_error = None
             break
         except _RetryableModelError as exc:
             last_error = exc
+            stats["statuses"].append(exc.status_code)
             logger.warning(
                 "clinic.llm_retry attempt=%s/%s status=%s",
                 attempt,
@@ -123,10 +139,17 @@ async def _with_retries(post_once, *, timeout: float) -> dict:
             wait = exc.retry_after
             if wait is None:
                 wait = _RETRY_BACKOFF_SECONDS[attempt - 1]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                # No budget left for another attempt: fail now instead
+                # of sleeping past the turn deadline.
+                break
+            wait = min(wait, remaining)
+            stats["retry_wait_s"] = round(stats["retry_wait_s"] + wait, 3)
             await asyncio.sleep(wait)
     if data is None:
         raise DomainError(f"model call failed: {last_error}") from last_error
-    return data
+    return data, stats
 
 
 @dataclass
@@ -141,6 +164,11 @@ class ModelResponse:
     content: str | None = None
     tool_calls: list[ToolCall] = field(default_factory=list)
     usage: dict = field(default_factory=dict)
+    #: Wall-clock seconds this one model call took (all attempts).
+    seconds: float = 0.0
+    #: Retry detail from ``_with_retries``: attempts / retry_wait_s /
+    #: statuses. Empty for a fake/test client that never posts.
+    call_stats: dict = field(default_factory=dict)
 
 
 class ModelClient:
@@ -169,6 +197,52 @@ class NullModelClient(ModelClient):
         raise ModelNotConfigured(
             "set LLM_BASE_URL, LLM_API_KEY and LLM_MODEL to enable the clinic agent"
         )
+
+
+class _PooledHttpClient:
+    """One keep-alive httpx client per model-client instance.
+
+    Every ``complete()`` used to build a fresh ``httpx.AsyncClient``
+    per POST — a new TLS handshake to the gateway on every model round
+    (2-4 per turn) and on every retry attempt. A turn's client instance
+    lives for one turn, so one pooled client reuses the connection
+    across all of the turn's calls. The caller closes it with
+    ``aclose()`` when the turn is done (best-effort; a client that is
+    never closed just leaks pooled connections until GC).
+    """
+
+    _http: httpx.AsyncClient | None = None
+
+    def _http_client(self, *, timeout: float) -> httpx.AsyncClient:
+        """The instance's client, (re)created with this call's timeout.
+
+        The timeout is per call (the runner passes the turn's remaining
+        budget), so it is refreshed on every use; the underlying
+        connection pool survives across calls.
+        """
+        client = self._http
+        if client is None:
+            client = httpx.AsyncClient(timeout=timeout, trust_env=False)
+            self._http = client
+        else:
+            try:
+                client.timeout = httpx.Timeout(timeout)
+            except Exception:  # noqa: BLE001 — a stub client just ignores it
+                pass
+        return client
+
+    async def aclose(self) -> None:
+        """Close the pooled client, if one was ever created."""
+        client, self._http = self._http, None
+        if client is None:
+            return
+        close = getattr(client, "aclose", None)
+        if close is None:
+            return
+        try:
+            await close()
+        except Exception:  # noqa: BLE001 — close is best-effort
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -350,7 +424,7 @@ def _anthropic_response_to_model(data: dict) -> ModelResponse:
     )
 
 
-class EnvModelClient(ModelClient):
+class EnvModelClient(_PooledHttpClient, ModelClient):
     """OpenAI-compatible chat-completions client from environment settings."""
 
     def __init__(self, *, base_url: str | None = None, api_key: str | None = None, model: str | None = None):
@@ -383,18 +457,21 @@ class EnvModelClient(ModelClient):
             # the unparseable pattern "all://*[::1]"), and the model endpoint
             # is explicitly configured via LLM_BASE_URL — it must never be
             # silently routed through an ambient egress proxy anyway.
-            async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
-                response = await client.post(
-                    f"{self.base_url}/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {self.api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json=payload,
-                )
+            # The client is pooled on the instance (see
+            # ``_PooledHttpClient``): one connection reused across the
+            # turn's calls, instead of a fresh TLS handshake per POST.
+            client = self._http_client(timeout=timeout)
+            response = await client.post(
+                f"{self.base_url}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+            )
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             raise _RetryableModelError(
-                f"model transport failed: {exc}",
+                f"model transport failed: {type(exc).__name__}: {exc}",
                 status_code=None,
             ) from exc
         except Exception as exc:
@@ -434,7 +511,10 @@ class EnvModelClient(ModelClient):
         # exponential backoff, honoring Retry-After. A non-retryable
         # status (400 / 401 / 403 / 404 / 422) fails immediately — the
         # gateway will reject the same request again.
-        data = await _with_retries(
+        import time as _time
+
+        _call_started = _time.monotonic()
+        data, stats = await _with_retries(
             lambda timeout: self._post_once(payload, timeout=timeout), timeout=timeout
         )
         try:
@@ -457,10 +537,12 @@ class EnvModelClient(ModelClient):
             content=choice.get("content"),
             tool_calls=tool_calls,
             usage=data.get("usage") or {},
+            seconds=round(_time.monotonic() - _call_started, 3),
+            call_stats=stats,
         )
 
 
-class AnthropicModelClient(ModelClient):
+class AnthropicModelClient(_PooledHttpClient, ModelClient):
     """Direct Anthropic Messages API client.
 
     Used only when a direct Anthropic key is configured
@@ -501,19 +583,21 @@ class AnthropicModelClient(ModelClient):
         as ``EnvModelClient._post_once``: retryable vs fatal, status
         only in errors, never the key or the response body)."""
         try:
-            async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
-                response = await client.post(
-                    f"{self.base_url}/v1/messages",
-                    headers={
-                        "x-api-key": self.api_key,
-                        "anthropic-version": _ANTHROPIC_VERSION,
-                        "Content-Type": "application/json",
-                    },
-                    json=payload,
-                )
+            # Pooled on the instance (see ``_PooledHttpClient``): one
+            # connection reused across the turn's calls.
+            client = self._http_client(timeout=timeout)
+            response = await client.post(
+                f"{self.base_url}/v1/messages",
+                headers={
+                    "x-api-key": self.api_key,
+                    "anthropic-version": _ANTHROPIC_VERSION,
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+            )
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             raise _RetryableModelError(
-                f"model transport failed: {exc}",
+                f"model transport failed: {type(exc).__name__}: {exc}",
                 status_code=None,
             ) from exc
         except Exception as exc:
@@ -553,13 +637,19 @@ class AnthropicModelClient(ModelClient):
         if anthropic_tools:
             payload["tools"] = anthropic_tools
             payload["tool_choice"] = {"type": "auto"}
-        data = await _with_retries(
+        import time as _time
+
+        _call_started = _time.monotonic()
+        data, stats = await _with_retries(
             lambda timeout: self._post_once(payload, timeout=timeout), timeout=timeout
         )
         try:
-            return _anthropic_response_to_model(data)
+            response = _anthropic_response_to_model(data)
         except (KeyError, TypeError, AttributeError) as exc:
             raise DomainError("model returned no content") from exc
+        response.seconds = round(_time.monotonic() - _call_started, 3)
+        response.call_stats = stats
+        return response
 
 
 def model_client_for(

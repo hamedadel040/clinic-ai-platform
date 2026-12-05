@@ -18,7 +18,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, Integer, String, UniqueConstraint
+from sqlalchemy import JSON, DateTime, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -51,6 +51,11 @@ class WebhookEvent(TenantMixin, TimestampMixin, Base):
     processing_status: Mapped[str] = mapped_column(String(31), nullable=False, default="pending")
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    # §24 quarantine: why the last processing attempt failed (NULL = never
+    # failed). Written by IngestService.mark_webhook_event_failed; the
+    # column was missing from the model/migration, so any failed webhook
+    # event crashed its own quarantine path — the worker drain needs it.
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class IdempotencyKey(AppendOnlyCreatedAtMixin, Base):

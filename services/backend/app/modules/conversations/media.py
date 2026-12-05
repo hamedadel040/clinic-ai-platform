@@ -104,6 +104,7 @@ class MediaStorage(Protocol):
         *,
         prefix: str = "media",
         original_url: str | None = None,
+        tenant_id: str | None = None,
     ) -> StoredMedia: ...
 
 
@@ -280,7 +281,12 @@ class MediaService:
                 message_id=message.id,
                 conversation_id=message.conversation_id,
                 workspace_id=message.workspace_id,
-                location_id=message.location_id,
+                # NOTE (sale-ready §4): there is no location_id column on
+                # Attachment (or Message) — the old
+                # ``location_id=message.location_id`` kwarg raised
+                # AttributeError on every new attachment, so inbound media
+                # was never stored. Dropped, not defaulted: inventing a
+                # column is a migration, not a fix.
             )
             session.add(attachment)
             # Flush NOW so the row owns its UUID before the scan below logs
@@ -295,7 +301,14 @@ class MediaService:
         try:
             fetched = await storage.fetch(media_url, max_bytes=MAX_MEDIA_BYTES)
             mime = check_media_policy(content_type=fetched.content_type, size=len(fetched.data))
-            stored = await storage.store(fetched, prefix="media", original_url=media_url)
+            stored = await storage.store(
+                fetched,
+                prefix="media",
+                original_url=media_url,
+                # Tenant-scoped key (<tenant>/media/...) so GET /files/<key>
+                # can prove the caller owns the object from the key alone.
+                tenant_id=str(tenant_id),
+            )
         except ValidationError as exc:
             # Refused by the size cap in the port, or by policy here.
             logger.warning(

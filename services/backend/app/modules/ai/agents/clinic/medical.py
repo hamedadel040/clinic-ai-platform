@@ -329,3 +329,4 @@ def draft_contains_medical_advice(reply: str | None) -> bool:
         return False
     return _contains_any(folded, _DRAFT_MEDICAL_ADVICE)
 
+

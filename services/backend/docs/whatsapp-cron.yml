@@ -1,0 +1,60 @@
+# WhatsApp worker — scheduler setup
+#
+# One cron call every 10 minutes to POST /api/jobs/run runs, per clinic:
+# due jobs → pending webhook events (agent fan-out) → queued WhatsApp
+# delivery. Any ONE of the three options below is enough; they all hit
+# the same endpoint.
+#
+# ## Option A (recommended): GitHub Actions — lives in the repo
+#
+# Copy this file to `.github/workflows/whatsapp-cron.yml` at the repo
+# root, then set two repository secrets (Settings → Secrets and
+# variables → Actions):
+#
+# - `BACKEND_URL` — e.g. https://backend-production-b97c4a17.up.railway.app
+# - `JOBS_RUN_SECRET` — the same value as the Railway variable
+#   `JOBS_RUN_SECRET` (the backend answers 503 while it is unset).
+#
+# No code runs in the workflow — it is a single curl. If the backend is
+# down the step fails and GitHub shows it; the next run retries.
+#
+# ## Option B: cron-job.org (no repo changes at all)
+#
+# Create a free cronjob at https://cron-job.org hitting
+# `POST {BACKEND_URL}/api/jobs/run` every 10 minutes with header
+# `x-jobs-secret: <JOBS_RUN_SECRET>` and an empty JSON body `{}`.
+#
+# ## Option C: Railway Cron service (runs the worker directly)
+#
+# In Railway: New Service → Cron Job, same repo, schedule `*/10 * * * *`,
+# command `python scripts/run_worker.py`, same env vars as the backend
+# (DATABASE_URL plus WHATSAPP_ACCESS_TOKEN / WHATSAPP_PHONE_NUMBER_ID
+# when the tenant has no connected Integration row). This runs the
+# worker cycle without the HTTP layer or the job runner; the jobs
+# themselves still need Option A or B to run on schedule.
+#
+# ## What a run returns
+#
+# `{ok, clinics, results: [{clinic_id, total, done, failed, skipped,
+# retried, webhook: {checked, processed, failed, dead}, whatsapp:
+# {checked, sent, failed, blocked_window, retried, unknown,
+# skipped_no_credentials}}]}`. Watch `whatsapp.sent` per run and
+# `whatsapp.skipped_no_credentials` — the latter means WhatsApp is not
+# connected for that clinic yet (see README §WhatsApp activation).
+name: WhatsApp worker cron
+
+on:
+  schedule:
+    - cron: "*/10 * * * *" # every 10 minutes
+  workflow_dispatch: {} # manual run from the Actions tab
+
+jobs:
+  run-jobs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run jobs + WhatsApp worker
+        run: |
+          curl -fsS -X POST "${{ secrets.BACKEND_URL }}/api/jobs/run" \
+            -H "x-jobs-secret: ${{ secrets.JOBS_RUN_SECRET }}" \
+            -H "Content-Type: application/json" \
+            -d '{}'

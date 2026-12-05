@@ -12,9 +12,11 @@ both, on the same pattern:
   (ready-phrased labels with Western digits — the same grounding rule
   as the turn).
 
-There is NO worker in this assembly yet — jobs accumulate for one to
-drain. That is a known gap, documented in README. ``mark_no_show`` is
-the entry point the staff/outside caller uses: it flips the
+There is a worker now — ``app/modules/conversations/worker.py``,
+driven by ``POST /api/jobs/run`` (see API-CONTRACT.md §WhatsApp
+worker): every cron call runs the due jobs, drains pending webhook
+events (agent fan-out) and delivers the queued WhatsApp messages.
+``mark_no_show`` is the entry point the staff/outside caller uses: it flips the
 appointment to ``no_show`` and enqueues the follow-up (~2h later:
 "we missed you, want to rebook?").
 """

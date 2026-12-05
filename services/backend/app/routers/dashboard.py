@@ -58,16 +58,20 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import anyio
+from app.core.mailer import send_password_reset_email
+
 from app.core.audit import AuditLog
 from app.core.config import get_settings
 from app.core.db import SessionLocal
 from app.core.security import (
+    create_invitation_token,
     create_access_token,
     create_password_reset_token,
     decode_token,
@@ -90,9 +94,10 @@ from app.modules.ai.agents.clinic.models import (
 from app.modules.conversations.models import Conversation, Message
 from app.modules.conversations.policy import OutboundBlockedError
 from app.modules.conversations.service import ConversationService
+from app.modules.conversations.worker import run_worker_cycle
 from app.modules.customers.models import Customer
 from app.modules.customers.service import CustomerService
-from app.modules.identity.models import Tenant, TenantUser, User
+from app.modules.identity.models import StaffInvitation, Tenant, TenantUser, User
 from app.modules.platform.models import WebhookEvent
 
 router = APIRouter(prefix="/api", tags=["dashboard"])
@@ -259,6 +264,26 @@ def _require_manage(auth: DashboardAuth) -> None:
 def _require_admin(auth: DashboardAuth) -> None:
     if not auth.is_admin:
         raise HTTPException(status_code=403, detail="platform admin only")
+
+def _require_owner_or_admin(auth: DashboardAuth) -> None:
+    """Staff management: the clinic OWNER runs their own team, not just
+    the platform admin. Managers and reception staff may not."""
+    if not auth.is_admin and auth.role_code != "owner":
+        raise HTTPException(status_code=403, detail="clinic owner or platform admin only")
+
+
+def _guard_staff_target(auth: DashboardAuth, row: TenantUser) -> None:
+    """An owner may manage their own staff — but never another owner
+    and never themselves (demoting or removing an owner, or removing
+    their own membership, would lock the clinic out). A platform admin
+    is not bound by this (they own no clinic of their own)."""
+    if auth.is_admin:
+        return
+    if row.user_id == auth.user.id:
+        raise HTTPException(status_code=403, detail="you cannot change your own membership")
+    if (row.role_code or "") == "owner":
+        raise HTTPException(status_code=403, detail="only a platform admin can change an owner's membership")
+
 
 
 async def _resolve_clinic(
@@ -527,7 +552,11 @@ async def register(body: RegisterRequest, session: AsyncSession = Depends(_get_s
 
     One clinic per tenant (v1): registration provisions the tenant and
     its clinic in the same transaction, so a fresh account can use the
-    dashboard immediately. ``is_admin`` is never settable here.
+    dashboard immediately. ``is_admin`` is never settable here. The new
+    clinic is seeded with the default services catalog (see
+    ``_seed_default_catalog``) so the agent has something to quote and
+    book from day one; seeding happens once here, at creation — never
+    on login, and never over an existing catalog.
     """
     email = _normalize_email(body.email)
     existing = (
@@ -550,6 +579,8 @@ async def register(body: RegisterRequest, session: AsyncSession = Depends(_get_s
         specialty="dental", timezone="Asia/Riyadh", currency="SAR",
     )
     session.add(clinic)
+    await session.flush()
+    await _seed_default_catalog(session, tenant.id, clinic.id, "dental")
     await session.commit()
     token = _token_for(user, tenant.id, "owner")
     return {
@@ -613,11 +644,13 @@ async def me(auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_se
 async def forgot_password(body: ForgotRequest, session: AsyncSession = Depends(_get_session)):
     """Request a password reset. Always ``{ok: true}`` (no enumeration).
 
-    The reset token is stored as its SHA-256 hash with a 1-hour expiry.
-    There is no mailer wired in this assembly (no SMTP settings), so in
-    ``DEV_MODE`` the token is returned in the response for the dashboard
-    to deliver; in production the response carries no token and the
-    operator must add an email sender — see API-CONTRACT.md §Auth.
+    The reset token is stored as its SHA-256 hash with a 1-hour expiry,
+    and — when the mailer is configured (``SMTP_HOST`` + ``DASHBOARD_URL``,
+    see ``app/core/mailer.py``) — emailed to the user as a link to the
+    dashboard's ``/reset-password?token=<token>`` page. The response is
+    identical for unknown emails, inactive accounts, and mail failures,
+    so nothing leaks whether an account exists. In ``DEV_MODE`` the token
+    is also returned in the response for local dev / tests.
     """
     email = _normalize_email(body.email)
     user = (
@@ -631,6 +664,11 @@ async def forgot_password(body: ForgotRequest, session: AsyncSession = Depends(_
         await session.commit()
         if get_settings().dev_mode:
             result["reset_token"] = token
+        # Sending runs off the event loop; it never raises and never
+        # changes this response — a failed send is logged by the mailer.
+        await anyio.to_thread.run_sync(
+            send_password_reset_email, get_settings(), email, token
+        )
     return result
 
 
@@ -693,6 +731,66 @@ class ClinicCreateRequest(BaseModel):
     country: str = "sa"
 
 
+# Default services catalog seeded for every newly created clinic, so the
+# agent has something to quote and book from day one. Single source of
+# truth for both provisioning paths: POST /api/clinics (admin) and
+# POST /api/auth/register both seed from here — keep them identical.
+# Prices are in the clinic currency (SAR for the v1 dental default),
+# durations in minutes. The owner can edit/delete these afterwards in
+# settings; seeding never touches an existing catalog.
+DEFAULT_CATALOG = {
+    "dental": {
+        "services": (
+            ("تنظيف وتلميع", 250, 30),
+            ("حشو تجميلي", 350, 30),
+            ("استشارة زراعة", 150, 30),
+        ),
+        "doctor": "د. شيرين العتيبي",
+    },
+    "derma": {
+        "services": (
+            ("استشارة جلدية", 200, 30),
+            ("جلسة ليزر", 600, 30),
+            ("تقشير كيميائي", 450, 30),
+        ),
+        "doctor": "د. لمى الحربي",
+    },
+}
+
+
+async def _seed_default_catalog(session, tenant_id, clinic_id, specialty):
+    """Seed the default services catalog (+ default doctor) for a new clinic.
+
+    Runs once, at clinic creation only. If the clinic already has
+    services (e.g. the owner edited the catalog in settings), this is a
+    no-op — seeding never overwrites anything, and never runs on login.
+    The default doctor is seeded alongside the services: a service with
+    no ``doctor_ids`` means "every active doctor", and with zero doctors
+    the agent could quote a price but never offer a booking slot.
+    """
+    already = (
+        await session.execute(
+            select(func.count())
+            .select_from(ClinicService)
+            .where(
+                ClinicService.tenant_id == tenant_id,
+                ClinicService.clinic_id == clinic_id,
+            )
+        )
+    ).scalar_one()
+    if already:
+        return
+    catalog = DEFAULT_CATALOG[specialty]
+    for name, price, duration in catalog["services"]:
+        session.add(ClinicService(
+            tenant_id=tenant_id, clinic_id=clinic_id, name=name,
+            price=price, duration_minutes=duration,
+        ))
+    session.add(Doctor(
+        tenant_id=tenant_id, clinic_id=clinic_id, name=catalog["doctor"],
+    ))
+
+
 @router.get("/clinics")
 async def list_clinics(auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
     """Admin: all clinics (50). Anyone else: just their own clinic."""
@@ -735,18 +833,7 @@ async def create_clinic(
     apply_country(clinic, body.country)
     session.add(clinic)
     await session.flush()
-    seeds = {
-        "dental": ([("تنظيف وتلميع", 250), ("حشو تجميلي", 350), ("استشارة زراعة", 150)],
-                   "د. شيرين العتيبي"),
-        "derma": ([("استشارة جلدية", 200), ("جلسة ليزر", 600), ("تقشير كيميائي", 450)],
-                  "د. لمى الحربي"),
-    }[body.specialty]
-    for name, price in seeds[0]:
-        session.add(ClinicService(
-            tenant_id=tenant.id, clinic_id=clinic.id, name=name,
-            price=price, duration_minutes=30,
-        ))
-    session.add(Doctor(tenant_id=tenant.id, clinic_id=clinic.id, name=seeds[1]))
+    await _seed_default_catalog(session, tenant.id, clinic.id, body.specialty)
     await _audit(session, auth, action="clinic.created", resource_type="clinic",
                  resource_id=str(clinic.id), details=f"{clinic.name} · {body.specialty}")
     await session.commit()
@@ -776,6 +863,60 @@ _CLINIC_SCALARS = (
 class ClinicPatchRequest(BaseModel):
     patch: dict = Field(default_factory=dict)
 
+_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def _validate_working_hours(value) -> list:
+    """Normalize a doctor/clinic ``working_hours`` list.
+
+    Rows are ``{weekday, open, close}`` with ``weekday`` in Python
+    numbering (Monday = 0) — the same shape the agent's
+    ``_slot_within_hours`` reads. ``open``/``close`` are ``HH:MM`` or
+    empty (no hours that day). Anything else is a 422: a malformed
+    row must never silently become "no hours" and block bookings.
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise HTTPException(status_code=422, detail="working_hours must be a list")
+    out = []
+    for row in value:
+        if not isinstance(row, dict):
+            raise HTTPException(status_code=422, detail="working_hours rows must be objects")
+        weekday = row.get("weekday")
+        if isinstance(weekday, bool) or weekday is None:
+            raise HTTPException(status_code=422, detail="working_hours weekday must be 0-6 (Monday=0)")
+        try:
+            weekday = int(weekday)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="working_hours weekday must be 0-6 (Monday=0)") from None
+        if not 0 <= weekday <= 6:
+            raise HTTPException(status_code=422, detail="working_hours weekday must be 0-6 (Monday=0)")
+        open_at = str(row.get("open") or "")
+        close_at = str(row.get("close") or "")
+        if (open_at and not _TIME_RE.match(open_at)) or (close_at and not _TIME_RE.match(close_at)):
+            raise HTTPException(status_code=422, detail="working_hours open/close must be HH:MM")
+        out.append({"weekday": weekday, "open": open_at, "close": close_at})
+    return out
+
+
+def _validate_days_off(value) -> list:
+    """Normalize a doctor ``days_off`` list of ``YYYY-MM-DD`` dates."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise HTTPException(status_code=422, detail="days_off must be a list")
+    out = []
+    for item in value:
+        text = str(item or "").strip()
+        try:
+            datetime.strptime(text, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(status_code=422, detail="days_off entries must be YYYY-MM-DD dates") from None
+        out.append(text)
+    return out
+
+
 
 @router.patch("/clinics/{clinic_id}")
 async def update_clinic(
@@ -798,6 +939,10 @@ async def update_clinic(
         raise HTTPException(status_code=422, detail="specialty must be dental or derma")
     if patch.get("status") not in (None, "active", "paused", "draft"):
         raise HTTPException(status_code=422, detail="status must be active, paused or draft")
+    # Clinic-level working hours go through the same validation as the
+    # per-doctor rows (a malformed row must 422, not silently drop).
+    if "working_hours" in patch:
+        patch["working_hours"] = _validate_working_hours(patch.get("working_hours"))
     changed: list[str] = []
     if "country" in patch:
         # Country is validated first and derives dialect + reply
@@ -845,6 +990,11 @@ async def update_clinic(
             session.add(Doctor(
                 tenant_id=clinic.tenant_id, clinic_id=clinic.id,
                 name=str(item["name"]).strip(), title=item.get("title"),
+                # The replace used to drop these two fields, so hours and
+                # days off edited in settings never reached the database
+                # (and the agent kept booking from the clinic hours).
+                working_hours=_validate_working_hours(item.get("working_hours")),
+                days_off=_validate_days_off(item.get("days_off")),
                 specialty=item.get("specialty"),
                 is_active=bool(item.get("is_active", True)),
             ))
@@ -996,7 +1146,8 @@ async def create_doctor(clinic_id: str, body: DoctorRequest, auth: DashboardAuth
     row = Doctor(
         tenant_id=clinic.tenant_id, clinic_id=clinic.id, name=body.name,
         title=body.title, specialty=body.specialty,
-        working_hours=body.working_hours, days_off=body.days_off,
+        working_hours=_validate_working_hours(body.working_hours),
+        days_off=_validate_days_off(body.days_off),
         is_active=body.is_active,
     )
     session.add(row)
@@ -1013,7 +1164,12 @@ async def update_doctor(doctor_id: str, body: dict, auth: DashboardAuth = Auth, 
         raise HTTPException(status_code=404, detail="doctor not found")
     for key in ("name", "title", "specialty", "working_hours", "days_off", "is_active"):
         if key in body:
-            setattr(row, key, body[key])
+            if key == "working_hours":
+                row.working_hours = _validate_working_hours(body[key])
+            elif key == "days_off":
+                row.days_off = _validate_days_off(body[key])
+            else:
+                setattr(row, key, body[key])
     await session.commit()
     return {"id": str(row.id), "name": row.name, "title": row.title, "is_active": row.is_active}
 
@@ -1047,6 +1203,10 @@ class AppointmentCreateRequest(BaseModel):
     notes: str | None = None
     conversation_id: str | None = None
     preferred_time: str | None = None
+    # Idempotency key for this booking (client-generated, one per
+    # booking): a retried call carrying the same key returns the
+    # already-created appointment (200) instead of booking twice.
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 @router.get("/appointments")
@@ -1104,15 +1264,29 @@ async def list_appointments(
 
 @router.post("/appointments", status_code=201)
 async def create_appointment(
-    body: AppointmentCreateRequest, clinic_id: str | None = None,
+    body: AppointmentCreateRequest, response: Response,
+    clinic_id: str | None = None,
     auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
 ):
     """Staff booking. A confirmed appointment with a start time enqueues
     its confirmation + reminder jobs; a booking with no ``starts_at``
     is a ``requested`` booking request (status forced to ``requested``).
-    A confirmed slot overlapping another confirmed appointment for the
-    same doctor is a 409 (the dashboard's write-race guard, server-side).
+
+    Validation is the ONE shared rulebook with the agent path
+    (``app.modules.ai.agents.clinic.booking_validation``): a past slot
+    is 422, a slot outside the doctor's (or, for a doctor-less booking,
+    the clinic's) working hours or overlapping another confirmed or
+    requested appointment for the same doctor is 409, and the
+    check+insert is serialized per doctor+day with a PostgreSQL
+    advisory lock. A retried call carrying the same ``idempotency_key``
+    returns the already-created row (200, no second booking); a race
+    that slips past the check hits the partial unique index and is a
+    409, not a 500.
     """
+    from sqlalchemy.exc import IntegrityError
+
+    from app.modules.ai.agents.clinic import booking_validation as _bv
+
     clinic = await _resolve_clinic(session, auth, clinic_id)
     status = body.status if body.status in APPOINTMENT_STATUSES else "confirmed"
     if body.starts_at is None:
@@ -1144,22 +1318,31 @@ async def create_appointment(
     # read as clinic-local, like the agent's ``_parse_starts_at``.
     starts_at = _as_utc(starts_at, clinic.timezone)
     ends_at = _as_utc(ends_at, clinic.timezone)
-    if status == "confirmed" and starts_at is not None:
-        clash = (
-            await session.execute(
-                select(Appointment).where(
-                    Appointment.tenant_id == clinic.tenant_id,
-                    Appointment.clinic_id == clinic.id,
-                    Appointment.status == "confirmed",
-                    Appointment.starts_at < ends_at,
-                    Appointment.ends_at > starts_at,
-                    Appointment.doctor_id == (doctor.id if doctor else None)
-                    if doctor else Appointment.doctor_id.is_(None),
-                ).limit(1)
-            )
-        ).scalar_one_or_none()
-        if clash is not None:
-            raise HTTPException(status_code=409, detail="slot already booked")
+    # Idempotent retry: the same key already booked this appointment.
+    if body.idempotency_key:
+        existing = await _bv.find_by_idempotency_key(
+            session, tenant_id=clinic.tenant_id, clinic_id=clinic.id,
+            idempotency_key=body.idempotency_key)
+        if existing is not None:
+            response.status_code = 200
+            return _appointment_out(existing)
+    if status in ("confirmed", "requested") and starts_at is not None:
+        # ONE rulebook with the agent path (booking_validation): past is
+        # 422, outside working hours or an overlapping appointment is 409.
+        try:
+            await _bv.validate_slot(
+                session, tenant_id=clinic.tenant_id, clinic=clinic,
+                doctor=doctor, starts=starts_at, ends=ends_at)
+        except _bv.SlotRejected as rejected:
+            if rejected.reason == "past":
+                raise HTTPException(status_code=422, detail="cannot book a past time") from rejected
+            if rejected.reason == "outside_hours":
+                raise HTTPException(
+                    status_code=409,
+                    detail="outside the doctor's working hours"
+                    if doctor is not None
+                    else "outside the clinic's working hours") from rejected
+            raise HTTPException(status_code=409, detail="slot already booked") from rejected
     appt = Appointment(
         tenant_id=clinic.tenant_id, clinic_id=clinic.id,
         patient_phone=body.patient_phone, patient_name=body.patient_name,
@@ -1172,9 +1355,18 @@ async def create_appointment(
         source=body.source or "staff", notes=body.notes,
         conversation_id=_parse_uuid(body.conversation_id),
         preferred_time=body.preferred_time,
+        idempotency_key=body.idempotency_key,
     )
-    session.add(appt)
-    await session.flush()
+    # The insert is the last line of defense against a double booking:
+    # the partial unique index on (clinic, doctor, starts_at) fires if
+    # another booking slipped through. A savepoint rolls back ONLY this
+    # insert, and the caller gets a 409 instead of a 500.
+    try:
+        async with session.begin_nested():
+            session.add(appt)
+            await session.flush()
+    except IntegrityError:
+        raise HTTPException(status_code=409, detail="slot already booked") from None
     if status == "confirmed" and starts_at is not None:
         await _enqueue_appointment_jobs(session, clinic, appt)
     await _audit(session, auth, action="appointment.created", resource_type="appointment",
@@ -1270,20 +1462,22 @@ async def reschedule_appointment(
 ):
     """Dashboard calendar reschedule (manager+).
 
-    Validates the new slot exactly like the booking path (same
-    server-side helpers as the agent's ``_reschedule_appointment``):
-    past slots are 422, a slot outside the doctor's working hours or
-    already taken by another confirmed appointment is 409, and a
-    retried call carrying the same ``idempotency_key`` returns the
-    already-moved row instead of moving it again. The moved
-    appointment's old reminders are cancelled and fresh confirmation +
-    reminder jobs are armed for the new time.
+    Validates the new slot with the ONE shared rulebook
+    (``app.modules.ai.agents.clinic.booking_validation``) — the same
+    rules as the agent's ``_reschedule_appointment`` and the manual
+    booking path: past slots are 422, a slot outside the doctor's (or,
+    for a doctor-less move, the clinic's) working hours or overlapping
+    another confirmed or requested appointment for the same doctor is
+    409, and a retried call carrying the same ``idempotency_key``
+    returns the already-moved row instead of moving it again. The
+    moved appointment's old reminders are cancelled and fresh
+    confirmation + reminder jobs are armed for the new time.
     """
     from sqlalchemy.exc import IntegrityError
 
+    from app.modules.ai.agents.clinic import booking_validation as _bv
     from app.modules.ai.agents.clinic.jobs import cancel_pending_jobs
-    from app.modules.ai.agents.clinic.tools import appointments as _tools
-    from app.modules.ai.agents.clinic.tools._shared import ToolContext, as_utc_aware
+    from app.modules.ai.agents.clinic.tools._shared import as_utc_aware
 
     _require_manage(auth)
     aid = _parse_uuid(appointment_id)
@@ -1300,13 +1494,8 @@ async def reschedule_appointment(
         raise HTTPException(
             status_code=409, detail=f"cannot reschedule a {appt.status} appointment")
 
-    ctx = ToolContext(
-        session=session, tenant_id=clinic.tenant_id, clinic=clinic,
-        conversation_id=appt.conversation_id or uuid.uuid4(),
-        patient_phone=appt.patient_phone, patient_name=appt.patient_name,
-    )
-    now = _tools._clinic_now(ctx)
-    starts = _tools._parse_starts_at(body.starts_at.isoformat(), now=now)
+    now = _bv.clinic_now(clinic.timezone)
+    starts = _bv.parse_starts_at(body.starts_at.isoformat(), now=now)
     # Already at exactly the requested time: a no-op, not a second move
     # (covers a retry whose first attempt committed but lost the reply).
     if appt.status == "confirmed" and appt.starts_at is not None and as_utc_aware(appt.starts_at) == starts.astimezone(UTC):
@@ -1333,7 +1522,7 @@ async def reschedule_appointment(
         service = (await session.execute(select(ClinicService).where(ClinicService.id == appt.service_id))).scalar_one_or_none()
 
     if body.ends_at is not None:
-        ends = _tools._parse_starts_at(body.ends_at.isoformat(), now=now)
+        ends = _bv.parse_starts_at(body.ends_at.isoformat(), now=now)
         if ends <= starts:
             raise HTTPException(status_code=422, detail="ends_at must be after starts_at")
     else:
@@ -1346,38 +1535,31 @@ async def reschedule_appointment(
         ends = starts + timedelta(minutes=minutes)
 
     doctor_id = doctor.id if doctor else None
-    if doctor is not None:
-        # Same race + hours guards as booking: serialize this doctor+day,
-        # and refuse a time outside the doctor's working hours.
-        await _tools._acquire_slot_lock(ctx, doctor_id=doctor.id, day=starts.date())
-        if not _tools._slot_within_hours(ctx, doctor=doctor, starts=starts, ends=ends):
+    # ONE rulebook with the agent path and the manual booking path
+    # (booking_validation): past is 422 (checked above too, before the
+    # doctor/service lookup, so the precedence is unchanged),
+    # outside working hours or an overlapping confirmed/requested
+    # appointment for the same doctor — or, for a doctor-less move,
+    # another doctor-less one — is 409. The advisory lock serializes
+    # this move per doctor+day, and the appointment itself is excluded
+    # from the overlap check. The partial unique index on (clinic,
+    # doctor, starts_at) is the backstop for anything that slips
+    # through, including a requested row holding the same slot.
+    try:
+        await _bv.validate_slot(
+            session, tenant_id=clinic.tenant_id, clinic=clinic,
+            doctor=doctor, starts=starts, ends=ends,
+            exclude_appointment_id=appt.id, now=now)
+    except _bv.SlotRejected as rejected:
+        if rejected.reason == "past":
+            raise HTTPException(status_code=422, detail="cannot reschedule to a past time") from rejected
+        if rejected.reason == "outside_hours":
             raise HTTPException(
-                status_code=409, detail="new time is outside the doctor's working hours")
-    # Slot-free check, exactly like the dashboard booking path
-    # (``create_appointment``): an overlapping confirmed appointment
-    # for the SAME doctor — or, for a doctor-less appointment, another
-    # doctor-less one — is a 409. The appointment itself is excluded.
-    # (The agent's ``_busy_intervals`` with ``doctor_id=None`` would
-    # return every doctor's appointments that day, which is too strict
-    # for a doctor-less move.) The partial unique index on
-    # (clinic, doctor, starts_at) is the backstop for anything that
-    # slips through, including a requested row holding the same slot.
-    clash = (
-        await session.execute(
-            select(Appointment).where(
-                Appointment.tenant_id == clinic.tenant_id,
-                Appointment.clinic_id == clinic.id,
-                Appointment.id != appt.id,
-                Appointment.status == "confirmed",
-                Appointment.starts_at < ends.astimezone(UTC),
-                Appointment.ends_at > starts.astimezone(UTC),
-                Appointment.doctor_id == doctor_id
-                if doctor_id is not None else Appointment.doctor_id.is_(None),
-            ).limit(1)
-        )
-    ).scalar_one_or_none()
-    if clash is not None:
-        raise HTTPException(status_code=409, detail="slot already booked")
+                status_code=409,
+                detail="new time is outside the doctor's working hours"
+                if doctor is not None
+                else "new time is outside the clinic's working hours") from rejected
+        raise HTTPException(status_code=409, detail="slot already booked") from rejected
 
     # The update can still collide at the DB level (another booking took
     # the slot after our check): the partial unique index fires, and the
@@ -1523,10 +1705,14 @@ async def list_staff(
 
 @router.post("/staff")
 async def assign_staff(body: StaffAssignRequest, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
-    """Dashboard ``assignStaff`` (admin only): link an already-registered
-    user to a clinic with a role. Unknown email → 404 (the user must
-    register first); existing membership is updated, not duplicated."""
-    _require_admin(auth)
+    """Dashboard ``assignStaff`` (clinic owner or platform admin): link
+    an already-registered user to a clinic with a role. Unknown email →
+    404 (the user must register first — or be invited, see
+    ``POST /api/invitations``); existing membership is updated, not
+    duplicated. An owner may only link to their own clinic and only to
+    ``manager`` / ``reception`` — never ``owner``, never platform admin
+    (``is_admin`` is a DB flag no endpoint here touches)."""
+    _require_owner_or_admin(auth)
     email = _normalize_email(body.email)
     if body.staff_role not in STAFF_ROLES:
         raise HTTPException(status_code=422, detail="staff_role must be manager or reception")
@@ -1537,6 +1723,9 @@ async def assign_staff(body: StaffAssignRequest, auth: DashboardAuth = Auth, ses
     existing = (await session.execute(
         select(TenantUser).where(TenantUser.tenant_id == clinic.tenant_id, TenantUser.user_id == target.id)
     )).scalar_one_or_none()
+    if existing is not None and (existing.role_code or "") == "owner" and not auth.is_admin:
+        raise HTTPException(
+            status_code=403, detail="only a platform admin can change an owner's membership")
     if existing is not None:
         existing.role_code = body.staff_role
     else:
@@ -1552,8 +1741,10 @@ async def update_staff_role(
     user_id: str, body: dict, clinic_id: str | None = None,
     auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
 ):
-    """Change a member's role (admin only; manager may not promote)."""
-    _require_admin(auth)
+    """Change a member's role (clinic owner or platform admin; a manager
+    may not promote). An owner may only touch their own clinic's staff —
+    never another owner and never themselves (see ``_guard_staff_target``)."""
+    _require_owner_or_admin(auth)
     if body.get("staff_role") not in STAFF_ROLES:
         raise HTTPException(status_code=422, detail="staff_role must be manager or reception")
     uid = _parse_uuid(user_id)
@@ -1563,9 +1754,15 @@ async def update_staff_role(
     if clinic_id:
         clinic = await _resolve_clinic(session, auth, clinic_id)
         stmt = stmt.where(TenantUser.tenant_id == clinic.tenant_id)
+    elif not auth.is_admin:
+        # No clinic given: an owner is scoped to their own tenant only.
+        stmt = stmt.where(TenantUser.tenant_id == auth.tenant_id)
     row = (await session.execute(stmt)).scalar_one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail="staff member not found")
+    _guard_staff_target(auth, row)
+    await _audit(session, auth, action="staff.role_changed", resource_type="staff",
+                 resource_id=str(uid), details=body["staff_role"])
     row.role_code = body["staff_role"]
     await session.commit()
     return {"ok": True, "user_id": str(uid), "staff_role": row.role_code}
@@ -1573,8 +1770,10 @@ async def update_staff_role(
 
 @router.delete("/staff/{user_id}")
 async def remove_staff(user_id: str, clinic_id: str, auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session)):
-    """Remove a membership (admin only). The user account itself stays."""
-    _require_admin(auth)
+    """Remove a membership (clinic owner or platform admin). The user
+    account itself stays. An owner may only remove their own clinic's
+    staff — never another owner and never themselves."""
+    _require_owner_or_admin(auth)
     uid = _parse_uuid(user_id)
     clinic = await _resolve_clinic(session, auth, clinic_id)
     if uid is None:
@@ -1584,9 +1783,335 @@ async def remove_staff(user_id: str, clinic_id: str, auth: DashboardAuth = Auth,
     )).scalar_one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail="staff member not found")
+    _guard_staff_target(auth, row)
+    await _audit(session, auth, action="staff.removed", resource_type="staff",
+                 resource_id=str(uid))
     await session.delete(row)
     await session.commit()
     return {"ok": True}
+
+
+# ------------------------------------------------------------ invitations
+
+INVITE_TTL_DAYS = 7
+
+
+class InvitationCreateRequest(BaseModel):
+    email: str
+    staff_role: str = "reception"
+    clinic_id: str | None = None
+
+
+class InvitationAcceptRequest(BaseModel):
+    token: str
+    password: str = Field(min_length=8, max_length=128)
+    full_name: str | None = None
+
+
+def _invitation_out(inv: StaffInvitation, clinic_name: str | None = None) -> dict:
+    expires = inv.expires_at
+    if expires is not None and expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)  # SQLite returns naive
+    if inv.accepted_at is not None:
+        status = "accepted"
+    elif expires is not None and expires <= datetime.now(UTC):
+        status = "expired"
+    else:
+        status = "pending"
+    return {
+        "id": str(inv.id), "email": inv.email, "staff_role": inv.role_code,
+        "clinic_id": str(inv.clinic_id), "clinic_name": clinic_name,
+        "status": status, "expires_at": _s(inv.expires_at),
+        "accepted_at": _s(inv.accepted_at), "created_at": _s(inv.created_at),
+    }
+
+
+async def _send_invitation_email(clinic: Clinic, email: str, token: str, role: str) -> bool:
+    """Send the invitation email off the event loop (never raises).
+
+    Returns False when the mailer is not configured (no SMTP_HOST or
+    DASHBOARD_URL) or the send fails — the caller reports that
+    plainly instead of pretending the email went out.
+    """
+    import anyio
+
+    from app.core.mailer import mailer_configured, send_staff_invitation_email
+
+    settings = get_settings()
+    if not mailer_configured(settings):
+        return False
+    return await anyio.to_thread.run_sync(
+        send_staff_invitation_email, settings, email, token, clinic.name, role
+    )
+
+
+def _invitation_result(
+    inv: StaffInvitation, clinic: Clinic, token: str, email_sent: bool,
+) -> dict:
+    """The create/resend response: the invitation plus delivery truth.
+
+    When the email did NOT go out, the response carries the invite
+    link so the owner can share it by hand (WhatsApp, etc.) instead —
+    the invitation is still valid; only the delivery failed. The link
+    is never returned once the email was sent (the invitee has it).
+    """
+    out = _invitation_out(inv, clinic.name)
+    out["email_sent"] = email_sent
+    out["mailer_configured"] = bool(
+        get_settings().smtp_host and get_settings().dashboard_url
+    )
+    if not email_sent:
+        from app.core.mailer import build_invitation_link
+
+        out["invite_url"] = build_invitation_link(get_settings().dashboard_url, token)
+    return out
+
+
+@router.get("/invitations")
+async def list_invitations(
+    clinic_id: str | None = None, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """List the clinic's invitations (owner or platform admin), newest
+    first. ``status`` is computed: ``pending`` / ``accepted`` / ``expired``."""
+    clinic = await _resolve_clinic(session, auth, clinic_id)
+    rows = (
+        await session.execute(
+            select(StaffInvitation)
+            .where(
+                StaffInvitation.tenant_id == clinic.tenant_id,
+                StaffInvitation.clinic_id == clinic.id,
+            )
+            .order_by(StaffInvitation.created_at.desc())
+        )
+    ).scalars().all()
+    return {"invitations": [_invitation_out(r, clinic.name) for r in rows]}
+
+
+@router.post("/invitations", status_code=201)
+async def create_invitation(
+    body: InvitationCreateRequest, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """Invite a staff member by email (clinic owner or platform admin).
+
+    Creates (or refreshes) the invitation, then emails the invitee a
+    link to ``/register?invite=<token>`` — when the mailer is
+    configured (``SMTP_HOST`` + ``DASHBOARD_URL``). When it is not,
+    the invitation is still created and the response carries
+    ``email_sent: false`` + ``invite_url`` so the owner can share the
+    link by hand. Re-inviting the same address refreshes the token
+    (the old link stops working) instead of duplicating the row.
+    Inviting someone who is already a member is a 409.
+    """
+    _require_owner_or_admin(auth)
+    email = _normalize_email(body.email)
+    if body.staff_role not in STAFF_ROLES:
+        raise HTTPException(status_code=422, detail="staff_role must be manager or reception")
+    clinic = await _resolve_clinic(session, auth, body.clinic_id)
+    target = (
+        await session.execute(select(User).where(User.email == email))
+    ).scalar_one_or_none()
+    if target is not None:
+        member = (
+            await session.execute(
+                select(TenantUser).where(
+                    TenantUser.tenant_id == clinic.tenant_id,
+                    TenantUser.user_id == target.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if member is not None:
+            raise HTTPException(
+                status_code=409, detail="this email is already a member of the clinic")
+    token = create_invitation_token()
+    expires = datetime.now(UTC) + timedelta(days=INVITE_TTL_DAYS)
+    existing = (
+        await session.execute(
+            select(StaffInvitation).where(
+                StaffInvitation.tenant_id == clinic.tenant_id,
+                StaffInvitation.email == email,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        existing.token_hash = hash_reset_token(token)
+        existing.expires_at = expires
+        existing.accepted_at = None
+        existing.role_code = body.staff_role
+        existing.invited_by_user_id = auth.user.id
+        inv = existing
+    else:
+        inv = StaffInvitation(
+            tenant_id=clinic.tenant_id, clinic_id=clinic.id, email=email,
+            role_code=body.staff_role, token_hash=hash_reset_token(token),
+            expires_at=expires, invited_by_user_id=auth.user.id,
+        )
+        session.add(inv)
+    await session.flush()
+    email_sent = await _send_invitation_email(clinic, email, token, body.staff_role)
+    await _audit(session, auth, action="invitation.created", resource_type="invitation",
+                 resource_id=str(inv.id),
+                 details=f"{email} → {body.staff_role} · email_sent={email_sent}")
+    await session.commit()
+    return _invitation_result(inv, clinic, token, email_sent)
+
+
+@router.post("/invitations/{invitation_id}/resend")
+async def resend_invitation(
+    invitation_id: str, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """Refresh a pending invitation's token + expiry and re-send the
+    email (owner or platform admin). The old link stops working."""
+    _require_owner_or_admin(auth)
+    iid = _parse_uuid(invitation_id)
+    inv = (
+        await session.execute(select(StaffInvitation).where(StaffInvitation.id == iid))
+    ).scalar_one_or_none() if iid else None
+    if inv is None or (not auth.is_admin and inv.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="invitation not found")
+    if inv.accepted_at is not None:
+        raise HTTPException(status_code=409, detail="invitation already accepted")
+    clinic = (
+        await session.execute(select(Clinic).where(Clinic.id == inv.clinic_id))
+    ).scalar_one()
+    token = create_invitation_token()
+    inv.token_hash = hash_reset_token(token)
+    inv.expires_at = datetime.now(UTC) + timedelta(days=INVITE_TTL_DAYS)
+    await session.flush()
+    email_sent = await _send_invitation_email(clinic, inv.email, token, inv.role_code)
+    await _audit(session, auth, action="invitation.resent", resource_type="invitation",
+                 resource_id=str(inv.id), details=f"email_sent={email_sent}")
+    await session.commit()
+    return _invitation_result(inv, clinic, token, email_sent)
+
+
+@router.delete("/invitations/{invitation_id}")
+async def revoke_invitation(
+    invitation_id: str, auth: DashboardAuth = Auth,
+    session: AsyncSession = Depends(_get_session),
+):
+    """Revoke (delete) an invitation (owner or platform admin). The link
+    stops working immediately; the invitee's account (if any) is untouched."""
+    _require_owner_or_admin(auth)
+    iid = _parse_uuid(invitation_id)
+    inv = (
+        await session.execute(select(StaffInvitation).where(StaffInvitation.id == iid))
+    ).scalar_one_or_none() if iid else None
+    if inv is None or (not auth.is_admin and inv.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="invitation not found")
+    await session.delete(inv)
+    await _audit(session, auth, action="invitation.revoked", resource_type="invitation",
+                 resource_id=str(inv.id), details=inv.email)
+    await session.commit()
+    return {"ok": True}
+
+
+@router.get("/invitations/lookup")
+async def lookup_invitation(
+    token: str, session: AsyncSession = Depends(_get_session),
+):
+    """Public: what does this invite token open? (No auth — the token
+    itself is the secret.) The register page calls this to show the
+    clinic name and role before the invitee sets a password. Unknown
+    token → 404; expired → 400; already accepted → 400."""
+    inv = (
+        await session.execute(
+            select(StaffInvitation).where(
+                StaffInvitation.token_hash == hash_reset_token(token))
+        )
+    ).scalar_one_or_none()
+    if inv is None:
+        raise HTTPException(status_code=404, detail="invitation not found")
+    expires = inv.expires_at
+    if expires is not None and expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)  # SQLite returns naive
+    if inv.accepted_at is not None:
+        raise HTTPException(status_code=400, detail="invitation already accepted")
+    if expires is not None and expires <= datetime.now(UTC):
+        raise HTTPException(status_code=400, detail="invitation expired — ask for a new one")
+    clinic = (
+        await session.execute(select(Clinic).where(Clinic.id == inv.clinic_id))
+    ).scalar_one_or_none()
+    return {
+        "email": inv.email, "staff_role": inv.role_code,
+        "clinic_id": str(inv.clinic_id),
+        "clinic_name": clinic.name if clinic else None,
+        "expires_at": _s(inv.expires_at),
+    }
+
+
+@router.post("/invitations/accept")
+async def accept_invitation(
+    body: InvitationAcceptRequest, session: AsyncSession = Depends(_get_session),
+):
+    """Accept an invitation (public): set a password and join the team.
+
+    The invitation's email is fixed — the token decides who joins.
+    If that email already has an account, the password must match it
+    (the account is linked, not recreated); otherwise the account is
+    created. Either way the caller leaves signed in (``access_token``)
+    as a member of the clinic with the invited role (manager /
+    reception — never owner, never platform admin). A used or expired
+    token is a 400.
+    """
+    inv = (
+        await session.execute(
+            select(StaffInvitation).where(
+                StaffInvitation.token_hash == hash_reset_token(body.token))
+        )
+    ).scalar_one_or_none()
+    expires = inv.expires_at if inv else None
+    if expires is not None and expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)  # SQLite returns naive
+    if inv is None:
+        raise HTTPException(status_code=400, detail="invalid invitation")
+    if inv.accepted_at is not None:
+        raise HTTPException(status_code=400, detail="invitation already accepted")
+    if expires is not None and expires <= datetime.now(UTC):
+        raise HTTPException(status_code=400, detail="invitation expired — ask for a new one")
+    user = (
+        await session.execute(select(User).where(User.email == inv.email))
+    ).scalar_one_or_none()
+    if user is not None:
+        if not user.is_active:
+            raise HTTPException(status_code=403, detail="account is inactive")
+        if not user.password_hash or not verify_password(body.password, user.password_hash):
+            raise HTTPException(
+                status_code=401,
+                detail="this email already has an account — sign in with its password",
+            )
+    else:
+        user = User(
+            email=inv.email,
+            full_name=(body.full_name or "").strip() or None,
+            password_hash=hash_password(body.password),
+            is_active=True, auth_version=0,
+        )
+        session.add(user)
+        await session.flush()
+    member = (
+        await session.execute(
+            select(TenantUser).where(
+                TenantUser.tenant_id == inv.tenant_id,
+                TenantUser.user_id == user.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if member is not None:
+        raise HTTPException(
+            status_code=409, detail="this email is already a member of the clinic")
+    session.add(TenantUser(
+        tenant_id=inv.tenant_id, user_id=user.id, role_code=inv.role_code))
+    inv.accepted_at = datetime.now(UTC)
+    await session.commit()
+    token = _token_for(user, inv.tenant_id, inv.role_code)
+    return {
+        "access_token": token, "token_type": "bearer",
+        "user": _user_out(user, inv.tenant_id, inv.role_code),
+        "tenant_id": str(inv.tenant_id),
+    }
 
 
 # ----------------------------------------------------------- conversations
@@ -1619,6 +2144,44 @@ def _message_out(m: Message) -> dict:
     }
 
 
+PREVIEW_MAX_CHARS = 120
+
+
+async def _last_previews(
+    session: AsyncSession, tenant_id: uuid.UUID,
+    conversation_ids: list[uuid.UUID],
+) -> dict[str, str]:
+    """Latest message body per conversation (one query, newest first).
+
+    The inbox list shows this as the conversation preview; a
+    conversation with no messages has no preview (``None``). Bodies
+    are truncated to ``PREVIEW_MAX_CHARS`` so a long message cannot
+    blow up the list payload.
+    """
+    if not conversation_ids:
+        return {}
+    rows = (
+        await session.execute(
+            select(Message.conversation_id, Message.body, Message.created_at)
+            .where(
+                Message.tenant_id == tenant_id,
+                Message.conversation_id.in_(conversation_ids),
+            )
+            .order_by(Message.created_at.desc())
+        )
+    ).all()
+    previews: dict[str, str] = {}
+    for conv_id, body, _created in rows:
+        key = str(conv_id)
+        if key in previews:
+            continue
+        text = (body or "").strip()
+        if len(text) > PREVIEW_MAX_CHARS:
+            text = text[:PREVIEW_MAX_CHARS].rstrip() + "…"
+        previews[key] = text
+    return previews
+
+
 @router.get("/conversations")
 async def list_conversations(
     channel: str | None = None, status: str | None = None, limit: int = 60,
@@ -1645,9 +2208,12 @@ async def list_conversations(
     if status:
         stmt = stmt.where(Conversation.status == status)
     rows = (await session.execute(stmt)).all()
+    previews = await _last_previews(
+        session, clinic.tenant_id, [conv.id for conv, _ in rows])
     out = []
     for conv, customer in rows:
         item = _conversation_out(conv, customer)
+        item["last_preview"] = previews.get(str(conv.id))
         item["clinic_id"] = str(clinic.id)
         out.append(item)
     return {"conversations": out}
@@ -1662,6 +2228,8 @@ async def get_conversation(conversation_id: str, auth: DashboardAuth = Auth, ses
     customer = (await session.execute(select(Customer).where(Customer.id == conv.customer_id))).scalar_one_or_none()
     clinic = await _load_clinic(session, conv.tenant_id)
     item = _conversation_out(conv, customer)
+    previews = await _last_previews(session, conv.tenant_id, [conv.id])
+    item["last_preview"] = previews.get(str(conv.id))
     item["clinic_id"] = str(clinic.id) if clinic else None
     return item
 
@@ -2446,6 +3014,17 @@ async def run_due_jobs_for_clinic(
             "skipped": skipped, "retried": retried}
 
 
+async def _run_worker_cycle_for_clinic(session, clinic):
+    """One worker cycle (webhook drain + outbound drain) for a clinic.
+
+    Never raises — a worker failure must not fail the whole cron call;
+    the per-clinic result carries the error instead."""
+    try:
+        return await run_worker_cycle(session, clinic.tenant_id)
+    except Exception as exc:  # noqa: BLE001 — worker must not kill the cron
+        return {"error": str(exc)[:200]}
+
+
 @router.post("/jobs/run-now")
 async def run_due_jobs(
     clinic_id: str | None = None, auth: DashboardAuth = Auth,
@@ -2453,7 +3032,9 @@ async def run_due_jobs(
 ):
     """Manual 'run jobs' button (dashboard ``runDueJobs``), own clinic."""
     clinic = await _resolve_clinic(session, auth, clinic_id)
-    return await run_due_jobs_for_clinic(session, clinic)
+    jobs = await run_due_jobs_for_clinic(session, clinic)
+    worker = await _run_worker_cycle_for_clinic(session, clinic)
+    return {**jobs, **worker}
 
 
 class JobsRunRequest(BaseModel):
@@ -2470,8 +3051,10 @@ async def run_jobs_cron(
     shared secret ``JOBS_RUN_SECRET`` in the ``x-jobs-secret`` header is
     the only credential. Unset secret → 503; wrong secret → 401.
     Runs due jobs for every clinic (max 100 per call), or one clinic
-    when ``clinic_id`` / ``tenant_id`` is given. One clinic failing
-    never stops the rest."""
+    when ``clinic_id`` / ``tenant_id`` is given, then one WhatsApp
+    worker cycle per clinic (webhook drain + outbound drain) so the
+    jobs' messages actually go out. One clinic failing never stops
+    the rest."""
     expected = get_settings().jobs_run_secret
     if not expected:
         raise HTTPException(status_code=503, detail="JOBS_RUN_SECRET is not configured")
@@ -2495,7 +3078,8 @@ async def run_jobs_cron(
     for clinic in clinics:
         try:
             summary = await run_due_jobs_for_clinic(session, clinic)
-            results.append({"clinic_id": str(clinic.id), **summary})
+            worker = await _run_worker_cycle_for_clinic(session, clinic)
+            results.append({"clinic_id": str(clinic.id), **summary, **worker})
         except Exception as exc:  # noqa: BLE001 — per-clinic isolation
             results.append({"clinic_id": str(clinic.id), "error": str(exc)[:200]})
     return {"ok": True, "clinics": len(results), "results": results}
