@@ -79,6 +79,7 @@ from app.modules.ai.agents.clinic.prompts import StyleDirective
 from app.modules.ai.agents.clinic.runner import AgentRunResult, SimpleRunner
 from app.modules.ai.agents.clinic.state import StaleStateError, apply_patch, load_state
 from app.modules.ai.agents.clinic.tools._shared import ToolContext
+from app.modules.ai.agents.clinic.trace import record_turn_trace
 from app.core.errors import DomainError
 
 logger = logging.getLogger(__name__)
@@ -183,6 +184,11 @@ class TurnOutcome:
     # grounding_s, verifier_s, state_patch_s, handover_packet_s) and a
     # nested ``runner`` dict from the runner (per model call + per tool).
     timings: dict = field(default_factory=dict)
+    # The turn's trace payload (see ``trace.py``): the exact messages
+    # sent to the model, the tool calls with arguments, and every
+    # gate/verdict. Built by ``_out`` from the turn's trace context and
+    # stored by the ``run_clinic_turn`` wrapper — never edited by hand.
+    trace: dict = field(default_factory=dict)
 
 
 async def _load_clinic(session: AsyncSession, tenant_id: uuid.UUID) -> Clinic | None:
@@ -508,7 +514,7 @@ def _message_text(turn: InboundTurn, image_used: bool) -> str:
     return ""
 
 
-async def run_clinic_turn(
+async def _run_clinic_turn_impl(
     session: AsyncSession,
     params: TurnInput,
     *,
@@ -516,16 +522,51 @@ async def run_clinic_turn(
     model_client: ModelClient | None = None,
     deadline_seconds: float = TURN_DEADLINE_SECONDS,
 ) -> TurnOutcome:
-    """One clinic turn through the whole stack."""
+    """One clinic turn through the whole stack (see ``run_clinic_turn``)."""
     started = time.monotonic()
     # Latency instrumentation: stage durations (seconds) recorded here
     # and attached to every TurnOutcome via _out().
     _timings: dict = {}
+    # Trace context (see ``trace.py``): every gate/verdict this turn
+    # takes, plus the exact messages the model was sent. ``_out`` — the
+    # single return funnel — snapshots it onto the outcome, and the
+    # ``run_clinic_turn`` wrapper stores the row.
+    _trace_ctx: dict = {
+        "decisions": {
+            "medical_gate": "none",
+            "grounding": "skipped_no_facts",
+            "verifier": "not_run",
+        },
+        "transcript": [],
+    }
 
     def _out(**kwargs) -> TurnOutcome:
         t = dict(_timings)
         t["total_s"] = round(time.monotonic() - started, 3)
         kwargs["timings"] = t
+        decisions = dict(_trace_ctx["decisions"])
+        decisions["grounding"] = kwargs.get("grounding", "skipped_no_facts")
+        if kwargs.get("blocked_reason"):
+            decisions["blocked_reason"] = kwargs["blocked_reason"]
+        if kwargs.get("handover_reason"):
+            decisions["handover"] = {
+                "reason": kwargs["handover_reason"],
+                "note": kwargs.get("handover_note"),
+            }
+        kwargs["trace"] = {
+            "model": _trace_ctx.get("model") or t.get("model"),
+            # The main path stores the runner's full transcript (see
+            # below); every other path falls back to the runner's last
+            # model-call input (handover replies, model errors) — a
+            # fake runner in tests has neither, so this stays empty.
+            "transcript": list(
+                _trace_ctx.get("transcript")
+                or getattr(_runner, "last_transcript", None)
+                or []
+            ),
+            "tool_calls": list(kwargs.get("tool_calls_made") or []),
+            "decisions": decisions,
+        }
         return TurnOutcome(**kwargs)
 
     _t0 = time.monotonic()
@@ -677,6 +718,7 @@ async def run_clinic_turn(
     if turn.text:
         _t0 = time.monotonic()
         _medical_class = classify_medical(turn.text)
+        _trace_ctx["decisions"]["medical_gate"] = _medical_class or "none"
         _timings["medical_gate_s"] = round(time.monotonic() - _t0, 3)
         if _medical_class == "emergency":
             logger.info("clinic.emergency_handover_text")
@@ -751,6 +793,7 @@ async def run_clinic_turn(
         processed += 1
         if classified_kind is None:
             classified_kind = await classify_image_kind(_runner.client, url)
+            _trace_ctx["decisions"]["image_gate"] = classified_kind.value
         if classified_kind in (ImageKind.PAYMENT_PROOF, ImageKind.COMPLAINT):
             # Enforced SERVER-SIDE, before any model call on the image: a
             # payment proof or complaint photo goes to a human. The reply
@@ -861,6 +904,7 @@ async def run_clinic_turn(
             )
             _t0 = time.monotonic()
             _outcome = await booking_flow.commit_draft(session, _ctx, draft)
+            _trace_ctx["decisions"]["draft_commit"] = _outcome.get("outcome")
             await booking_flow.discard_draft(session, params.tenant_id, params.conversation_id)
             _timings["draft_s"] = round(_timings["draft_s"] + (time.monotonic() - _t0), 3)
             if _outcome.get("outcome") == "committed":
@@ -1048,12 +1092,20 @@ async def run_clinic_turn(
     await _close_owned_client()
     _timings["runner_s"] = round(time.monotonic() - _t0, 3)
     _timings["runner"] = result.timings
+    # The trace's transcript: the exact messages the model was sent
+    # (system prompt first). The runner sanitized it (image URLs
+    # redacted); _out falls back to the runner's last input for the
+    # paths that never reach here.
+    _trace_ctx["transcript"] = list(result.transcript or [])
     deadline_exceeded = (time.monotonic() - started) > deadline_seconds
     grounding = "skipped_no_facts"
     reply: str | None = result.content
     blocked_reason: str | None = None
 
     if result.guardrail_decision != "allow":
+        _trace_ctx["decisions"]["guardrail"] = (
+            f"{result.guardrail_decision}:{result.guardrail_reason}"
+        )
         reply = None
         blocked_reason = f"guardrail:{result.guardrail_reason}"
     elif result.content and draft_contains_medical_advice(result.content):
@@ -1157,6 +1209,7 @@ async def run_clinic_turn(
             + ([clinic.phone] if getattr(clinic, "phone", None) else []),
         )
         _timings["verifier_s"] = round(time.monotonic() - _t0, 3)
+        _trace_ctx["decisions"]["verifier"] = _verifier_reason or "passed"
         if _verifier_reason is not None:
             reply = None
             blocked_reason = f"verifier:{_verifier_reason}"
@@ -1212,3 +1265,31 @@ async def run_clinic_turn(
         handover_note=handover_note,
         handover_packet=handover_packet,
     )
+
+
+async def run_clinic_turn(
+    session: AsyncSession,
+    params: TurnInput,
+    *,
+    runner: SimpleRunner | None = None,
+    model_client: ModelClient | None = None,
+    deadline_seconds: float = TURN_DEADLINE_SECONDS,
+) -> TurnOutcome:
+    """One clinic turn through the whole stack, with its trace stored.
+
+    Same contract as before (callers: the WhatsApp fan-out, the
+    dashboard simulator, ``POST /agent/clinic/chat``) plus one side
+    effect: the turn's trace is stored (``trace.py``) on the same
+    session — flushed, not committed, so it lives or dies with the
+    caller's transaction. Trace storage never fails the turn: a store
+    failure is logged and the outcome is returned as usual.
+    """
+    outcome = await _run_clinic_turn_impl(
+        session,
+        params,
+        runner=runner,
+        model_client=model_client,
+        deadline_seconds=deadline_seconds,
+    )
+    await record_turn_trace(session, params=params, outcome=outcome)
+    return outcome

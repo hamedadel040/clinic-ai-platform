@@ -729,7 +729,46 @@ LLM is configured — never a fake reply). A paused thread answers
 agent. Success: `{paused: false, conversationId, reply, handoff,
 handoff_reason, grounding, toolCalls: [{name, status}], tokens_in,
 tokens_out, messages: [<Message>…]}`. Token usage is recorded in
-`llm_usage` (estimated cost, §Reports).
+`llm_usage` (estimated cost, §Reports). Every turn — simulated or
+WhatsApp — also stores an agent trace (§Agent traces).
+
+### Agent traces (thinking viewer) — Bearer, staff-only
+
+One stored row per patient-agent turn (`agent_traces`, migration
+`014_agent_traces.sql`; written by `run_clinic_turn` for every turn,
+including gated/withheld ones). A trace holds the exact messages sent
+to the model (system prompt first, image URLs redacted to `[image]`),
+every tool call with arguments + result, the decisions (medical gate,
+image gate, grounding, verifier verdict, guardrail, handover,
+blocked reason, draft commit), per-stage timings, tokens, the model
+id, and the reply (or null when withheld).
+
+PII: traces contain patient messages and phone numbers — staff-only,
+tenant-scoped, never public. The list masks the phone (last 4
+digits); the full phone is returned only on the single-trace read.
+A foreign trace id answers **404**, never 403. Traces are
+append-only (no update/delete endpoint); retention is the clinic's
+`retention_days` (default 30) via `trace.purge_old_traces`.
+
+### `GET /api/agent/traces?clinic_id=&limit=&offset=&conversation_id=&outcome=` — Bearer
+`{traces: [{id, conversation_id, patient_phone (masked),
+patient_name, channel, model, tokens_in, tokens_out, outcome:
+replied|withheld|handed_over|empty|no_model, grounding, verifier,
+handover, blocked_reason, tool_call_count, duration_s,
+created_at}…], total, limit, offset}`. `limit` clamped to 1–50.
+Newest first. The list carries no transcript.
+
+### `GET /api/agent/traces/{trace_id}?clinic_id=` — Bearer
+`{trace: {…list fields, patient_phone (full), transcript:
+[{role, content, tool_calls?}…], tool_calls: [{name, arguments,
+status, result?, error?, prefetched?, cached?}…], decisions: {medical_gate, image_gate,
+grounding, verifier, guardrail?, handover?, blocked_reason?,
+draft_commit?}, timings, reply}}`. 404 for an unknown id, a
+non-UUID id, or a trace from another tenant. `prefetched` marks a
+call the runner ran before the first model call (deterministic
+pre-fetch); `cached` marks a model call served from an earlier
+identical result — the viewer shows both badges so one real lookup
+never reads as two.
 
 ## Reports
 

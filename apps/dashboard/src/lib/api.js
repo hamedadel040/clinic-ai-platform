@@ -368,6 +368,24 @@ export const simulateMessage = ({ data }) =>
     body: { phone: data.phone, text: data.text, name: data.name, clinic_id: data.clinicId },
   });
 
+// --- Agent traces (thinking viewer) -----------------------------------------
+// GET /api/agent/traces?clinic_id=&limit=&offset=&conversation_id=&outcome=
+// -> {traces, total, limit, offset}. Staff-only; the list masks the
+// patient phone (last 4 digits) and carries no transcript.
+// GET /api/agent/traces/{id}?clinic_id= -> {trace} with the full
+// transcript, tool calls, decisions and timings.
+export const listAgentTraces = ({ data }) => {
+  const params = new URLSearchParams({ clinic_id: data.clinicId });
+  if (data.limit) params.set("limit", String(data.limit));
+  if (data.offset) params.set("offset", String(data.offset));
+  if (data.conversationId) params.set("conversation_id", data.conversationId);
+  if (data.outcome) params.set("outcome", data.outcome);
+  return apiFetch(`/api/agent/traces?${params.toString()}`);
+};
+
+export const getAgentTrace = ({ data }) =>
+  apiFetch(`/api/agent/traces/${data.traceId}?clinic_id=${encodeURIComponent(data.clinicId)}`);
+
 // --- Settings — LLM key (contract §Settings — LLM key) ----------------------
 // PUT /api/settings/llm-key {api_key, clinic_id?} -> {clinic_id,
 // configured: true, source: "clinic", hint: "••••" + last 4 chars,

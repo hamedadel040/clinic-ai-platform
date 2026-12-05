@@ -124,6 +124,10 @@ needs a serverless function.
   `{paused, conversationId, reply, handoff, handoff_reason, grounding,
   toolCalls: [{name, status}], tokens_in, tokens_out, messages}`. No LLM
   configured → 503, never a fake reply.
+- Agent traces (thinking viewer): `GET /api/agent/traces?clinic_id=&limit=&offset=&outcome=` →
+  `{traces: [{id, patient_phone (masked), outcome, grounding, verifier, handover, tool_call_count, duration_s, created_at}…], total}` (no
+  transcript in the list); `GET /api/agent/traces/{id}?clinic_id=` → `{trace}` with the full transcript, tool calls (with
+  arguments), decisions, timings and reply. Staff-only, tenant-scoped — a foreign trace id is 404.
 - `POST /api/jobs/run-now?clinic_id=` → `{total, done, failed, skipped,
   retried}` — the manual "run jobs" button. The cron endpoint
   `POST /api/jobs/run` takes a shared secret (`x-jobs-secret`), not a
