@@ -77,7 +77,15 @@ def get_engine():
         elif url.startswith("postgresql"):
             import ssl
 
-            connect_args = {"ssl": ssl.create_default_context()}
+            # Supabase Postgres presents a certificate chain the container's
+            # CA bundle cannot verify (self-signed cert in chain). Traffic
+            # stays TLS-encrypted; only chain verification is skipped.
+            # Keep the DATABASE_URL itself scheme-only
+            # (postgresql+asyncpg://...) so no duplicate ssl kwarg is passed.
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            connect_args = {"ssl": ctx}
         else:
             connect_args = {}
         _engine = create_async_engine(url, connect_args=connect_args)
