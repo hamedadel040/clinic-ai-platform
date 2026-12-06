@@ -1,0 +1,73 @@
+# Schema-drift guard — stop a missing migration from reaching live.
+#
+# 2026-12-06: the P1+P2 commit added five columns to the SQLAlchemy
+# models with no migration file. Live Supabase never got them, so every
+# SELECT of a Clinic row failed and POST /api/jobs/run 500'd for ~12
+# hours. The test suite never caught it: the test DB is built with
+# create_all from the models, so the columns always exist there.
+#
+# This job applies every services/backend/migrations/*.sql file, in
+# order, to an empty Postgres service container, then compares the
+# resulting schema with the models' schema (Base.metadata) — table by
+# table, column by column — via scripts/check_schema_drift.py. Any
+# difference fails the job, so a branch that changes a model without
+# its migration cannot merge.
+#
+# Runs on every push / PR that touches the backend or the migrations.
+# No secrets are needed: the Postgres service is empty and local to
+# the runner, and nothing in this job touches Supabase or Railway.
+name: schema-drift
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "services/backend/**"
+      - ".github/workflows/schema-drift.yml"
+  pull_request:
+    paths:
+      - "services/backend/**"
+      - ".github/workflows/schema-drift.yml"
+  workflow_dispatch:
+
+jobs:
+  schema-drift:
+    name: models vs migrations
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend dependencies
+        working-directory: services/backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # The script imports app.main (for Base.metadata) and applies the
+      # migrations with asyncpg — both come from requirements.txt.
+      # DATABASE_URL points at the empty postgres service above.
+      - name: Check models vs migrations
+        working-directory: services/backend
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+          PYTHONPATH: services/backend
+        run: python scripts/check_schema_drift.py

@@ -296,6 +296,19 @@ shims are local.
 * **No alembic wiring.** `migrations/versions/` holds the verbatim
   inbox index migration for reference; `auto_create_tables` creates
   tables on startup for dev. Use real migrations before Postgres.
+* **Model changes MUST ship with a migration.** Any change to a model
+  file (`app/**/models.py`, `app/core/audit.py`, `app/core/consent.py`,
+  `app/core/events/writer.py`, `app/modules/ai/handover.py`) must come
+  with a matching `migrations/NNN_*.sql` file in the same branch — the
+  next number after the latest one, applied with
+  `psql "$DATABASE_URL" -f migrations/NNN_*.sql`. 2026-12-06 proved why:
+  P1+P2 added five model columns with no migration, live Supabase never
+  got them, and `POST /api/jobs/run` 500'd for ~12 hours. The
+  `schema-drift` CI job (`scripts/check_schema_drift.py`, workflow
+  `.github/workflows/schema-drift.yml`) applies every migration to an
+  empty Postgres and compares the result with the models — any drift
+  fails the job and blocks the merge. Never "fix" a drift failure by
+  editing the check; fix the missing migration.
 * **Clinic settings live in the DB** (`clinics` table), not in the
   dashboard's `Clinic` entity — the settings-page fields from
   AGENT-CLINIC-PLAN.md §6.2 (dialect, `show_prices`, handoff toggle,
