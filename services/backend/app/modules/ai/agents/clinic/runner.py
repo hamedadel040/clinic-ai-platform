@@ -66,12 +66,17 @@ _BOOKING_WORDS_RUNNER = ("احجز", "حجز", "موعد", "معاد", "ميعا
 #: text but no propose_change was called (see the loop below): the
 #: offered time must come from a propose_change result, never from the
 #: slot list already in the transcript. The model may still ask for
-#: missing information instead of proposing.
+#: missing information instead of proposing — but when the patient
+#: already named the service and the day and free slots are visible,
+#: it must propose the earliest slot instead of asking morning/evening.
 _BOOKING_PROPOSAL_NUDGE = (
     "قبل ما تعرض أي معاد للمريض في ردك، لازم تنادي أداة propose_change "
     "الأول بالمعاد اللي هتعرضه — المعاد اللي تعرضه لازم ييجي من نتيجة "
     "propose_change، مش من قايمة المواعيد اللي في السياق. ولو لسه ناقصك "
-    "معلومة (أنهي خدمة؟ أنهو يوم؟ أنهو وقت؟) اسأل المريض بدل ما تعرض معاد."
+    "معلومة (أنهي خدمة؟ أنهو يوم؟ أنهو وقت؟) اسأل المريض بدل ما تعرض معاد. "
+    "ولو المريض حدد الخدمة واليوم والمواعيد المتاحة ظاهرة في السياق، اعرض "
+    "أول معاد متاح على طول من غير ما تسأل عن الصبح ولا بالليل — المريض "
+    "يقدر يغيره بعدين."
 )
 _BOOKING_PROPOSAL_NUDGE_EN = (
     "Before you offer any appointment time in your reply, you must first "
@@ -79,13 +84,27 @@ _BOOKING_PROPOSAL_NUDGE_EN = (
     "you offer has to come from a propose_change result, not from the "
     "slot list in the context. If you are still missing information "
     "(which service? which day? which time?), ask the patient instead "
-    "of offering a time."
+    "of offering a time. If the patient already named the service and "
+    "the day and free slots are visible in the context, offer the "
+    "earliest free slot right away instead of asking morning or "
+    "evening — the patient can change it afterwards."
 )
 
 
 #: A time quoted in a draft (HH:MM, or "الساعة H") — the shape the
 #: booking-proposal nudge keys on: a draft that offers a slot.
 _TIME_IN_TEXT_RE = re.compile(r"\d{1,2}:\d{2}|الساعة\s*\d{1,2}")
+
+#: A draft that ASKS the patient for a time-of-day preference
+#: ("تفضّل وقت الصبح ولا بالليل؟") while free slots are already in
+#: hand is also a missed proposal: the patient named the service and
+#: the day, so the agent should propose the earliest slot instead of
+#: asking. Keyed on a question mark + a time-of-day word — a plain
+#: statement ("المعاد متاح الصبح") does not trigger it.
+_TIME_OF_DAY_RE = re.compile(
+    r"الصبح|صباح|المسا|بالليل|الليل|الظهر|العصر|morning|evening|afternoon"
+)
+_QUESTION_RE = re.compile(r"[؟?]")
 
 #: A draft that CLAIMS a booking already happened ("تم الحجز") is not
 #: an offer — it is a false confirmation the verifier must block, and
@@ -106,17 +125,24 @@ def _booking_proposal_missing(
 
     Booking intent (or a booking being continued) + at least one
     successful get_free_slots result carrying a slot + no
-    propose_change call so far + the draft itself quotes a time
-    (HH:MM or "الساعة H"). The time test matters: a holding reply
-    ("تمام، المعاد متاح") with no time is not an offer and must not
-    be forced into a proposal for a slot the patient never picked. A
-    turn with no slots (waitlist case) or one that already proposed
-    never qualifies.
+    propose_change call so far + the draft itself either quotes a time
+    (HH:MM or "الساعة H") or asks the patient for a time-of-day
+    preference ("تفضّل وقت الصبح ولا بالليل؟"). The time test matters:
+    a holding reply ("تمام، المعاد متاح") with no time is not an offer
+    and must not be forced into a proposal for a slot the patient never
+    picked. A turn with no slots (waitlist case) or one that already
+    proposed never qualifies.
     """
     text = user_message if isinstance(user_message, str) else ""
     if not (has_booking_intent(text) or pending_booking):
         return False
-    if not draft or not _TIME_IN_TEXT_RE.search(draft):
+    if not draft:
+        return False
+    _offers_time = bool(_TIME_IN_TEXT_RE.search(draft))
+    _asks_time_pref = bool(
+        _QUESTION_RE.search(draft) and _TIME_OF_DAY_RE.search(draft)
+    )
+    if not (_offers_time or _asks_time_pref):
         return False
     if _BOOKING_CLAIM_RE.search(draft):
         # A draft claiming the booking already happened is a false

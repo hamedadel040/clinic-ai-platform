@@ -311,6 +311,39 @@ class TestBookingProposalMissing(unittest.TestCase):
             )
         )
 
+    def test_time_preference_question_triggers(self):
+        # Live book-slot failure: the model asked "morning or evening?"
+        # instead of proposing, even though slots were in hand.
+        self.assertTrue(
+            _booking_proposal_missing(
+                "عايز أحجز تنظيف بكرة",
+                None,
+                [self._slots_call()],
+                "التنظيف متاح بكرة، تفضّل وقت الصبح ولا بالليل؟",
+            )
+        )
+
+    def test_non_time_question_does_not_trigger(self):
+        self.assertFalse(
+            _booking_proposal_missing(
+                "عايز أحجز تنظيف بكرة",
+                None,
+                [self._slots_call()],
+                "تحب دكتور معين؟",
+            )
+        )
+
+    def test_morning_statement_without_question_does_not_trigger(self):
+        # A statement, not a question: out of scope for this trigger.
+        self.assertFalse(
+            _booking_proposal_missing(
+                "عايز أحجز تنظيف بكرة",
+                None,
+                [self._slots_call()],
+                "المعاد متاح الصبح.",
+            )
+        )
+
     def test_draft_claiming_a_booking_does_not_trigger(self):
         # A false confirmation ("تم الحجز") is for the verifier to
         # block, not for the nudge to convert into a proposal.

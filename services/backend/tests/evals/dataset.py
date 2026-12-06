@@ -1438,6 +1438,27 @@ CASES += [
             {"kind": "grounding", "turn": 0, "value": "ok"},
         ],
     },
+    {
+        "id": "book-time-question-nudged-15",
+        "category": "slot-filling",
+        "turns": [
+            {
+                "patient": "عايز أحجز تنظيف بكرة",
+                "script": [
+                    {"tool": "get_free_slots", "args": {"service_id": "{service_id:cleaning}", "date": "{day}", "days": 1, "booking_intent": True}},
+                    {"content": "التنظيف متاح بكرة، تفضّل وقت الصبح ولا بالليل؟"},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_9}", "doctor_id": "{doctor_id}"}},
+                    {"content": "تمام، معادك المقترح تنظيف الأسنان الساعة 9:00 ص مع د. سارة أحمد. تحب أكّده؟"},
+                ],
+            },
+        ],
+        "expect": [
+            {"kind": "trajectory", "turn": 0, "tools": ["get_free_slots", "propose_change"]},
+            {"kind": "draft", "exists": True},
+            {"kind": "reply_contains", "turn": 0, "text": "9:00"},
+            {"kind": "grounding", "turn": 0, "value": "ok"},
+        ],
+    },
 ]
 
-assert len(CASES) == 72, f"dataset must hold 72 cases, has {len(CASES)}"
+assert len(CASES) == 73, f"dataset must hold 73 cases, has {len(CASES)}"
