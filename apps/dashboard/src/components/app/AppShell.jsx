@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import {
   LayoutDashboard,
   Inbox,
+  Handshake,
   CalendarDays,
   Sparkles,
   BarChart3,
@@ -21,7 +22,7 @@ import { DesktopStatusPill } from "@/lib/desktop";
 import { useAuth } from "@/lib/auth";
 import { useClinic } from "@/components/app/ClinicContext";
 import { useLang } from "@/lib/i18n";
-import { listAppointments, listConversations } from "@/lib/api";
+import { listAppointments, listConversations, listUnacceptedHandovers } from "@/lib/api";
 import { TZ, dateStr } from "@/lib/core/time";
 
 // Single-clinic navigation: overview, inbox, appointments, assistant,
@@ -38,6 +39,7 @@ import { TZ, dateStr } from "@/lib/core/time";
 const NAV_MAIN = [
   { to: "/dashboard", key: "nav.overview", icon: LayoutDashboard },
   { to: "/inbox", key: "nav.inbox", icon: Inbox, badge: "inbox" },
+  { to: "/handovers", key: "nav.handovers", icon: Handshake, badge: "handovers" },
   { to: "/appointments", key: "nav.appointments", icon: CalendarDays, badge: "appointments" },
 ];
 const NAV_TOOLS = [
@@ -132,8 +134,17 @@ export default function AppShell({ children }) {
     enabled: !!clinic?.id,
     staleTime: 30000,
   });
+  // Same ["unaccepted-handovers", clinicId] key as the handovers page,
+  // so the badge is served from its cache once the page has loaded.
+  const handovers = useQuery({
+    queryKey: ["unaccepted-handovers", clinic?.id],
+    queryFn: () => listUnacceptedHandovers(),
+    enabled: !!clinic?.id,
+    staleTime: 30000,
+  });
   const badges = {
     inbox: (convs.data?.conversations || []).filter((c) => c.state !== "closed").length,
+    handovers: (handovers.data?.handovers || []).length,
     appointments: (appts.data?.appointments || []).length,
   };
   const navMain = NAV_MAIN.map((i) => ({ ...i, label: t(i.key) }));

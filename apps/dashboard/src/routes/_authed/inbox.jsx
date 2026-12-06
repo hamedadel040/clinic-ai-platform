@@ -1,4 +1,4 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, useSearch } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
@@ -19,6 +19,14 @@ const DEFAULT_W = 300;
 function InboxPage() {
   const { clinic } = useClinic();
   const { t } = useLang();
+  // Deep link from the handovers page: /inbox?conversation=<id> opens
+  // that thread instead of the first one. Any other entry to the inbox
+  // has no such param and behaves exactly as before.
+  const routeSearch = useSearch({ from: "/_authed/inbox" });
+  const requestedId =
+    typeof routeSearch?.conversation === "string" && routeSearch.conversation
+      ? routeSearch.conversation
+      : null;
   const fetchList = listConversations;
   const fetchThread = getThread;
   const reply = sendStaffReply;
@@ -52,8 +60,12 @@ function InboxPage() {
   const active = conversations.find((c) => c.id === activeId) || null;
 
   useEffect(() => {
-    if (!activeId && conversations.length) setActiveId(conversations[0].id);
-  }, [conversations, activeId]);
+    if (!activeId && conversations.length) {
+      const requested =
+        requestedId && conversations.some((c) => c.id === requestedId) ? requestedId : null;
+      setActiveId(requested || conversations[0].id);
+    }
+  }, [conversations, activeId, requestedId]);
 
   // The open thread re-fetches on its own clock (every 5 s) — the
   // conversation list already polls every 15 s, but the open thread
