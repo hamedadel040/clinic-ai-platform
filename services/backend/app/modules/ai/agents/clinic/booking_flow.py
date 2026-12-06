@@ -51,6 +51,60 @@ from zoneinfo import ZoneInfo
 #: Draft statuses.
 DRAFT_AWAITING = "awaiting_confirmation"
 DRAFT_COMMITTED = "committed"
+#: Draft awaiting staff approval (P1-15 approve-first autonomy).
+DRAFT_PENDING_APPROVAL = "pending_approval"
+
+#: WhatsApp/Messenger/Instagram button payloads (P1-5): the draft id
+#: rides IN the payload, never in the button title. A tap arrives as
+#: ``{"type": "confirm_draft"|"change_draft", "draft_id": <key>}``.
+#: ``parse_button_payload`` validates it against the awaiting draft;
+#: free-text parsing (``is_confirmation``) is only the fallback.
+BUTTON_CONFIRM = "confirm_draft"
+BUTTON_CHANGE = "change_draft"
+
+
+def button_payload(draft: dict, *, action: str) -> dict:
+    """The interactive-button payload for a draft (confirm / change)."""
+    return {"type": action, "draft_id": draft.get("idempotency_key")}
+
+
+def parse_button_payload(payload) -> tuple[str | None, str | None]:
+    """(action, draft_id) from a button payload, or (None, None)."""
+    if not isinstance(payload, dict):
+        return None, None
+    action = payload.get("type")
+    # Canonical types are "confirm_draft"/"change_draft"; the short
+    # "confirm"/"change" spellings arrive from button ids and
+    # quick-reply payloads and mean the same thing.
+    if action in ("confirm", BUTTON_CONFIRM):
+        action = BUTTON_CONFIRM
+    elif action in ("change", BUTTON_CHANGE):
+        action = BUTTON_CHANGE
+    else:
+        return None, None
+    draft_id = payload.get("draft_id")
+    if not draft_id or not isinstance(draft_id, str):
+        return None, None
+    return action, draft_id
+
+
+def confirmation_buttons(draft: dict, *, language: str = "ar") -> list[dict]:
+    """Confirm / Change reply buttons for a draft (P1-5).
+
+    Titles are display-only; the payload carries the draft id. The
+    worker forwards ``provider_metadata["interactive"]`` when present,
+    so these buttons actually reach WhatsApp.
+    """
+    if language == "en":
+        titles = ("Confirm", "Change")
+    else:
+        titles = ("تأكيد", "تغيير")
+    return [
+        {"id": f"confirm:{draft.get('idempotency_key')}", "title": titles[0],
+         "payload": button_payload(draft, action=BUTTON_CONFIRM)},
+        {"id": f"change:{draft.get('idempotency_key')}", "title": titles[1],
+         "payload": button_payload(draft, action=BUTTON_CHANGE)},
+    ]
 
 #: Free-text confirmation words (folded Arabic + English). A WhatsApp
 #: button tap arrives as its TITLE, so a "تأكيد الحجز" button is a
@@ -282,6 +336,16 @@ def build_draft(
     return {
         "action": action,
         "status": DRAFT_AWAITING,
+        "draft_id": draft_idempotency_key(
+            tenant_id=tenant_id,
+            conversation_id=conversation_id,
+            action=action,
+            service_id=service_id,
+            doctor_id=doctor_id,
+            starts_at=starts_at,
+            appointment_id=appointment_id,
+            patient_phone=patient_phone,
+        ),
         "idempotency_key": draft_idempotency_key(
             tenant_id=tenant_id,
             conversation_id=conversation_id,
@@ -432,6 +496,33 @@ async def commit_draft(
     from app.modules.ai.agents.clinic.tools import appointments as _appt
 
     action = draft.get("action")
+    # P1-15 autonomy: approve-first clinics never commit from a patient
+    # confirmation alone — the draft waits for staff approval.
+    # Request-only clinics never commit at all — the draft becomes a
+    # booking REQUEST for staff to confirm.
+    autonomy = getattr(ctx.clinic, "booking_autonomy", None) or "auto_book"
+    if autonomy in ("approve_first", "request_only") and action == "book":
+        from app.modules.ai.agents.clinic.state import set_booking_draft
+
+        draft = {**draft, "status": DRAFT_PENDING_APPROVAL}
+        await set_booking_draft(session, ctx.tenant_id, ctx.conversation_id, draft)
+        if autonomy == "request_only":
+            result = await _appt._submit_booking_request(
+                ctx,
+                patient_name=draft.get("patient_name") or ctx.patient_name or "مريض",
+                service_id=str(draft.get("service_id")),
+                preferred_time=str(draft.get("starts_at") or ""),
+                doctor_id=draft.get("doctor_id"),
+                notes=draft.get("notes"),
+            )
+            return {"outcome": "requested", "view": result}
+        return {"outcome": "pending_approval", "view": {}}
+    if autonomy == "approve_first" and action in ("cancel", "reschedule"):
+        from app.modules.ai.agents.clinic.state import set_booking_draft
+
+        draft = {**draft, "status": DRAFT_PENDING_APPROVAL}
+        await set_booking_draft(session, ctx.tenant_id, ctx.conversation_id, draft)
+        return {"outcome": "pending_approval", "view": {}}
     if action == "book":
         # Reconcile first: an earlier commit of this exact draft (a
         # retried turn, a double tap) already wrote the appointment.

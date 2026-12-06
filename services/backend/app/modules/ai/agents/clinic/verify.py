@@ -56,6 +56,13 @@ _CONFIRMATION_CLAIMS = (
     "معادك مؤكد",
     "تم حجز",
     "تم الحجز",
+    # English claims (P1-3/P2-5): the verifier must fire on English
+    # replies too, not only Arabic ones.
+    "booking confirmed",
+    "your booking is confirmed",
+    "your appointment is confirmed",
+    "appointment confirmed",
+    "confirmed your booking",
 )
 
 #: Wording that claims an appointment was cancelled.
@@ -65,6 +72,9 @@ _CANCELLATION_CLAIMS = (
     "تم الإلغاء",
     "معادك اتلغى",
     "تم الغاء معادك",
+    "appointment cancelled",
+    "your appointment has been cancelled",
+    "booking cancelled",
 )
 
 #: Wording that claims an appointment was moved.
@@ -72,6 +82,10 @@ _RESCHEDULE_CLAIMS = (
     "تم تغيير",
     "تم التغيير",
     "معادك اتغير",
+    "appointment moved",
+    "appointment has been moved",
+    "rescheduled your appointment",
+    "booking rescheduled",
 )
 
 #: Required safety content of a model-generated handover reply, per kind
@@ -86,6 +100,18 @@ _HANDOVER_REPLY_MARKERS = {
     "emergency": (("سعاف", "طوار", "emergency", "ambulance"),),
     # Medical question: must say the team will follow up.
     "medical": (("فريق", "team", "staff"),),
+    # Technical failure (P1-1): must say there is a connection/technical
+    # issue AND that the team will follow up — no invented timeframe.
+    "technical": (
+        ("مشكلة", "عطل", "خلل", "issue", "problem", "technical"),
+        ("فريق", "team", "staff"),
+    ),
+    # Technical failure (P1-1): must say there is a connection/technical
+    # issue AND that the team will follow up — no invented timeframe.
+    "technical": (
+        ("مشكلة", "عطل", "خلل", "issue", "problem", "technical"),
+        ("فريق", "team", "staff"),
+    ),
     # Sensitive image (payment proof / complaint): must acknowledge
     # receipt and say the team will follow up — never confirm money details.
     "sensitive_image": (
@@ -94,6 +120,11 @@ _HANDOVER_REPLY_MARKERS = {
     ),
     # Clinical photo: same — receipt + team follow-up, never a diagnosis.
     "clinical_photo": (
+        ("وصل", "received"),
+        ("فريق", "team", "staff"),
+    ),
+    # Voice note: receipt + team follow-up.
+    "voice_note": (
         ("وصل", "received"),
         ("فريق", "team", "staff"),
     ),
@@ -127,6 +158,33 @@ def _digits(text: str) -> str:
     return (text or "").translate(_ARABIC_INDIC)
 
 
+def _normalise_name(name: str) -> str:
+    """A name as a folded token tuple (hamza/alef-maqsura folded)."""
+    from app.modules.ai.agents.clinic.tools._shared import _fold_arabic
+
+    return " ".join(_fold_arabic(str(name)).split())
+
+
+def _full_name_in_reply(name: str, reply: str) -> bool:
+    """True when the reply contains the FULL name, tokens in order.
+
+    A single first name ("محمد") is not a leak; "محمد أحمد" in the
+    reply is. Matching is on folded tokens so spelling variants of
+    the same name still count.
+    """
+    from app.modules.ai.agents.clinic.tools._shared import _fold_arabic
+
+    name_tokens = _fold_arabic(str(name)).split()
+    if len(name_tokens) < 2:
+        return False
+    reply_tokens = _fold_arabic(reply or "").split()
+    width = len(name_tokens)
+    return any(
+        tuple(reply_tokens[i : i + width]) == tuple(name_tokens)
+        for i in range(len(reply_tokens) - width + 1)
+    )
+
+
 async def verify_reply(
     session: AsyncSession,
     *,
@@ -137,6 +195,7 @@ async def verify_reply(
     tool_calls_made: list | None = None,
     patient_messages: list | None = None,
     clinic_phones: list[str] | None = None,
+    patient_name: str | None = None,
 ) -> str | None:
     """Verify a draft reply. Returns a failure reason, or None when it passes.
 
@@ -152,9 +211,16 @@ async def verify_reply(
         reason = check_grounding(reply, facts, patient_messages or [])
         if reason is not None:
             return f"grounding:{reason}"
-    # 2. A confirmation claim needs a confirmed booking behind it.
-    if any(claim in reply for claim in _CONFIRMATION_CLAIMS):
+    # 2. A confirmation claim needs a confirmed booking behind it —
+    # and it must be ABOUT that booking (P1-3): the claimed service
+    # must match a real row's service, and a weekday word in the reply
+    # must match that row's weekday. A patient with a confirmed
+    # cleaning next week whose reply claims "تم تأكيد حجز الفينير
+    # بكرة" no longer passes on mere existence.
+    if any(claim in reply.lower() for claim in _CONFIRMATION_CLAIMS):
         from datetime import UTC, datetime
+
+        from app.modules.ai.agents.clinic.grounding import _weekday_words_in
 
         now = datetime.now(UTC)
         rows = (
@@ -169,16 +235,74 @@ async def verify_reply(
         ).scalars().all()
         if not rows:
             return "booking_claim_without_booking"
-        # ...and the claim must be about a booking that is still in the
-        # future (a stale confirmation about a past appointment is wrong).
-        if not any(
-            row.starts_at is None or as_utc_aware(row.starts_at) >= now
+        future = [
+            row
             for row in rows
-        ):
+            if row.starts_at is None or as_utc_aware(row.starts_at) >= now
+        ]
+        if not future:
+            return "booking_claim_without_booking"
+        # Service binding: if the reply names a service, some future
+        # confirmed row must be for that service. The reply names a
+        # service when a distinctive word of a clinic service name
+        # appears in it; if it names a real clinic service that no
+        # future row is for (e.g. "فينير" while only cleaning is
+        # booked), the claim is about a booking that does not exist.
+        from app.modules.ai.agents.clinic.models import ClinicService
+        from app.modules.ai.agents.clinic.tools._shared import (
+            _fold_arabic as _fold2,
+            _strip_clitic,
+        )
+
+        def _svc_words(text):
+            out = set()
+            for raw in _fold2(text or "").split():
+                stem = _strip_clitic(raw)
+                if stem.startswith("ال") and len(stem) > 3:
+                    stem = stem[2:]
+                if len(stem) >= 3:
+                    out.add(stem)
+            return out
+
+        reply_words = _svc_words(reply)
+        svc_names = (
+            await session.execute(
+                select(ClinicService.name).where(
+                    ClinicService.tenant_id == tenant_id,
+                    ClinicService.clinic_id == clinic_id,
+                    ClinicService.is_active.is_(True),
+                )
+            )
+        ).scalars().all()
+        named_services = [
+            n for n in svc_names if n and (_svc_words(n) & reply_words)
+        ]
+        if named_services:
+            future = [
+                row
+                for row in future
+                if row.service_name
+                and (_svc_words(row.service_name) & reply_words)
+            ]
+            if not future:
+                return "booking_claim_without_booking"
+        weekdays = _weekday_words_in(reply)
+        if weekdays:
+            matching = []
+            for row in future:
+                starts = as_utc_aware(row.starts_at)
+                if starts is None:
+                    matching.append(row)
+                elif starts.weekday() in weekdays:
+                    matching.append(row)
+            if not matching:
+                return "booking_claim_weekday_mismatch"
+            future = matching
+        if not future:
             return "booking_claim_without_booking"
     # 2b. A cancellation claim needs a cancelled appointment behind it;
     # a reschedule claim needs an active booking behind it.
-    if any(claim in reply for claim in _CANCELLATION_CLAIMS):
+    if any(claim in reply.lower() for claim in _CANCELLATION_CLAIMS):
         rows = (
             await session.execute(
                 select(Appointment).where(
@@ -191,7 +315,7 @@ async def verify_reply(
         ).scalars().all()
         if not rows:
             return "cancellation_claim_without_cancellation"
-    if any(claim in reply for claim in _RESCHEDULE_CLAIMS):
+    if any(claim in reply.lower() for claim in _RESCHEDULE_CLAIMS):
         rows = (
             await session.execute(
                 select(Appointment).where(
@@ -251,10 +375,28 @@ async def verify_reply(
             )
         )
     ).scalars().all()
+    # P2-1: full-name matching, not substring. Two patients named محمد
+    # used to make every greeting fail; a first name alone is not a
+    # leak. A name leaks only when its FULL name (all tokens, in
+    # order) appears in the reply — and the addressed patient's own
+    # name never counts, however it is stored.
+    addressed = (
+        await session.execute(
+            select(Patient.name).where(
+                Patient.tenant_id == tenant_id,
+                Patient.phone == patient_phone,
+                Patient.name.is_not(None),
+            )
+        )
+    ).scalars().all()
+    addressed_norm = {_normalise_name(n) for n in addressed if n}
     for name in others:
-        if not name or len(name.strip()) < 3 or name.strip() not in reply:
+        if not name or len(name.strip()) < 3:
             continue
-        if any(name.strip() in staff for staff in staff_texts):
+        if _normalise_name(name) in addressed_norm:
             continue
-        return "pii:other_patient_name"
+        if any(_normalise_name(name) == _normalise_name(s) for s in staff_texts):
+            continue
+        if _full_name_in_reply(name, reply):
+            return "pii:other_patient_name"
     return None

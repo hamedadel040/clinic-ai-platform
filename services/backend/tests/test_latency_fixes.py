@@ -156,7 +156,7 @@ class TestTranscriptFidelity(unittest.IsolatedAsyncioTestCase):
             [
                 ModelResponse(
                     tool_calls=[
-                        ToolCall(id="1", name="search_services", arguments={"query": "فينير"})
+                        ToolCall(id="1", name="lookup_service", arguments={"query": "فينير"})
                     ]
                 ),
                 ModelResponse(content="الفينير متاح"),
@@ -181,7 +181,7 @@ class TestTranscriptFidelity(unittest.IsolatedAsyncioTestCase):
         assistant = [m for m in second if m.get("role") == "assistant"]
         self.assertEqual(len(assistant), 2)
         call = assistant[-1]["tool_calls"][0]
-        self.assertEqual(call["function"]["name"], "search_services")
+        self.assertEqual(call["function"]["name"], "lookup_service")
         self.assertIn("فينير", call["function"]["arguments"])
         self.assertNotEqual(call["function"]["arguments"], "{}")
 
@@ -204,7 +204,7 @@ class TestPartialTimingsOnFailure(unittest.IsolatedAsyncioTestCase):
                 if self.calls == 1:
                     return ModelResponse(
                         tool_calls=[
-                            ToolCall(id="1", name="search_services", arguments={"query": "فينير"})
+                            ToolCall(id="1", name="lookup_service", arguments={"query": "فينير"})
                         ]
                     )
                 raise DomainError("model call failed: HTTP 429")
@@ -335,7 +335,7 @@ class TestParallelToolDispatch(unittest.IsolatedAsyncioTestCase):
                         tool_calls=[
                             ToolCall(
                                 id="1",
-                                name="get_service_details",
+                                name="lookup_service",
                                 arguments={"service_id": veneer_id},
                             ),
                             ToolCall(
@@ -361,12 +361,12 @@ class TestParallelToolDispatch(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(parallel), 2)
         self.assertEqual(
             {t["name"] for t in parallel},
-            {"get_service_details", "get_clinic_info"},
+            {"lookup_service", "get_clinic_info"},
         )
         # Transcript order is the model's call order, not finish order.
         self.assertEqual(
             [c["name"] for c in outcome.tool_calls_made],
-            ["search_services", "get_service_details", "get_clinic_info"],
+            ["lookup_service", "lookup_service", "get_clinic_info"],
         )
 
     async def test_free_slots_stays_sequential_on_turn_session(self):
@@ -416,7 +416,7 @@ class TestVerifierDoctorNameExclusion(unittest.IsolatedAsyncioTestCase):
         self.session.add_all(
             [
                 Patient(tenant_id=TENANT_ID, phone="+966500000099", name="سارة"),
-                Patient(tenant_id=TENANT_ID, phone="+966500000098", name="خالد"),
+                Patient(tenant_id=TENANT_ID, phone="+966500000098", name="خالد أحمد"),
             ]
         )
         await self.session.commit()
@@ -444,7 +444,7 @@ class TestVerifierDoctorNameExclusion(unittest.IsolatedAsyncioTestCase):
             tenant_id=TENANT_ID,
             clinic_id=self.seed["clinic"].id,
             patient_phone=PATIENT_PHONE,
-            reply="خالد حجز نفس المعاد",
+            reply="خالد أحمد حجز نفس المعاد",
         )
         self.assertEqual(reason, "pii:other_patient_name")
 
@@ -460,10 +460,10 @@ class TestPromptTrimAndRegenLanguage(unittest.TestCase):
         from app.modules.ai.agents.clinic.tools import specs as tool_specs
 
         schemas = tool_specs.tool_schemas()
-        self.assertEqual(len(schemas), 13)
+        self.assertEqual(len(schemas), 8)
         self.assertNotIn('"title"', json.dumps(schemas, ensure_ascii=False))
         # Schemas still describe their arguments.
-        search = next(s for s in schemas if s["function"]["name"] == "search_services")
+        search = next(s for s in schemas if s["function"]["name"] == "lookup_service")
         self.assertIn("query", search["function"]["parameters"]["properties"])
 
     def test_regen_instruction_is_arabic_and_keeps_patient_language(self):

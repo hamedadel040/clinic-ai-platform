@@ -2657,6 +2657,38 @@ class ConsentRecordRequest(BaseModel):
     source: str = "dashboard"
 
 
+@router.get("/handovers/unaccepted")
+async def list_unaccepted_handovers_endpoint(
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    """Unaccepted handovers (P1-8): open handover rows nobody has
+    accepted yet, oldest first, with the overdue flag (SLA 15 min).
+    The dashboard inbox surfaces these so a thread is never left
+    waiting silently for a human who never came."""
+    from app.modules.ai.handover import (
+        HANDOVER_ACCEPT_SLA_MINUTES,
+        handover_is_overdue,
+        list_unaccepted_handovers,
+    )
+
+    rows = await list_unaccepted_handovers(session, tenant_id=auth.tenant_id)
+    return {
+        "sla_minutes": HANDOVER_ACCEPT_SLA_MINUTES,
+        "handovers": [
+            {
+                "id": str(h.id),
+                "conversation_id": str(h.conversation_id),
+                "reason": h.reason,
+                "note": h.note,
+                "status": h.status,
+                "created_at": h.created_at.isoformat() if h.created_at else None,
+                "overdue": handover_is_overdue(h),
+            }
+            for h in rows
+        ],
+    }
+
+
 @router.post("/conversations/{conversation_id}/consent", status_code=201)
 async def record_conversation_consent(
     conversation_id: str, body: ConsentRecordRequest,
@@ -3615,10 +3647,18 @@ async def run_due_jobs_for_clinic(
         build_post_visit_followup,
         build_reminder,
         build_review_request,
+        reminders_enabled,
+        sweep_no_shows,
     )
     from app.modules.ai.agents.clinic.tools._shared import as_utc_aware
 
     now = datetime.now(UTC)
+    # P2-5: mark passed confirmed appointments no_show first, so the
+    # no-show follow-up arm below only fires for real no-shows.
+    try:
+        await sweep_no_shows(session, clinic.tenant_id, clinic.id)
+    except Exception:
+        pass
     lease_cutoff = now - timedelta(minutes=JOB_CLAIM_LEASE_MIN)
     jobs = (await session.execute(
         select(ClinicAgentJob).where(
@@ -3737,11 +3777,23 @@ async def run_due_jobs_for_clinic(
                 skipped += 1
                 continue
             if job.kind == "booking_confirmation":
-                body = build_booking_confirmation(appt, clinic.name)
+                # P1-11: language-aware text, reminder promise only
+                # when reminders are actually on (P1-10); approved
+                # Meta template name passed for the outside-window send.
+                body = build_booking_confirmation(
+                    appt, clinic.name,
+                    language=clinic.response_language or "ar",
+                    reminders_on=reminders_enabled(clinic),
+                )
+                # In-window free text (no template): the patient
+                # booked over WhatsApp, so the window is open.
                 await _send_job_message(session, clinic, job, body)
             elif job.kind in ("reminder_24h", "reminder_2h"):
                 hours = 24 if job.kind == "reminder_24h" else 2
-                body = build_reminder(appt, clinic.name, hours_before=hours)
+                body = build_reminder(
+                    appt, clinic.name, hours_before=hours,
+                    language=clinic.response_language or "ar",
+                )
                 await _send_job_message(
                     session, clinic, job, body, template_name="appointment_reminder",
                     template_vars={"clinic": clinic.name, "hours": str(hours),
@@ -3749,10 +3801,20 @@ async def run_due_jobs_for_clinic(
                 )
             elif job.kind == "no_show_followup":
                 await _send_job_message(
-                    session, clinic, job, build_no_show_followup(appt, clinic.name))
+                    session, clinic, job,
+                    build_no_show_followup(
+                        appt, clinic.name,
+                        language=clinic.response_language or "ar",
+                    ),
+                )
             elif job.kind == "post_visit":
                 await _send_job_message(
-                    session, clinic, job, build_post_visit_followup(appt, clinic.name))
+                    session, clinic, job,
+                    build_post_visit_followup(
+                        appt, clinic.name,
+                        language=clinic.response_language or "ar",
+                    ),
+                )
             elif job.kind == "review_request":
                 await _send_job_message(
                     session, clinic, job, build_review_request(appt, clinic.name),

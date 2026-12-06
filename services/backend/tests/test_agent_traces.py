@@ -85,7 +85,7 @@ class FakeClient:
                 tool_calls=[
                     ToolCall(
                         id=f"call-{self.calls}",
-                        name="search_services",
+                        name="lookup_service",
                         arguments={"query": "تنظيف"},
                     )
                 ],
@@ -117,7 +117,7 @@ class TestTraceStorage(unittest.IsolatedAsyncioTestCase):
                 content="تنظيف الأسنان بـ 200 ريال",
                 tool_calls_made=[
                     {
-                        "name": "search_services",
+                        "name": "lookup_service",
                         "arguments": {"query": "تنظيف"},
                         "status": "ok",
                         "result": {
@@ -153,7 +153,7 @@ class TestTraceStorage(unittest.IsolatedAsyncioTestCase):
         self.assertIn("عيادة الاختبار", row.transcript[0]["content"])
         self.assertEqual(row.transcript[1]["content"], "بكام تنظيف الأسنان؟")
         # The tool call WITH its arguments, and its result.
-        self.assertEqual(row.tool_calls[0]["name"], "search_services")
+        self.assertEqual(row.tool_calls[0]["name"], "lookup_service")
         self.assertEqual(row.tool_calls[0]["arguments"], {"query": "تنظيف"})
         self.assertEqual(row.tool_calls[0]["status"], "ok")
         # The verdicts: grounding ok, verifier passed, no medical gate.
@@ -222,7 +222,7 @@ class TestTraceStorage(unittest.IsolatedAsyncioTestCase):
         # viewer tells them apart: one real lookup, shown as two steps
         # with provenance flags, not two lookups.
         names = [c["name"] for c in row.tool_calls]
-        self.assertIn("search_services", names)
+        self.assertIn("lookup_service", names)
         for call in row.tool_calls:
             self.assertIn("arguments", call)
             self.assertEqual(call["status"], "ok")
@@ -319,7 +319,7 @@ class TestTraceApi(unittest.TestCase):
                     tokens_in=10, tokens_out=5, outcome="replied",
                     transcript=[{"role": "system", "content": "prompt-a"},
                                 {"role": "user", "content": "بكام؟"}],
-                    tool_calls=[{"name": "search_services", "arguments": {"query": "تنظيف"},
+                    tool_calls=[{"name": "lookup_service", "arguments": {"query": "تنظيف"},
                                  "status": "ok", "result": {}}],
                     decisions={"medical_gate": "none", "grounding": "ok", "verifier": "passed"},
                     timings={"total_s": 1.5}, reply="بـ 200 ريال",
@@ -397,7 +397,7 @@ class TestTraceApi(unittest.TestCase):
         trace = res.json()["trace"]
         self.assertEqual(trace["patient_phone"], "+966500000001")
         self.assertEqual(trace["transcript"][0]["content"], "prompt-a")
-        self.assertEqual(trace["tool_calls"][0]["name"], "search_services")
+        self.assertEqual(trace["tool_calls"][0]["name"], "lookup_service")
         self.assertEqual(trace["decisions"]["verifier"], "passed")
         self.assertEqual(trace["timings"]["total_s"], 1.5)
         self.assertEqual(trace["reply"], "بـ 200 ريال")

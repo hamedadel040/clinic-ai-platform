@@ -39,13 +39,13 @@ from app.modules.ai.agents.clinic.tools._shared import (
     format_date_label,
 )
 
+#: Narrowed topics (P1-6): services/prices/doctors route to
+#: ``lookup_service`` — get_clinic_info is facts about the clinic
+#: itself, NOT services, prices or doctors.
 _ClinicInfoTopic = Literal[
     "all",
     "hours",
     "location",
-    "doctors",
-    "services",
-    "prices",
     "booking",
     "cancellation",
     "deposit",
@@ -82,10 +82,32 @@ def _hours_lines(clinic) -> list[str]:
     return lines
 
 
+def screen_knowledge_content(title: str, content: str) -> str | None:
+    """Read/write-time screen for staff-authored content (P2-2).
+
+    Returns a failure reason when the text carries medical-advice
+    shapes (dosage/drug patterns from the draft scan) — such an item
+    must never reach the model as a quotable fact, or the agent
+    becomes a medical-advice relay that bypasses the gate.
+    """
+    from app.modules.ai.agents.clinic.medical import draft_contains_medical_advice
+
+    if draft_contains_medical_advice(f"{title or ''} {content or ''}"):
+        return "medical_advice_shape"
+    return None
+
+
 async def _knowledge_items(
     ctx: ToolContext, *, topic: str | None = None, question: str | None = None
 ) -> tuple[list[dict], str | None]:
-    """Customer-facing knowledge rows, optionally ranked by a question."""
+    """Customer-facing knowledge rows, optionally ranked by a question.
+
+    P2-2: items matching medical-advice shapes are screened OUT at
+    read time (they can only ever have been written by staff pasting
+    dosage/prep instructions); versioning: the NEWEST item per topic
+    (by ``effective_from``, then ``updated_at``) wins — an old price
+    next to a new one no longer both reach the model.
+    """
     query = select(ClinicKnowledgeItem).where(
         ClinicKnowledgeItem.tenant_id == ctx.tenant_id,
         ClinicKnowledgeItem.visibility == "customer_facing",
@@ -96,10 +118,26 @@ async def _knowledge_items(
             ClinicKnowledgeItem.source_ref == topic,
         )
     rows = (await ctx.session.execute(query)).scalars().all()
-    items = [
-        {"title": r.title, "content": r.content, "updated_at": r.updated_at.isoformat() if r.updated_at else None}
-        for r in rows
-    ]
+    # Newest first per (source_ref or title): effective_from wins,
+    # then updated_at; older versions are superseded.
+    def _sort_key(r):
+        eff = r.effective_from.isoformat() if getattr(r, "effective_from", None) else ""
+        upd = r.updated_at.isoformat() if r.updated_at else ""
+        return (eff, upd)
+
+    rows = sorted(rows, key=_sort_key, reverse=True)
+    seen: set[str] = set()
+    items = []
+    for r in rows:
+        key = (r.source_ref or r.title or "").strip().lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if screen_knowledge_content(r.title, r.content) is not None:
+            continue
+        items.append(
+            {"title": r.title, "content": r.content, "updated_at": r.updated_at.isoformat() if r.updated_at else None}
+        )
     ranking: str | None = None
     if question:
         # Deterministic overlap rank (no embeddings): shared folded words.
@@ -172,57 +210,6 @@ async def _get_clinic_info(
             )
         knowledge, _ = await _knowledge_items(ctx, topic="location")
         items.extend(knowledge)
-    elif topic == "doctors":
-        rows = (
-            await ctx.session.execute(
-                select(Doctor).where(
-                    Doctor.tenant_id == ctx.tenant_id,
-                    Doctor.clinic_id == clinic.id,
-                    Doctor.is_active.is_(True),
-                )
-            )
-        ).scalars().all()
-        for doctor in rows:
-            items.append(
-                {
-                    "title": doctor.name,
-                    "content": "، ".join(
-                        part
-                        for part in (doctor.title, doctor.specialty)
-                        if part
-                    ),
-                    "updated_at": None,
-                }
-            )
-        knowledge, _ = await _knowledge_items(ctx, topic="doctors")
-        items.extend(knowledge)
-    elif topic in {"services", "prices"}:
-        rows = (
-            await ctx.session.execute(
-                select(ClinicService).where(
-                    ClinicService.tenant_id == ctx.tenant_id,
-                    ClinicService.clinic_id == clinic.id,
-                    ClinicService.is_active.is_(True),
-                )
-            )
-        ).scalars().all()
-        for service in rows:
-            content = service.description or ""
-            if ctx.show_prices and service.price is not None:
-                content = f"{content} — السعر: {_money(service.price)} {clinic.currency}".strip(" —")
-            if service.duration_minutes:
-                content = f"{content} — المدة: {service.duration_minutes} دقيقة".strip(" —")
-            items.append({"title": service.name, "content": content, "updated_at": None})
-        knowledge, _ = await _knowledge_items(ctx, topic=topic)
-        items.extend(knowledge)
-        if not ctx.show_prices:
-            items.append(
-                {
-                    "title": "الأسعار",
-                    "content": "الأسعار مش منشورة — الفريق بيأكد السعر.",
-                    "updated_at": None,
-                }
-            )
     elif topic in {"booking", "cancellation", "insurance", "preparation"}:
         knowledge, _ = await _knowledge_items(ctx, topic=topic)
         items.extend(knowledge)

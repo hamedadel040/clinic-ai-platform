@@ -432,13 +432,37 @@ async def clinic_chat(
                 attachments=[(a.mime_type or "", a.storage_key) for a in body.attachments],
                 transcript=body.transcript,
                 image_urls=dict(body.image_urls),
-                channel=body.channel,
+                # The chat/simulator endpoint is not WhatsApp: pass
+                # channel="chat" so no WhatsApp jobs are enqueued from
+                # these turns (P1-11 channel-aware enqueueing).
+                channel="chat",
                 clinic_timezone=clinic.timezone,
             ),
         )
 
         _endpoint_timings["turn_s"] = round(time.monotonic() - _t0, 3)
         _t0 = time.monotonic()
+        # Record LLM usage with the real model + rate (G10 fix; the
+        # chat endpoint previously recorded nothing at all).
+        if outcome.tokens_in or outcome.tokens_out:
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+
+            from app.modules.ai.agents.clinic.costing import cost_usd
+            from app.modules.ai.agents.clinic.models import LlmUsage
+
+            _model = (outcome.timings or {}).get("model")
+            try:
+                session.add(LlmUsage(
+                    tenant_id=tenant_id, clinic_id=clinic.id,
+                    date=datetime.now(ZoneInfo(clinic.timezone or "Asia/Riyadh")).date().isoformat(),
+                    purpose="chat", model=_model or "unknown",
+                    tokens_in=outcome.tokens_in,
+                    tokens_out=outcome.tokens_out,
+                    cost_usd=cost_usd(_model, outcome.tokens_in, outcome.tokens_out),
+                ))
+            except Exception:
+                pass
         handed_over = False
         handover_reason = None
         if outcome.blocked_reason == "model_not_configured":

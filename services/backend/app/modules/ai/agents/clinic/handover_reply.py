@@ -30,7 +30,14 @@ from app.modules.ai.agents.clinic.verify import handover_reply_ok, verify_reply
 logger = logging.getLogger(__name__)
 
 #: Handover kinds the gates can ask the model to write a reply for.
-HANDOVER_REPLY_KINDS = ("emergency", "medical", "sensitive_image", "clinical_photo")
+HANDOVER_REPLY_KINDS = (
+    "emergency",
+    "medical",
+    "sensitive_image",
+    "clinical_photo",
+    "technical",
+    "voice_note",
+)
 
 #: Per-kind instructions to the model (Arabic / English). These are
 #: prompt rules, not patient text: they state what the reply must and
@@ -97,6 +104,44 @@ _HANDOVER_REPLY_RULES = {
             "follow up, and it must not describe what is in the photo as a "
             "diagnosis or offer any medical advice or reassurance. Write the "
             "reply directly without calling any tool."
+        ),
+    },
+    # P1-1 technical failures (model_error / empty_reply / voice-note /
+    # budget-block): a model-written, verified ack — "connection issue,
+    # the team will follow up" — never silence, never an invented
+    # timeframe, never a canned line.
+    # P1-1 voice notes: the patient sent audio — acknowledge receipt
+    # and say the team will listen and follow up, never silence.
+    "voice_note": {
+        "ar": (
+            "المريض أرسل رسالة صوتية. اكتب ردًا قصيرًا للمريض: يجب أن "
+            "يقول الرد إن الرسالة الصوتية وصلت وإنها تم تحويلها لفريق "
+            "العمل وسيسمعونها وسيتابعون معه، وألا يقدّم أي تشخيص أو "
+            "نصيحة طبية. اكتب الرد مباشرة بدون استدعاء أي أداة."
+        ),
+        "en": (
+            "The patient sent a voice note. Write a short reply to the "
+            "patient: it must say the voice note was received and passed "
+            "to the team, who will listen to it and follow up, and it must "
+            "not offer any diagnosis or medical advice. Write the reply "
+            "directly without calling any tool."
+        ),
+    },
+    "technical": {
+        "ar": (
+            "حصلت مشكلة تقنية مؤقتة في الاتصال. اكتب ردًا قصيرًا للمريض: "
+            "يجب أن يقول الرد إن فيه مشكلة تقنية وإن رسالته تم تحويلها "
+            "لفريق العمل وسيتابعون معه، وألا يخترع وقتًا محددًا للرد وألا "
+            "يقدّم أي تشخيص أو نصيحة طبية. اكتب الرد مباشرة بدون استدعاء "
+            "أي أداة."
+        ),
+        "en": (
+            "There is a temporary technical connection issue. Write a short "
+            "reply to the patient: it must say there is a technical issue "
+            "and that their message has been passed to the team and they "
+            "will follow up, and it must not invent a specific reply time "
+            "or offer any diagnosis or medical advice. Write the reply "
+            "directly without calling any tool."
         ),
     },
 }

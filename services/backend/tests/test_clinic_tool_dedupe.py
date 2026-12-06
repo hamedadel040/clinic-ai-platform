@@ -1,6 +1,6 @@
 """Runner tool-call dedupe tests — identical calls in one turn run once.
 
-Live observation (2026-12-05): turn 1 called search_services twice for
+Live observation (2026-12-05): turn 1 called lookup_service twice for
 the same query, burning an extra model round and extra gateway tokens
 on a rate-limited key. The runner now serves the cached outcome for a
 repeat (name, arguments) pair instead of re-dispatching — a repeat
@@ -54,7 +54,7 @@ class TestToolCallDedupe(unittest.IsolatedAsyncioTestCase):
                     tool_calls=[
                         ToolCall(
                             id="1",
-                            name="search_services",
+                            name="lookup_service",
                             arguments={"query": "فينير"},
                         )
                     ]
@@ -63,7 +63,7 @@ class TestToolCallDedupe(unittest.IsolatedAsyncioTestCase):
                     tool_calls=[
                         ToolCall(
                             id="2",
-                            name="search_services",
+                            name="lookup_service",
                             arguments={"query": "فينير"},
                         )
                     ]
@@ -88,7 +88,7 @@ class TestToolCallDedupe(unittest.IsolatedAsyncioTestCase):
         # round 1; both model calls are served from the prefetch-seeded
         # cache instead of re-dispatching.
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][0], "search_services")
+        self.assertEqual(calls[0][0], "lookup_service")
         self.assertEqual(len(result.tool_calls_made), 3)
         self.assertEqual(result.tool_calls_made[0]["status"], "ok")
         self.assertEqual(result.tool_calls_made[1]["status"], "ok")
@@ -113,7 +113,7 @@ class TestToolCallDedupe(unittest.IsolatedAsyncioTestCase):
                     tool_calls=[
                         ToolCall(
                             id="1",
-                            name="search_services",
+                            name="lookup_service",
                             arguments={"query": "فينير"},
                         )
                     ]
@@ -122,7 +122,7 @@ class TestToolCallDedupe(unittest.IsolatedAsyncioTestCase):
                     tool_calls=[
                         ToolCall(
                             id="2",
-                            name="search_services",
+                            name="lookup_service",
                             arguments={"query": "تنظيف"},
                         )
                     ]

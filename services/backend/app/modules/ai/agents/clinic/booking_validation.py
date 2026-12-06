@@ -39,7 +39,7 @@ from __future__ import annotations
 import hashlib
 import struct
 import uuid
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, text
@@ -70,6 +70,75 @@ class SlotRejected(Exception):
         super().__init__(detail)
         self.reason = reason
         self.detail = detail
+
+
+#: Weekday names (folded Arabic + English) -> weekday index (Mon=0).
+#: Used by the code-side day resolver (P1-4): the model must never do
+#: date arithmetic in prose — "السبت" resolves here, as a tool fact.
+WEEKDAY_NAMES_AR = {
+    "الاثنين": 0, "الثلاثاء": 1, "الاربعاء": 2, "الخميس": 3,
+    "الجمعة": 4, "السبت": 5, "الاحد": 6,
+}
+WEEKDAY_NAMES_EN = {
+    "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+    "friday": 4, "saturday": 5, "sunday": 6,
+}
+
+
+def weekday_word_in(text: str | None) -> int | None:
+    """Weekday index named in patient text, or None."""
+    if not text:
+        return None
+    from app.modules.ai.agents.clinic.tools._shared import _fold_arabic
+    folded = _fold_arabic(text)
+    for word, idx in WEEKDAY_NAMES_AR.items():
+        if word in folded:
+            return idx
+    for word in text.lower().split():
+        w = word.strip(".,!?")
+        if w in WEEKDAY_NAMES_EN:
+            return WEEKDAY_NAMES_EN[w]
+    return None
+
+
+def next_weekday_date(weekday: int, now: datetime) -> date:
+    """Next occurrence of ``weekday`` after today (never today).
+
+    A weekday name that IS today is ambiguous (today or next week) —
+    the resolver never assumes today; callers must ask the patient.
+    """
+    today = now.date()
+    delta = (weekday - today.weekday()) % 7
+    if delta == 0:
+        delta = 7
+    return today + timedelta(days=delta)
+
+
+def resolve_weekday_date(text: str | None, now: datetime) -> tuple[date, bool] | None:
+    """(date, is_today_ambiguous) for a weekday word in ``text``.
+
+    Returns None when no weekday word is present. ``is_today_ambiguous``
+    is True when the named weekday is today — the caller should ask
+    rather than book.
+    """
+    wd = weekday_word_in(text)
+    if wd is None:
+        return None
+    return next_weekday_date(wd, now), (wd == now.date().weekday())
+
+
+def check_weekday_consistency(text: str | None, starts: datetime, *, now: datetime) -> str | None:
+    """Failure reason when ``starts``' weekday disagrees with the
+    weekday word in the patient's text (P1-4), else None."""
+    wd = weekday_word_in(text)
+    if wd is None:
+        return None
+    if starts.weekday() != wd:
+        return (
+            f"weekday mismatch: patient said weekday {wd} but starts_at "
+            f"is weekday {starts.weekday()}"
+        )
+    return None
 
 
 def clinic_now(timezone: str | None) -> datetime:
@@ -142,7 +211,30 @@ def slot_within_hours(
     if hours is None:
         return False
     open_at, close_at = hours
-    return local_start.time() >= open_at and local_end.time() <= close_at
+    if not (local_start.time() >= open_at and local_end.time() <= close_at):
+        return False
+    # Lunch / split-hours breaks (P2-5): an entry may carry
+    # "breaks": [{"start": "13:00", "end": "14:00"}] — a slot that
+    # overlaps a break is outside hours.
+    entry = next(
+        (e for e in (doctor.working_hours or [] if doctor is not None else clinic.working_hours or [])
+         if int(e.get("weekday", -1)) == local_start.date().weekday()),
+        None,
+    )
+    if entry is None:
+        entry = next(
+            (e for e in (clinic.working_hours or []) if int(e.get("weekday", -1)) == local_start.date().weekday()),
+            None,
+        )
+    for br in (entry or {}).get("breaks") or []:
+        try:
+            b_start = time.fromisoformat(str(br["start"]))
+            b_end = time.fromisoformat(str(br["end"]))
+        except (KeyError, ValueError, TypeError):
+            continue
+        if local_start.time() < b_end and local_end.time() > b_start:
+            return False
+    return True
 
 
 async def acquire_slot_lock(

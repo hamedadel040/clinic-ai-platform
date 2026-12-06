@@ -11,9 +11,9 @@ else keeps the store agent's read-only discipline, and the only other
 non-read tool is ``handover_to_human``.
 
 The booking mutation itself is split by report §10 items 3–4: the
-model only PROPOSES (``propose_booking`` / ``propose_cancellation`` /
-``propose_reschedule`` — drafts, no slot consumed); the commit runs in
-code (``booking_flow.commit_draft``) after the patient confirms.
+model only PROPOSES (``propose_change`` kind=book|cancel|reschedule —
+drafts, no slot consumed); the commit runs in code
+(``booking_flow.commit_draft``) after the patient confirms.
 """
 
 from __future__ import annotations
@@ -25,19 +25,14 @@ from app.modules.ai.agents.clinic.prompts import CLINIC_BASE_SYSTEM_PROMPT
 #: The clinic tool vocabulary (closed — the model may call nothing else).
 #: Report §10 items 3–4: the model PROPOSES booking changes; the commit
 #: functions (book/cancel/reschedule) are code-only and never appear
-#: here, in the registry, or in the model's tool list.
+#: here, in the registry, or in the model's tool list. P1-6: 8 tools.
 CLINIC_TOOLS = [
-    "search_services",
-    "get_service_details",
-    "get_service_photos",
+    "lookup_service",
     "get_clinic_info",
     "get_my_appointments",
     "find_clinic_playbook",
     "get_free_slots",
-    "propose_booking",
-    "propose_cancellation",
-    "propose_reschedule",
-    "submit_booking_request",
+    "propose_change",
     "join_waitlist",
     "handover_to_human",
 ]
@@ -69,18 +64,13 @@ class ClinicAgentDefinition:
     )
     capabilities: list[AgentCapability] = field(
         default_factory=lambda: [
-            AgentCapability("search_services", "Search services with price and duration", True),
-            AgentCapability("get_service_details", "One service: description, duration, price, doctors", True),
-            AgentCapability("get_service_photos", "Clinic/service photos (optional)", False),
-            AgentCapability("get_clinic_info", "Clinic facts: hours, branches, doctors, prices, policies", True),
+            AgentCapability("lookup_service", "Search/fetch services with price, duration, doctors, photos", True),
+            AgentCapability("get_clinic_info", "Clinic facts: hours, branches, policies", True),
             AgentCapability("get_my_appointments", "The patient's appointments by phone", True),
             AgentCapability("find_clinic_playbook", "The clinic's written steps for a recurring problem", False),
             AgentCapability("get_free_slots", "Free appointment slots for a day / next days", True),
-            AgentCapability("propose_booking", "Propose a booking (draft — patient confirms, code commits)", True),
-            AgentCapability("propose_cancellation", "Propose cancelling the patient's appointment (draft)", True),
-            AgentCapability("propose_reschedule", "Propose moving the appointment to a free slot (draft)", True),
-            AgentCapability("submit_booking_request", "Record a booking request (no live slots)", False),
-            AgentCapability("join_waitlist", "Register the patient on the waitlist", False),
+            AgentCapability("propose_change", "Propose a booking change (draft — patient confirms, code commits)", True),
+            AgentCapability("join_waitlist", "Waitlist or booking request when there is no live slot", False),
             AgentCapability("handover_to_human", "Escalate the conversation to human staff", True),
         ]
     )

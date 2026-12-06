@@ -106,3 +106,50 @@ def facts_from_tool_calls(
         if isinstance(result, dict):
             _walk_scalars(result, facts)
     return facts
+
+
+def grouped_facts_from_tool_calls(tool_calls_made: list[dict]) -> list[dict]:
+    """Per-tool-call fact groups (P1-3/P1-7 bound grounding).
+
+    Each ``ok`` call yields ``{"tool", "facts", "service_names",
+    "doctor_names", "dates"}`` — the names/dates are pulled from the
+    result's own fields so a price can be bound to the service it came
+    from instead of to any numeral in a flat bag of facts.
+    """
+    groups: list[dict] = []
+    for call in tool_calls_made or []:
+        if call.get("status") != "ok":
+            continue
+        result = call.get("result")
+        if not isinstance(result, dict):
+            continue
+        facts: list[str] = []
+        _walk_scalars(result, facts)
+        names_s: set[str] = set()
+        names_d: set[str] = set()
+        dates: set[str] = set()
+        def _walk(v):
+            if isinstance(v, dict):
+                for k, child in v.items():
+                    lk = str(k).lower()
+                    if lk in ("service_name", "name") and isinstance(child, str) and child.strip():
+                        names_s.add(child.strip())
+                    if lk == "doctor_name" and isinstance(child, str) and child.strip():
+                        names_d.add(child.strip())
+                    if isinstance(child, str) and _ISO_DATE_RE.match(child.strip()):
+                        dates.add(child.strip()[:10])
+                    _walk(child)
+            elif isinstance(v, list):
+                for c in v:
+                    _walk(c)
+            elif isinstance(v, str) and _ISO_DATE_RE.match(v.strip()):
+                dates.add(v.strip()[:10])
+        _walk(result)
+        groups.append({
+            "tool": call.get("name"),
+            "facts": facts,
+            "service_names": sorted(names_s),
+            "doctor_names": sorted(names_d),
+            "dates": sorted(dates),
+        })
+    return groups

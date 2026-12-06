@@ -501,12 +501,15 @@ class TestLlmKeyAndReschedule(unittest.TestCase):
     def test_patch_slot_forbidden_even_when_status_mixed_in(self):
         # A body mixing a status change with a slot change applies
         # neither half: the 422 comes before any mutation.
-        starts = _future_weekday_at(10, 0, days_ahead=8)
+        # days_ahead=10 (not 8): days_ahead=7 and 8 both resolve to the
+        # same Monday when today is a Sunday, so 8 collides with the
+        # slot the previous test already holds for this doctor.
+        starts = _future_weekday_at(10, 0, days_ahead=10)
         appt = self._make_appointment(starts, phone="+966500000203", doctor_id=self.doctor_c_id)
         resp = self.client.patch(
             f"/api/appointments/{appt['id']}", headers=self._owner_c,
             json={"status": "completed",
-                  "starts_at": _future_weekday_at(11, 0, days_ahead=8).isoformat()})
+                  "starts_at": _future_weekday_at(11, 0, days_ahead=10).isoformat()})
         self.assertEqual(resp.status_code, 422, resp.text)
         self.assertIn("reschedule", resp.json()["detail"])
         still = self.client.get(f"/api/appointments/{appt['id']}", headers=self._owner_c)
@@ -515,9 +518,9 @@ class TestLlmKeyAndReschedule(unittest.TestCase):
         self.assertEqual(got, starts.astimezone(UTC))
 
     def test_patch_status_transitions_still_work(self):
-        # 15:00, not 10:00: days_ahead=8 lands on a Sunday, so
-        # _future_weekday_at skips it to Monday 10:00 — the slot the
-        # mixed test above already holds.
+        # 15:00, not 10:00: a 10:00 booking at days_ahead=9 would
+        # collide with the mixed test's days_ahead=10 slot on weekdays
+        # where the Sunday skip lands both on the same Monday.
         starts = _future_weekday_at(15, 0, days_ahead=9)
         appt = self._make_appointment(starts, phone="+966500000204", doctor_id=self.doctor_c_id)
         ok = self.client.patch(

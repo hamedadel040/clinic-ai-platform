@@ -77,6 +77,19 @@ class ToolContext:
     conversation_id: uuid.UUID
     patient_phone: str
     patient_name: str | None = None
+    # Channel the turn arrived on (P1-11): job enqueueing is
+    # channel-aware — simulator/chat turns ("chat"/"simulator") must
+    # not enqueue real WhatsApp jobs. None = unknown/legacy caller,
+    # treated as WhatsApp (the manual/dashboard path).
+    channel: str | None = None
+    # The caller already told the patient (turn reply) — do not also
+    # enqueue a confirmation job for the same booking (P1-11 dedupe).
+    already_confirmed: bool = False
+    # Weekday word the patient used this turn, resolved in code
+    # (P1-4): propose tools reject a starts_at on the wrong weekday.
+    weekday_word: int | None = None
+    # The patient's raw text this turn (for the weekday check).
+    patient_text: str | None = None
 
     @property
     def show_prices(self) -> bool:

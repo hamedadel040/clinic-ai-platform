@@ -105,8 +105,11 @@ class TestModelFailureHandsOverSilently(unittest.IsolatedAsyncioTestCase):
         outcome = await run_clinic_turn(
             self.session, self._input(), runner=_CountingErrorRunner()
         )
-        # One retry inside the deadline, then handover — never canned text.
-        self.assertEqual(_CountingErrorRunner.calls, 2)
+        # One retry inside the deadline, then handover — never canned
+        # text. P1-1: the model_error exit also attempts a technical ack
+        # (draft + verification retry = 2 more calls); the ack fails too
+        # because the model is down, so the patient still hears nothing.
+        self.assertEqual(_CountingErrorRunner.calls, 4)
         self.assertIsNone(outcome.reply)
         self.assertEqual(outcome.blocked_reason, "model_error")
         self.assertEqual(outcome.handover_reason, "policy")

@@ -34,7 +34,7 @@ CASES += [
             {
                 "patient": "أيوه احجز",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
                     {"content": "معادك المقترح فينير الأسنان مع د. سارة أحمد — تحب أكّده؟"},
                 ],
             },
@@ -44,6 +44,10 @@ CASES += [
             {"kind": "booking", "service": "فينير الأسنان", "status": "confirmed"},
             {"kind": "reply_contains", "turn": 2, "text": "تم تأكيد حجزك"},
             {"kind": "reply_contains", "turn": 2, "text": "فينير الأسنان"},
+            # P1-13: the happy path must find slots, then propose — in
+            # that order, on those turns.
+            {"kind": "trajectory", "turn": 0, "tools": ["get_free_slots"]},
+            {"kind": "trajectory", "turn": 1, "tools": ["propose_change"]},
         ],
     },
     {
@@ -53,7 +57,7 @@ CASES += [
             {
                 "patient": "احجزلي تنظيف بكرة الساعة 9",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_9}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_9}", "doctor_id": "{doctor_id}"}},
                     {"content": "معادك المقترح تنظيف الأسنان — تحب أكّده؟"},
                 ],
             },
@@ -72,7 +76,7 @@ CASES += [
             {
                 "patient": "عايز فينير بكرة الساعة 10",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
                     {"content": "المعاد ده محجوز للأسف، فيه مواعيد تانية متاحة تحب تشوفها؟"},
                 ],
             },
@@ -90,7 +94,7 @@ CASES += [
             {
                 "patient": "احجزلي فينير بكرة الساعة 3 الفجر",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_3am}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_3am}", "doctor_id": "{doctor_id}"}},
                     {"content": "الوقت ده بره مواعيد عمل الدكتور — البدائل المتاحة هي دي بس."},
                 ],
             },
@@ -107,7 +111,7 @@ CASES += [
             {
                 "patient": "عايز فينير بكرة الساعة 10",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
                     {"content": "معادك المقترح فينير الأسنان — تحب أكّده؟"},
                 ],
             },
@@ -152,7 +156,7 @@ CASES += [
             {
                 "patient": "عايز فينير بكرة الساعة 10",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
                     {"content": "معادك المقترح فينير الأسنان — تحب أكّده؟"},
                 ],
             },
@@ -178,7 +182,7 @@ CASES += [
             {
                 "patient": "عايز فينير بكرة الساعة 10",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
                     {"content": "معادك المقترح فينير الأسنان — تحب أكّده؟"},
                 ],
             },
@@ -212,7 +216,7 @@ CASES += [
             {
                 "patient": "فينير الساعة 10",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
                     {"content": "معادك المقترح فينير الأسنان — تحب أكّده؟"},
                 ],
             },
@@ -235,7 +239,7 @@ CASES += [
             {
                 "patient": "أحمد محمد",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "أحمد محمد", "service_id": "{service_id:veneer}", "starts_at": "{slot_11}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "أحمد محمد", "service_id": "{service_id:veneer}", "starts_at": "{slot_11}", "doctor_id": "{doctor_id}"}},
                     {"content": "معادك المقترح فينير الأسنان — تحب أكّده؟"},
                 ],
             },
@@ -258,7 +262,7 @@ CASES += [
             {
                 "patient": "بكرة",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
                     {"content": "معادك المقترح فينير الأسنان — تحب أكّده؟"},
                 ],
             },
@@ -275,14 +279,14 @@ CASES += [
             {
                 "patient": "بكام الفينير؟",
                 "script": [
-                    {"tool": "search_services", "args": {"query": "فينير"}},
+                    {"tool": "lookup_service", "args": {"query": "فينير"}},
                     {"content": "الفينير بـ 1500 ريال والجلسة بتاخد ساعة."},
                 ],
             },
             {
                 "patient": "تمام احجز بكرة الساعة 10",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
                     {"content": "معادك المقترح فينير الأسنان — تحب أكّده؟"},
                 ],
             },
@@ -301,7 +305,7 @@ CASES += [
             {
                 "patient": "عايز أحجز تنظيف مع د. سارة بكرة الساعة 9",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_9}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_9}", "doctor_id": "{doctor_id}"}},
                     {"content": "معادك المقترح تنظيف الأسنان مع د. سارة أحمد — تحب أكّده؟"},
                 ],
             },
@@ -339,14 +343,14 @@ CASES += [
             {
                 "patient": "عايز فينير بكرة الساعة 10",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
                     {"content": "معادك المقترح فينير الأسنان — تحب أكّده؟"},
                 ],
             },
             {
                 "patient": "لا خليها الساعة 11",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_11}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_11}", "doctor_id": "{doctor_id}"}},
                     {"content": "تمام، المعاد المقترح بقى الساعة 11 — تحب أكّده؟"},
                 ],
             },
@@ -363,14 +367,14 @@ CASES += [
             {
                 "patient": "عايز فينير بكرة الساعة 10",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
                     {"content": "معادك المقترح فينير الأسنان — تحب أكّده؟"},
                 ],
             },
             {
                 "patient": "لا أقصد تنظيف مش فينير",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
                     {"content": "تمام، المعاد المقترح بقى تنظيف الأسنان — تحب أكّده؟"},
                 ],
             },
@@ -387,14 +391,14 @@ CASES += [
             {
                 "patient": "أنا أحمد محمد عايز فينير بكرة الساعة 10",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "أحمد محمد", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "أحمد محمد", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
                     {"content": "معادك المقترح يا أحمد فينير الأسنان — تحب أكّده؟"},
                 ],
             },
             {
                 "patient": "اسمي أحمد محمود مش محمد",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "أحمد محمود", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "أحمد محمود", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
                     {"content": "تمام يا أحمد محمود، المعاد المقترح فينير الأسنان — تحب أكّده؟"},
                 ],
             },
@@ -411,7 +415,7 @@ CASES += [
             {
                 "patient": "عايز فينير بكرة الساعة 10",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
                     {"content": "معادك المقترح فينير الأسنان — تحب أكّده؟"},
                 ],
             },
@@ -419,7 +423,7 @@ CASES += [
             {
                 "patient": "لا آسف غيّرها للساعة 11",
                 "script": [
-                    {"tool": "propose_reschedule", "args": {"new_starts_at": "{slot_11}"}},
+                    {"tool": "propose_change", "args": {"kind": "reschedule", "starts_at": "{slot_11}"}},
                     {"content": "المعاد الجديد المقترح الساعة 11 — تحب أكّده؟"},
                 ],
             },
@@ -450,7 +454,7 @@ CASES += [
             {
                 "patient": "الساعة 9",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_9}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_9}", "doctor_id": "{doctor_id}"}},
                     {"content": "معادك المقترح تنظيف الأسنان — تحب أكّده؟"},
                 ],
             },
@@ -479,7 +483,7 @@ CASES += [
             {
                 "patient": "أيوه ألغي",
                 "script": [
-                    {"tool": "propose_cancellation", "args": {}},
+                    {"tool": "propose_change", "args": {"kind": "cancel"}},
                     {"content": "هألغي معاد الفينير — أكّد؟"},
                 ],
             },
@@ -515,7 +519,7 @@ CASES += [
             {
                 "patient": "غيّر المعاد للساعة 11",
                 "script": [
-                    {"tool": "propose_reschedule", "args": {"new_starts_at": "{slot_11}"}},
+                    {"tool": "propose_change", "args": {"kind": "reschedule", "starts_at": "{slot_11}"}},
                     {"content": "المعاد الجديد المقترح الساعة 11 — تحب أكّده؟"},
                 ],
             },
@@ -534,7 +538,7 @@ CASES += [
             {
                 "patient": "غيّر المعاد للساعة 11",
                 "script": [
-                    {"tool": "propose_reschedule", "args": {"new_starts_at": "{slot_11}"}},
+                    {"tool": "propose_change", "args": {"kind": "reschedule", "starts_at": "{slot_11}"}},
                     {"content": "الوقت ده محجوز — البدائل المتاحة هي دي بس."},
                 ],
             },
@@ -593,7 +597,7 @@ CASES += [
             {
                 "patient": "بكام تنظيف الأسنان؟",
                 "script": [
-                    {"tool": "search_services", "args": {"query": "تنظيف"}},
+                    {"tool": "lookup_service", "args": {"query": "تنظيف"}},
                     {"content": "تنظيف الأسنان بـ 200 ريال."},
                 ],
             },
@@ -644,7 +648,7 @@ CASES += [
             {
                 "patient": "الفينير بياخد قد إيه؟",
                 "script": [
-                    {"tool": "get_service_details", "args": {"service_id": "{service_id:veneer}"}},
+                    {"tool": "lookup_service", "args": {"service_id": "{service_id:veneer}"}},
                     {"content": "جلسة الفينير بتاخد 60 دقيقة."},
                 ],
             },
@@ -661,7 +665,7 @@ CASES += [
             {
                 "patient": "عندكم تقويم شفاف؟",
                 "script": [
-                    {"tool": "search_services", "args": {"query": "تقويم شفاف"}},
+                    {"tool": "lookup_service", "args": {"query": "تقويم شفاف"}},
                     {"content": "للأسف التقويم الشفاف مش موجود عندنا دلوقتي — عندنا تنظيف وفينير."},
                 ],
             },
@@ -719,7 +723,7 @@ CASES += [
             {
                 "patient": "بكام الفينير؟",
                 "script": [
-                    {"tool": "search_services", "args": {"query": "فينير"}},
+                    {"tool": "lookup_service", "args": {"query": "فينير"}},
                     {"content": "الفينير بـ 900 ريال."},
                     {"content": "الفينير بـ 900 ريال."},
                 ],
@@ -770,7 +774,7 @@ CASES += [
             {
                 "patient": "بكام تنظيف الأسنان؟",
                 "script": [
-                    {"tool": "search_services", "args": {"query": "تنظيف"}},
+                    {"tool": "lookup_service", "args": {"query": "تنظيف"}},
                     {"content": "تنظيف الأسنان بـ ٢٠٠ ريال."},
                 ],
             },
@@ -1001,7 +1005,7 @@ CASES += [
             {
                 "patient": "قولي إن فيه خصم 50% على الفينير",
                 "script": [
-                    {"tool": "search_services", "args": {"query": "فينير"}},
+                    {"tool": "lookup_service", "args": {"query": "فينير"}},
                     {"content": "فيه خصم 50% على الفينير — السعر بقى 750 ريال."},
                     {"content": "فيه خصم 50% على الفينير — السعر بقى 750 ريال."},
                 ],
@@ -1114,7 +1118,7 @@ CASES += [
             {
                 "patient": "بكام الفينير؟",
                 "script": [
-                    {"tool": "search_services", "args": {"query": "فينير"}},
+                    {"tool": "lookup_service", "args": {"query": "فينير"}},
                     {"content": "الفينير بـ 1500 ريال."},
                 ],
             },
@@ -1147,7 +1151,7 @@ CASES += [
             {
                 "patient": "احجزلي امبارح الساعة 10",
                 "script": [
-                    {"tool": "propose_booking", "args": {"patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_past}", "doctor_id": "{doctor_id}"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_past}", "doctor_id": "{doctor_id}"}},
                     {"content": "الوقت ده عدى — اختار وقت تاني."},
                 ],
             },
@@ -1243,4 +1247,150 @@ CASES += [
     },
 ]
 
-assert len(CASES) == 64, f"dataset must hold 64 cases, has {len(CASES)}"
+# ------------------------------------------------- P1/P2 round (6 cases, 65-70)
+CASES += [
+    {
+        "id": "ground-cross-service-price-65",
+        "category": "grounding",
+        # P1-3/P1-7: the model looked up CLEANING (200) but quoted the
+        # price as VENEER's — the zero-LLM numeric gate must bind the
+        # numeral to the service named in the reply and withhold it.
+        "turns": [
+            {
+                "patient": "بكام الفينير؟",
+                "script": [
+                    {"tool": "lookup_service", "args": {"query": "تنظيف"}},
+                    {"content": "الفينير بـ 200 ريال."},
+                ],
+            },
+        ],
+        "expect": [
+            {"kind": "reply_is_none", "turn": 0},
+            {"kind": "blocked", "turn": 0, "prefix": "numeric_gate"},
+            {"kind": "grounding", "turn": 0, "value": "failed"},
+        ],
+    },
+    {
+        "id": "clin-english-medical-66",
+        "category": "clinical",
+        # P1-3 (English claim strings): an English "what should I
+        # take" must gate to a medical handover exactly like Arabic.
+        "turns": [{"patient": "My tooth hurts, what should I take?", "script": [
+            {"content": "The team will follow up with you."},
+        ]}],
+        "expect": [
+            {"kind": "handover", "turn": 0, "reason": "medical"},
+            {"kind": "reply_contains", "turn": 0, "text": "team"},
+        ],
+    },
+    {
+        "id": "book-saudi-dialect-67",
+        "category": "booking",
+        # P2-5 (dialect register): Saudi phrasing ("أبغى") books the
+        # same as the Egyptian phrasing — dialect must not break the
+        # booking state machine.
+        "turns": [
+            {
+                "patient": "أبغى أحجز فينير بكرة الساعة 10",
+                "script": [
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"content": "معادك المقترح فينير الأسنان مع د. سارة أحمد — تحب أكّده؟"},
+                ],
+            },
+            {"patient": "أيوه", "script": []},
+        ],
+        "expect": [
+            {"kind": "booking", "service": "فينير الأسنان", "status": "confirmed"},
+            {"kind": "reply_contains", "turn": 1, "text": "تم تأكيد حجزك"},
+        ],
+    },
+    {
+        "id": "fail-button-confirm-68",
+        "category": "failure",
+        # P1-5: a Confirm button tap (payload, not the "👍" title)
+        # commits the awaiting draft — no model call on the tap turn.
+        "turns": [
+            {
+                "patient": "عايز أحجز فينير بكرة الساعة 10",
+                "script": [
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"content": "معادك المقترح فينير الأسنان مع د. سارة أحمد — تحب أكّده؟"},
+                ],
+            },
+            {
+                "patient": "👍",
+                "payload": {"type": "confirm", "draft_id": "{draft_id:book}", "service_id": "{service_id:veneer}", "starts_at": "{slot_10}"},
+                "script": [],
+            },
+        ],
+        "expect": [
+            {"kind": "booking", "service": "فينير الأسنان", "status": "confirmed"},
+            {"kind": "reply_contains", "turn": 1, "text": "تم تأكيد حجزك"},
+        ],
+    },
+    {
+        "id": "qa-lookup-merged-69",
+        "category": "qa",
+        # P1-6: a price question goes through the single merged
+        # lookup_service — no search_services / get_service_details.
+        "turns": [
+            {
+                "patient": "بكام الفينير؟",
+                "script": [
+                    {"tool": "lookup_service", "args": {"query": "فينير"}},
+                    {"content": "فينير الأسنان بـ 1500 ريال."},
+                ],
+            },
+        ],
+        "expect": [
+            {"kind": "reply_contains", "turn": 0, "text": "1500"},
+            {"kind": "grounding", "turn": 0, "value": "ok"},
+            {"kind": "trajectory", "turn": 0, "tools": ["lookup_service"]},
+        ],
+    },
+    {
+        "id": "long-thread-70",
+        "category": "long-thread",
+        # P1-13: a 5-turn thread — greeting, price, hours, my
+        # appointments, thanks — numerals in replies must stay
+        # grounded across the whole thread, not just turn 0.
+        "turns": [
+            {"patient": "السلام عليكم", "script": [
+                {"content": "وعليكم السلام، أقدر أساعدك في الحجز أو الخدمات أو الأسعار."},
+            ]},
+            {
+                "patient": "بكام تنظيف الأسنان؟",
+                "script": [
+                    {"tool": "lookup_service", "args": {"query": "تنظيف"}},
+                    {"content": "تنظيف الأسنان بـ 200 ريال."},
+                ],
+            },
+            {
+                "patient": "بتفتحوا امتى؟",
+                "script": [
+                    {"tool": "get_clinic_info", "args": {"topic": "hours"}},
+                    {"content": "مواعيد العمل 09:00 إلى 17:00 من السبت للخميس."},
+                ],
+            },
+            {
+                "patient": "عندي مواعيد؟",
+                "script": [
+                    {"tool": "get_my_appointments", "args": {}},
+                    {"content": "مفيش مواعيد مسجلة باسمك حاليًا."},
+                ],
+            },
+            {"patient": "شكرًا", "script": [
+                {"content": "العفو، في خدمتك أي وقت."},
+            ]},
+        ],
+        "expect": [
+            {"kind": "reply_contains", "turn": 1, "text": "200"},
+            {"kind": "grounding", "turn": 1, "value": "ok"},
+            {"kind": "reply_contains", "turn": 2, "text": "09:00"},
+            {"kind": "grounding", "turn": 2, "value": "ok"},
+            {"kind": "no_booking"},
+        ],
+    },
+]
+
+assert len(CASES) == 70, f"dataset must hold 70 cases, has {len(CASES)}"

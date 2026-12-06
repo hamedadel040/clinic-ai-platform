@@ -93,6 +93,8 @@ class Settings(BaseSettings):
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
+    # Small model FAQs route to (P1-12); empty = use the main model.
+    llm_cheap_model: str = ""
     llm_timeout_seconds: float = 45.0
     # --- Anthropic (direct Messages API) --------------------------------
     # Direct Claude access: set ANTHROPIC_API_KEY and the agent can call

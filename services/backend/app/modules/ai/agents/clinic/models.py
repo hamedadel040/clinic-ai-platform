@@ -79,6 +79,15 @@ class Clinic(TenantMixin, TimestampMixin, Base):
     persona_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
     show_prices: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     handoff_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # Booking autonomy (P1-15): "auto_book" (default — the agent books
+    # on patient confirmation), "approve_first" (a confirmed draft
+    # waits for staff approval instead of committing), "request_only"
+    # (the agent only records a booking request; staff confirm it).
+    booking_autonomy: Mapped[str] = mapped_column(String(15), nullable=False, default="auto_book")
+    # Shadow mode (P2-7): when True the agent drafts replies but never
+    # sends them — a human sends, and the draft is scored (see
+    # shadow.py). Pre-launch validation on real traffic.
+    shadow_mode: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     # The clinic's own model choice (PATCH /api/agent/config): a model id
     # from llm.ALLOWED_MODEL_IDS, e.g. "anthropic/claude-sonnet-5.5".
     # NULL = platform default (LLM_MODEL env var). A Claude id with no
@@ -469,6 +478,9 @@ class ClinicKnowledgeItem(TenantMixin, TimestampMixin, Base):
     source_type: Mapped[str] = mapped_column(String(31), nullable=False, default="info")
     source_ref: Mapped[str | None] = mapped_column(String(63), nullable=True)
     visibility: Mapped[str] = mapped_column(String(31), nullable=False, default="customer_facing")
+    # Knowledge versioning (P2-2): when this item takes effect; the
+    # newest effective item per topic wins, older ones are superseded.
+    effective_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class ConversationAgentState(TenantMixin, TimestampMixin, Base):

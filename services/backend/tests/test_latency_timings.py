@@ -42,7 +42,7 @@ class FakeClient:
                 tool_calls=[
                     ToolCall(
                         id=f"call-{self.calls}",
-                        name="search_services",
+                        name="lookup_service",
                         arguments={"query": "تنظيف"},
                     )
                 ],
@@ -96,7 +96,7 @@ class TestLatencyTimings(unittest.IsolatedAsyncioTestCase):
         # round 1) and the model's own search for the same query, served
         # from the prefetch-seeded cache instead of re-dispatching.
         self.assertEqual(len(timings["runner"]["tools"]), 2)
-        self.assertEqual(timings["runner"]["tools"][0]["name"], "search_services")
+        self.assertEqual(timings["runner"]["tools"][0]["name"], "lookup_service")
         self.assertTrue(timings["runner"]["tools"][0]["prefetched"])
         self.assertGreaterEqual(timings["runner"]["tools"][0]["seconds"], 0.0)
         self.assertTrue(timings["runner"]["tools"][1]["cached"])

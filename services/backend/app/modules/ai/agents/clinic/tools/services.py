@@ -206,3 +206,40 @@ async def _get_service_photos(ctx: ToolContext, *, service_id: str) -> dict:
         "photo_keys": list(service.photo_keys or []),
         "note": "مفاتيح الصور بس — السيرفر هو اللي بيبعت الصور نفسها.",
     }
+
+
+class LookupServiceArgs(_StrictArgs):
+    """One service lookup: search by words OR fetch by id (P1-6).
+
+    ``query`` searches by name/symptom words; ``service_id`` fetches
+    one service with full details + photo keys. Both may be given —
+    the id wins. At least one is required; every field is nullable
+    (P1-7) so the model asks instead of inventing an id.
+    """
+
+    query: str | None = Field(default=None, min_length=1, max_length=500)
+    service_id: str | None = Field(default=None, min_length=1, max_length=64)
+    limit: int = Field(default=5, ge=1, le=10)
+
+
+async def _lookup_service(
+    ctx: ToolContext,
+    *,
+    query: str | None = None,
+    service_id: str | None = None,
+    limit: int = 5,
+) -> dict:
+    """Merged service lookup (P1-6): search + details + photos in one tool.
+
+    One search-then-fetch pair instead of three calls to learn one
+    service: by id it returns the full details (description, duration,
+    price, doctors, prep/aftercare) PLUS photo keys; by query it
+    returns the search results (name, price, duration).
+    """
+    if service_id:
+        details = await _get_service_details(ctx, service_id=service_id)
+        photos = await _get_service_photos(ctx, service_id=service_id)
+        return {**details, "photo_keys": photos.get("photo_keys") or []}
+    if query:
+        return await _search_services(ctx, query=query, limit=limit)
+    raise DomainError("lookup_service needs query or service_id")

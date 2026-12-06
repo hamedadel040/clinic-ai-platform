@@ -73,8 +73,32 @@ async def enqueue_job(
 
 async def enqueue_booking_confirmation(
     session: AsyncSession, ctx: ToolContext, appointment: Appointment
-) -> ClinicAgentJob:
-    """Confirmation message right after booking (was missing in the dashboard)."""
+) -> ClinicAgentJob | None:
+    """Confirmation message right after booking (was missing in the dashboard).
+
+    Channel-aware (P1-11): simulator/chat turns are not WhatsApp —
+    they must not enqueue a real WhatsApp confirmation to the test
+    phone. ``ctx.channel`` (set by the turn) gates the enqueue; the
+    turn's own reply already confirms the booking, so a second
+    enqueued confirmation is also de-duplicated here: when the caller
+    already told the patient (``ctx.already_confirmed``), no job is
+    enqueued at all.
+    """
+    if getattr(ctx, "channel", None) not in (None, "whatsapp"):
+        return None
+    if getattr(ctx, "already_confirmed", False):
+        return None
+    existing = (
+        await session.execute(
+            select(ClinicAgentJob).where(
+                ClinicAgentJob.appointment_id == appointment.id,
+                ClinicAgentJob.kind == "booking_confirmation",
+                ClinicAgentJob.status == "pending",
+            )
+        )
+    ).scalars().first()
+    if existing is not None:
+        return existing
     return await enqueue_job(
         session,
         ctx,
@@ -85,6 +109,7 @@ async def enqueue_booking_confirmation(
             "label": _label(appointment),
             "service_name": appointment.service_name,
             "doctor_name": appointment.doctor_name,
+            "language": getattr(ctx.clinic, "response_language", None) or "ar",
         },
     )
 
@@ -92,7 +117,16 @@ async def enqueue_booking_confirmation(
 async def schedule_reminders(
     session: AsyncSession, ctx: ToolContext, appointment: Appointment
 ) -> list[ClinicAgentJob]:
-    """24h + 2h reminders for a confirmed appointment (future ones only)."""
+    """24h + 2h reminders for a confirmed appointment (future ones only).
+
+    Channel-aware (P1-11): no WhatsApp jobs from simulator/chat turns.
+    Reminders are only armed when the clinic's reminders module is on
+    (P1-10) — the confirmation must not promise a reminder that is off.
+    """
+    if getattr(ctx, "channel", None) not in (None, "whatsapp"):
+        return []
+    if not reminders_enabled(ctx.clinic):
+        return []
     now = datetime.now(UTC)
     jobs = []
     starts_at = as_utc_aware(appointment.starts_at)
@@ -217,15 +251,62 @@ async def mark_no_show(
 # --- message builders (pure: facts in, Arabic text out) -----------------
 
 
-def build_booking_confirmation(appt: Appointment, clinic_name: str) -> str:
-    return (
+def reminders_enabled(clinic) -> bool:
+    """True when the clinic's reminders module is enabled (P1-10).
+
+    ``modules`` lists enabled module ids; an empty list means the
+    clinic never configured modules, which historically means
+    reminders ARE on (they were always scheduled) — so only an
+    explicit non-empty list without "reminders" disables them. A
+    ``module_settings["reminders"]["enabled"] is False`` also disables.
+    """
+    modules = getattr(clinic, "modules", None) or []
+    if modules and "reminders" not in modules:
+        return False
+    settings = getattr(clinic, "module_settings", None) or {}
+    rem = settings.get("reminders") or {}
+    if isinstance(rem, dict) and rem.get("enabled") is False:
+        return False
+    return True
+
+
+def build_booking_confirmation(
+    appt: Appointment, clinic_name: str, *, language: str = "ar",
+    reminders_on: bool = True,
+) -> str:
+    """Language-aware booking confirmation (P1-11, P1-10).
+
+    The reminder promise is conditional on the module flag — the old
+    text promised a reminder unconditionally, even when reminders
+    were off for the clinic.
+    """
+    if language == "en":
+        text = (
+            f"Your booking at {clinic_name} is confirmed — {appt.service_name or ''} "
+            f"with {appt.doctor_name or 'the team'}, {_label(appt)}."
+        )
+        if reminders_on:
+            text += " We'll send you a reminder before your appointment."
+        return (text + " If you need to change or cancel, message us here.").strip()
+    text = (
         f"تم تأكيد حجزك في {clinic_name} — {appt.service_name or ''} "
-        f"مع {appt.doctor_name or 'الفريق'}، {_label(appt)}. "
-        "هنبعتلك تذكير قبل المعاد. لو محتاج تغيّر أو تلغي، ابعتلنا هنا."
-    ).strip()
+        f"مع {appt.doctor_name or 'الفريق'}، {_label(appt)}."
+    )
+    if reminders_on:
+        text += " هنبعتلك تذكير قبل المعاد."
+    return (text + " لو محتاج تغيّر أو تلغي، ابعتلنا هنا.").strip()
 
 
-def build_reminder(appt: Appointment, clinic_name: str, *, hours_before: int) -> str:
+def build_reminder(
+    appt: Appointment, clinic_name: str, *, hours_before: int, language: str = "ar"
+) -> str:
+    """Language-aware reminder (P1-11)."""
+    if language == "en":
+        return (
+            f"Reminder from {clinic_name}: your {appt.service_name or ''} "
+            f"appointment with {appt.doctor_name or 'the team'} {_label(appt)} "
+            f"is in {hours_before} hours. See you then — message us if you need to change it."
+        ).strip()
     return (
         f"تذكير من {clinic_name}: معادك {appt.service_name or ''} "
         f"مع {appt.doctor_name or 'الفريق'} {_label(appt)} "
@@ -233,14 +314,32 @@ def build_reminder(appt: Appointment, clinic_name: str, *, hours_before: int) ->
     ).strip()
 
 
-def build_no_show_followup(appt: Appointment, clinic_name: str) -> str:
+def build_no_show_followup(
+    appt: Appointment, clinic_name: str, *, language: str = "ar"
+) -> str:
+    """Language-aware no-show follow-up (P1-11)."""
+    if language == "en":
+        return (
+            f"From {clinic_name}: you missed your {appt.service_name or ''} "
+            f"appointment {_label(appt)}. Would you like to book another time? "
+            "Send us a day and time that works for you."
+        ).strip()
     return (
         f"من {clinic_name}: فاتك معاد {appt.service_name or ''} {_label(appt)} "
         "ومقدّرناش نشوفك. تحب نحجزلك معاد تاني؟ ابعتلنا اليوم والوقت المناسب."
     ).strip()
 
 
-def build_post_visit_followup(appt: Appointment, clinic_name: str) -> str:
+def build_post_visit_followup(
+    appt: Appointment, clinic_name: str, *, language: str = "ar"
+) -> str:
+    """Language-aware post-visit follow-up (P1-11)."""
+    if language == "en":
+        return (
+            f"From {clinic_name}: how are you after your visit? If you have "
+            "any questions about what was done in your session, message us "
+            "here and someone from the team will reply."
+        ).strip()
     return (
         f"من {clinic_name}: إزيك بعد زيارتك؟ لو عندك أي استفسار عن اللي اتعمل "
         "في الجلسة، ابعتلنا هنا وحد من الفريق هيرد عليك."
@@ -252,3 +351,70 @@ def build_review_request(appt: Appointment, clinic_name: str) -> str:
         f"من {clinic_name}: شكرًا إنك زرتنا. لو حابب تقولنا رأيك في الزيارة، "
         "ابعتلنا تقييمك هنا — رأيك بيفرق معانا."
     ).strip()
+
+
+# --- no-show sweeper + outbound rebooking (P1-14 / P2-5) ---------------
+
+async def sweep_no_shows(
+    session: AsyncSession, tenant_id: uuid.UUID, clinic_id: uuid.UUID
+) -> int:
+    """Mark passed confirmed appointments ``no_show`` (P2-5).
+
+    The follow-up used to depend on staff remembering to flip the
+    status by hand; the sweeper runs on the jobs cron and flips any
+    confirmed appointment whose end passed, arming the follow-up via
+    ``mark_no_show``. Returns how many were flipped.
+    """
+    now = datetime.now(UTC)
+    rows = (
+        await session.execute(
+            select(Appointment).where(
+                Appointment.tenant_id == tenant_id,
+                Appointment.clinic_id == clinic_id,
+                Appointment.status == "confirmed",
+                Appointment.ends_at.is_not(None),
+                Appointment.ends_at < now,
+            )
+        )
+    ).scalars().all()
+    count = 0
+    for appt in rows:
+        await mark_no_show(session, tenant_id, clinic_id, appt.id)
+        count += 1
+    return count
+
+
+async def schedule_no_show_rebooking(
+    session: AsyncSession, ctx: ToolContext, appointment: Appointment
+) -> ClinicAgentJob | None:
+    """Outbound rebooking offer for a no-show (P1-14, Luma pattern).
+
+    Enqueues a ``no_show_followup`` job (the Meta-approved Utility
+    template ``no_show_followup`` + consent records are external
+    dependencies — the job is only armed when the clinic has
+    ``module_settings["outbound_rebooking"]["enabled"]``; without
+    that flag the follow-up stays a plain message, never an outbound
+    AI rebooking attempt). The drain sends it only while the
+    appointment is still ``no_show`` and inside the WhatsApp window.
+    """
+    settings = (getattr(ctx.clinic, "module_settings", None) or {}).get(
+        "outbound_rebooking"
+    ) or {}
+    if not settings.get("enabled"):
+        return None
+    if appointment.status != "no_show":
+        return None
+    return await enqueue_job(
+        session,
+        ctx,
+        kind="no_show_followup",
+        appointment=appointment,
+        run_at=datetime.now(UTC) + NO_SHOW_FOLLOWUP_DELAY,
+        payload={
+            "label": _label(appointment),
+            "service_name": appointment.service_name,
+            "doctor_name": appointment.doctor_name,
+            "rebooking": True,
+            "language": getattr(ctx.clinic, "response_language", None) or "ar",
+        },
+    )

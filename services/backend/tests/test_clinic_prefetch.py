@@ -129,7 +129,7 @@ class TestPrefetchRunsTools(unittest.IsolatedAsyncioTestCase):
     async def test_price_question_prefetches_search_only(self):
         items = await run_prefetch(self._ctx(), user_message="بكام الفينير؟")
         self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]["name"], "search_services")
+        self.assertEqual(items[0]["name"], "lookup_service")
         self.assertEqual(items[0]["outcome"]["status"], "ok")
         services = items[0]["outcome"]["result"]["services"]
         self.assertEqual(len(services), 1)
@@ -146,7 +146,7 @@ class TestPrefetchRunsTools(unittest.IsolatedAsyncioTestCase):
         # "بكرة" is tomorrow: the seeded clinic is closed Sundays, so
         # slots may be empty — but the search must be there, and when
         # the day is open the slots call follows it.
-        self.assertEqual(items[0]["name"], "search_services")
+        self.assertEqual(items[0]["name"], "lookup_service")
         self.assertEqual(items[0]["outcome"]["status"], "ok")
         # With an explicitly open day the slots call is prefetched too.
         items = await run_prefetch(
@@ -157,7 +157,7 @@ class TestPrefetchRunsTools(unittest.IsolatedAsyncioTestCase):
                 "date": monday.isoformat(),
             },
         )
-        self.assertEqual([item["name"] for item in items], ["search_services", "get_free_slots"])
+        self.assertEqual([item["name"] for item in items], ["lookup_service", "get_free_slots"])
         slots = items[1]["outcome"]["result"]
         self.assertTrue(slots["days"])
         self.assertTrue(slots["days"][0]["slots"])
@@ -213,7 +213,7 @@ class TestPrefetchRunnerIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIn("1500", tool_results[0]["content"])
         # ...and the fact is in the ledger, so grounding sees it.
         self.assertEqual(len(result.tool_calls_made), 1)
-        self.assertEqual(result.tool_calls_made[0]["name"], "search_services")
+        self.assertEqual(result.tool_calls_made[0]["name"], "lookup_service")
         self.assertGreaterEqual(result.timings["prefetch_s"], 0.0)
 
     async def test_booking_continuation_sees_slots_before_first_call(self):
