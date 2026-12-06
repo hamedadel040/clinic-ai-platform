@@ -315,6 +315,154 @@ def is_draft_rejection(text: str | None) -> bool:
     return any(_has_phrase(tokens, phrase) for phrase in _REJECT_PHRASES)
 
 
+#: Words that NAME the booking (folded tokens): a message containing
+#: one is about the booking, whatever the last reply was — "أكّد
+#: المعاد"، "احجز"، "الغي الحجز". A bare ack ("تمام"، "هلا") names
+#: nothing; it only counts as a booking answer when the agent's last
+#: reply actually presented the draft (see
+#: ``last_reply_presented_draft``).
+_BOOKING_CONTENT_TOKENS = frozenset(
+    (
+        "حجز",
+        "احجز",
+        "احجزه",
+        "معاد",
+        "موعد",
+        "ميعاد",
+        "ثبت",
+        "ثبته",
+        "اكد",
+        "تاكيد",
+        "الغي",
+        "الغاء",
+        "confirm",
+        "book",
+        "booking",
+    )
+)
+
+
+def names_booking(text: str | None) -> bool:
+    """True when the message names the booking itself (not just agrees).
+
+    Token-based, with the "ال" prefix stripped the way verify.py does
+    it ("المعاد" names the booking; "الغي" is already a token).
+    """
+    for token in _tokens(text):
+        if token in _BOOKING_CONTENT_TOKENS:
+            return True
+        if token.startswith("ال") and len(token) > 3:
+            if token[2:] in _BOOKING_CONTENT_TOKENS:
+                return True
+    return False
+
+
+#: Bare greeting/ack words (folded tokens): a message made only of
+#: these is an acknowledgement of the agent's last reply, not a new
+#: topic — "هلا"، "السلام عليكم"، "شكرًا"، "طيب". "تمام" is covered
+#: via _CONFIRM_TOKENS in the caller.
+_BARE_TOKENS = frozenset(
+    (
+        "هلا",
+        "سلام",
+        "السلام",
+        "عليكم",
+        "وعليكم",
+        "مرحبا",
+        "اهلا",
+        "شكرا",
+        "خلاص",
+        "طيب",
+        "والله",
+        "ok",
+        "okay",
+        "hi",
+        "hello",
+        "thanks",
+    )
+)
+
+
+def is_bare_ack_or_greeting(text: str | None) -> bool:
+    """True when the message is only a greeting/ack, with no other content.
+
+    At most three tokens, every one a bare greeting/ack word or a
+    confirmation word ("تمام"، "نعم"). "تمام بكرة" is NOT bare (it
+    names a day); "هلا والله" is.
+    """
+    tokens = _tokens(text)
+    if not tokens or len(tokens) > 3:
+        return False
+    return all(
+        token in _BARE_TOKENS or token in _CONFIRM_TOKENS for token in tokens
+    )
+
+
+#: Confirmation-ask markers (folded substrings): the agent asking the
+#: patient to confirm a proposal ("تأكده لك؟"، "تناسبك هالساعة؟"،
+#: "أثبّته؟"). One marker ("اكد") covers تأكد/تأكده/أكّد/أكده after
+#: folding; ("ناسبك") covers يناسبك/تناسبك.
+_PRESENTED_ASK_MARKERS = ("اكد", "ناسبك", "ثبت", "confirm")
+#: Appointment mentions (folded): the proposal is about an appointment.
+_PRESENTED_APPT_WORDS = ("معاد", "موعد", "حجز")
+
+
+def last_reply_presented_draft(
+    last_assistant_text: str | None, draft: dict | None
+) -> bool:
+    """True when the agent's last reply presented this draft to the patient.
+
+    Both halves must hold: the reply mentions the appointment (the
+    draft's service / doctor, or "معاد") AND asks the patient to
+    confirm it. A price answer ("تنظيف الأسنان بـ 200 ريال") presents
+    nothing, so a bare "تمام" after it is an ack of the price — never
+    a booking confirmation. Live bug 2026-12-06: a stale draft + a
+    stray "تمام" committed a booking the patient never confirmed.
+    """
+    if not last_assistant_text or not draft:
+        return False
+    from app.modules.ai.agents.clinic.tools._shared import (
+        _fold_arabic,
+        _strip_clitic,
+    )
+
+    folded = _fold_arabic(last_assistant_text)
+    if not any(marker in folded for marker in _PRESENTED_ASK_MARKERS):
+        return False
+    if any(word in folded for word in _PRESENTED_APPT_WORDS):
+        return True
+    for field in (draft.get("service_name"), draft.get("doctor_name")):
+        if not field:
+            continue
+        for word in _fold_arabic(str(field)).split():
+            stem = _strip_clitic(word)
+            if len(stem) >= 3 and stem in folded:
+                return True
+    return False
+
+
+#: Booking-question words (folded): the agent asking the patient about
+#: booking ("تحب أحجز لك؟"، "المعاد متاح الساعة 10، يناسبك؟").
+_BOOKING_QUESTION_WORDS = ("حجز", "احجز", "معاد", "موعد", "ميعاد", "ناسبك")
+
+
+def last_reply_asked_booking(last_assistant_text: str | None) -> bool:
+    """True when the agent's last reply asked the patient about booking.
+
+    A booking word + a question mark: the patient answering "أيوه" /
+    "تمام" to it is continuing the booking. A price answer has
+    neither, so a bare ack after it is not a continuation.
+    """
+    if not last_assistant_text:
+        return False
+    from app.modules.ai.agents.clinic.tools._shared import _fold_arabic
+
+    if "؟" not in last_assistant_text and "?" not in last_assistant_text:
+        return False
+    folded = _fold_arabic(last_assistant_text)
+    return any(word in folded for word in _BOOKING_QUESTION_WORDS)
+
+
 def build_draft(
     *,
     action: str,

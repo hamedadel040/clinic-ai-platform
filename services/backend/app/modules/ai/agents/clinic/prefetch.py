@@ -154,6 +154,124 @@ def has_booking_intent(text: str) -> bool:
     return any(word in folded for word in _BOOKING_WORDS)
 
 
+#: Day/time words that continue a booking the patient was already
+#: making ("بكرة"، "الصبح") — folded forms (see _fold_arabic).
+_DAY_TIME_WORDS = (
+    "بكره",
+    "بعد بكره",
+    "النهارده",
+    "انهارده",
+    "اليوم",
+    "today",
+    "tomorrow",
+    "الصبح",
+    "صباح",
+    "بالليل",
+    "المسا",
+    "الظهر",
+    "العصر",
+    "الساعه",
+    "الاثنين",
+    "الثلاثاء",
+    "الاربعاء",
+    "الخميس",
+    "الجمعه",
+    "السبت",
+    "الاحد",
+)
+
+#: Words that mark a message as a NEW question about something else
+#: (price / hours / location) — a day/time word next to one of these
+#: is not a booking continuation ("هتفتحوا بكرة؟" asks about hours).
+_FAQ_WORDS_PREFETCH = (
+    "سعر",
+    "بكام",
+    "تكلفه",
+    "مواعيد",
+    "ساعات",
+    "بتفتح",
+    "بتقفل",
+    "عنوان",
+    "فين",
+    "مكان",
+    "price",
+    "cost",
+    "hours",
+    "open",
+    "close",
+    "address",
+)
+
+
+def is_booking_topic(
+    text: str | None,
+    *,
+    pending_booking: dict | None = None,
+    draft: dict | None = None,
+    last_assistant_text: str | None = None,
+) -> bool:
+    """True when this message is about the booking being collected.
+
+    The booking state (pending booking / awaiting draft / appointment
+    in focus) is only the model's business while the patient is
+    talking about booking, changing or cancelling. A price question
+    asked while a draft waits is NOT a booking turn: the model must
+    not see the booking, and must not volunteer it. Live bug
+    2026-12-06: a stale pending_booking made every turn a "booking
+    being continued" turn, so the agent proposed a 9:00 AM slot in
+    reply to price questions and injection tests the patient never
+    booked — and a stray "تمام" committed a booking nobody confirmed.
+    """
+    if has_booking_intent(text):
+        return True
+    has_state = pending_booking is not None or draft is not None
+    if not has_state:
+        return False
+    from app.modules.ai.agents.clinic.booking_flow import (
+        is_bare_ack_or_greeting,
+        is_cancel_confirmation,
+        is_confirmation,
+        is_draft_rejection,
+        last_reply_asked_booking,
+        last_reply_presented_draft,
+        names_booking,
+    )
+
+    # An explicit confirmation names the booking ("أكّد المعاد"،
+    # "احجز") — it is about the booking whatever the last reply was.
+    if (
+        is_confirmation(text)
+        or is_cancel_confirmation(text)
+        or is_draft_rejection(text)
+    ):
+        if names_booking(text):
+            return True
+    # A bare ack / greeting / confirmation ("تمام"، "أيوه"، "هلا") is
+    # about the booking only when the agent's last reply was about the
+    # booking: it presented the draft, or it asked a booking question
+    # ("تحب أحجز لك؟"). Otherwise it acks whatever the agent just
+    # said — a price answer, a greeting — not the booking.
+    if is_confirmation(text) or is_bare_ack_or_greeting(text):
+        if draft is not None and last_reply_presented_draft(
+            last_assistant_text, draft
+        ):
+            return True
+        if last_reply_asked_booking(last_assistant_text):
+            return True
+    # A day/time answer continues the booking ("بكرة"، "الصبح") — but
+    # only when it IS an answer: a question about something else that
+    # happens to name a day ("هتفتحوا بكرة؟") is a new topic, not a
+    # booking continuation.
+    folded = _fold_arabic(text or "")
+    if any(word in folded for word in _DAY_TIME_WORDS):
+        if "؟" in (text or "") or "?" in (text or ""):
+            return False
+        if any(word in folded for word in _FAQ_WORDS_PREFETCH):
+            return False
+        return True
+    return False
+
+
 def parse_day(text: str, *, now: datetime | None = None) -> str | None:
     """An unambiguous day in the message, as an ISO date — or None.
 
@@ -209,6 +327,11 @@ async def run_prefetch(
     user_message: str,
     pending_booking: dict | None = None,
     clinic_timezone: str | None = None,
+    # The awaiting draft + the agent's last reply: the slots decision
+    # needs them — a bare "أيوه" only continues a booking when the
+    # agent's last reply asked about booking (see is_booking_topic).
+    draft: dict | None = None,
+    last_assistant_text: str | None = None,
 ) -> list[dict]:
     """Prefetch the lookups this turn would need. See the module docstring.
 
@@ -224,6 +347,8 @@ async def run_prefetch(
             user_message=user_message,
             pending_booking=pending_booking,
             clinic_timezone=clinic_timezone,
+            draft=draft,
+            last_assistant_text=last_assistant_text,
         )
     except Exception:  # noqa: BLE001 — prefetch is best-effort, never fatal
         return []
@@ -235,6 +360,8 @@ async def _run_prefetch(
     user_message: str,
     pending_booking: dict | None,
     clinic_timezone: str | None,
+    draft: dict | None = None,
+    last_assistant_text: str | None = None,
 ) -> list[dict]:
     from app.modules.ai.agents.clinic.tools import specs as tool_specs
 
@@ -245,7 +372,13 @@ async def _run_prefetch(
         return []
 
     service = None
-    if pending_booking:
+    # The message names the service first: a pending booking is only a
+    # fallback. The old order (pending first) made a veneer price
+    # question prefetch the cleaning facts while a cleaning booking was
+    # being collected — the model answered from the wrong service's
+    # price in the transcript.
+    service = match_service(user_message, services)
+    if service is None and pending_booking:
         service_id = pending_booking.get("service_id")
         if service_id:
             try:
@@ -254,8 +387,6 @@ async def _run_prefetch(
                 wanted = None
             if wanted is not None:
                 service = next((s for s in services if s.id == wanted), None)
-    if service is None:
-        service = match_service(user_message, services)
     if service is None:
         return []
 
@@ -279,8 +410,16 @@ async def _run_prefetch(
     )
 
     # Slots only for a booking turn (or a booking being continued):
-    # a price question must not pull slots the patient never asked for.
-    if not (has_booking_intent(user_message) or pending_booking):
+    # a price question must not pull slots the patient never asked for
+    # — and a stale pending_booking no longer counts as "a booking
+    # being continued" on its own (live bug 2026-12-06: it made every
+    # turn prefetch slots and propose a booking unprompted).
+    if not is_booking_topic(
+        user_message,
+        pending_booking=pending_booking,
+        draft=draft,
+        last_assistant_text=last_assistant_text,
+    ):
         return prefetched
     day = None
     if pending_booking and pending_booking.get("date"):

@@ -416,6 +416,11 @@ class SimpleRunner:
         # coordinator loaded one — the prefetch uses it to resolve the
         # service and the day without re-asking the model.
         pending_booking: dict | None = None,
+        # The draft awaiting confirmation, when the coordinator loaded
+        # one — the prefetch needs it to tell a real booking
+        # continuation ("أيوه" after the agent's booking question)
+        # from a bare ack after a price answer (see is_booking_topic).
+        draft: dict | None = None,
     ) -> AgentRunResult:
         run_id = uuid.uuid4()
         started = time.monotonic()
@@ -438,6 +443,29 @@ class SimpleRunner:
             ),
             patient_text=user_message if isinstance(user_message, str) else None,
         )
+        # The greeting rides the system prompt ONLY on the first agent
+        # reply of the conversation: the model re-introduced itself
+        # ("هلا والله، أنا نور من عيادة ...") on EVERY turn because the
+        # greeting line + the persona's "introduce yourself in the
+        # first reply" rode an identical system prompt every turn,
+        # while the history already showed the introduction. Live bug
+        # 2026-12-06. No history (first turn, handover replies) keeps
+        # the greeting — the safe default.
+        _already_introduced = any(
+            item.get("role") == "assistant" and bool(item.get("content"))
+            for item in (history or [])
+        )
+        # The agent's last reply, for the booking-topic decision below:
+        # a bare "أيوه" only continues a booking when the agent's last
+        # reply asked about booking (see is_booking_topic).
+        _last_assistant_text: str | None = next(
+            (
+                item.get("content")
+                for item in reversed(history or [])
+                if item.get("role") == "assistant" and item.get("content")
+            ),
+            None,
+        )
         system_prompt = compose_system_prompt(
             clinic_name=clinic.name,
             persona_prompt=clinic.persona_prompt,
@@ -450,7 +478,7 @@ class SimpleRunner:
                 dialect=clinic.dialect or "saudi",
                 response_language=clinic.response_language or "ar",
             ),
-            greeting=clinic.greeting,
+            greeting=None if _already_introduced else clinic.greeting,
         )
         messages: list[dict] = [{"role": "system", "content": system_prompt}]
         if context_lines:
@@ -539,6 +567,8 @@ class SimpleRunner:
             user_message=user_message if isinstance(user_message, str) else "",
             pending_booking=pending_booking,
             clinic_timezone=clinic.timezone,
+            draft=draft,
+            last_assistant_text=_last_assistant_text,
         )
         prefetch_s = round(time.monotonic() - _prefetch_started, 3)
         if prefetched:
