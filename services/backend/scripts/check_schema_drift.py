@@ -134,7 +134,19 @@ def load_model_metadata() -> MetaData:
 
 
 async def reflect_migrated_schema(dsn: str) -> MetaData:
-    """Reflect the schema of the migration-applied database."""
+    """Reflect the schema of the migration-applied database.
+
+    SQLAlchemy's default async Postgres driver is psycopg, which is not
+    a backend dependency (the backend uses asyncpg) — a bare
+    ``postgresql://`` DSN fails in CI with ``No module named 'psycopg'``.
+    Normalize the scheme to ``postgresql+asyncpg://`` so reflection uses
+    the driver that is actually installed.
+    """
+    from urllib.parse import urlparse, urlunparse
+
+    parsed = urlparse(dsn)
+    if parsed.scheme in ("postgres", "postgresql"):
+        dsn = urlunparse(parsed._replace(scheme="postgresql+asyncpg"))
     engine = create_async_engine(dsn)
     try:
         metadata = MetaData()
