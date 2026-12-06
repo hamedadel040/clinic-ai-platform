@@ -222,15 +222,12 @@ async def _run_turn(
     conversation_id: uuid.UUID,
     clinic: Clinic,
 ):
-    """One clinic-agent turn with a holding message (P1-12).
+    """One clinic-agent turn.
 
     Returns the ``TurnOutcome`` (None when the turn itself could not
-    run). The holding message is a delivery-status ack ("working on
-    your reply") sent only when the turn is still running after ~5 s —
-    it is not a model answer and carries no facts.
+    run). No interim message is sent while the turn runs — the patient
+    simply waits for the real reply.
     """
-    import asyncio
-
     from app.modules.ai.agents.clinic.turn import TurnInput, run_clinic_turn
 
     phone = str(message.customer_ref or "")
@@ -255,7 +252,7 @@ async def _run_turn(
         ).scalar_one_or_none()
         if stored is not None:
             inbound_id = stored.id
-    turn_task = asyncio.create_task(run_clinic_turn(
+    return await run_clinic_turn(
         session,
         TurnInput(
             tenant_id=tenant_id, conversation_id=conversation.id,
@@ -266,34 +263,7 @@ async def _run_turn(
             channel=channel, clinic_timezone=clinic.timezone,
             structured_payload=_button_payload_from_raw(message),
         ),
-    ))
-    _hold_done = asyncio.Event()
-
-    async def _holding():
-        await asyncio.sleep(5.0)
-        if _hold_done.is_set():
-            return
-        try:
-            language = getattr(clinic, "response_language", "ar") or "ar"
-            text = (
-                "Working on your reply, one moment…"
-                if language == "en"
-                else "جارٍ تجهيز ردك، لحظة من فضلك…"
-            )
-            await ConversationService.add_message(
-                session, tenant_id, conversation_id=conversation.id,
-                direction="outbound", sender_type="ai", body=text,
-            )
-        except Exception:
-            pass
-
-    hold_task = asyncio.create_task(_holding())
-    try:
-        outcome = await turn_task
-    finally:
-        _hold_done.set()
-        hold_task.cancel()
-    return outcome
+    )
 
 
 async def _record_usage(session, tenant_id, clinic, outcome) -> None:
