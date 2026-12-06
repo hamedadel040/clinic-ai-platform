@@ -59,6 +59,7 @@ from app.modules.ai.agents.clinic.grounding import (
 )
 from app.modules.ai.agents.clinic.handover_reply import generate_handover_reply
 from app.modules.ai.agents.clinic.history import load_history
+from app.modules.ai.agents.clinic.prefetch import is_booking_topic
 from app.modules.ai.agents.clinic.image_gate import (
     ImageKind,
     classify_image_kind_strict,
@@ -1239,12 +1240,38 @@ async def _run_clinic_turn_impl(
         image_urls_for_model.append(url)
     skipped_photos = len(turn.image_keys) - processed
 
+    # History first: the draft decision below needs the agent's last
+    # reply (a bare "تمام" only confirms a draft the agent just
+    # presented — a stray ack after a price answer must never commit a
+    # booking), and the context scoping needs the same thread. Loaded
+    # here instead of with the context lines below so both uses see it.
+    _t0 = time.monotonic()
+    history = await load_history(
+        session,
+        params.tenant_id,
+        params.conversation_id,
+        exclude_message_id=params.inbound_message_id,
+    )
+    _history_s = round(time.monotonic() - _t0, 3)
+    _last_assistant_text: str | None = next(
+        (
+            item.get("content")
+            for item in reversed(history)
+            if item.get("role") == "assistant" and item.get("content")
+        ),
+        None,
+    )
+
     # Booking state machine (report §10 items 3–4): a draft awaiting
     # confirmation is decided HERE, in code — the model never commits.
     # A confirmation commits the draft and the patient gets a reply
     # generated from the read-back (no model call at all); a rejection
     # drops the draft and the turn continues to the model; anything
-    # else leaves the draft waiting and the model sees it in context.
+    # else leaves the draft waiting and the model sees it in context
+    # — but only while the patient is still talking about booking
+    # (see is_booking_topic below): a stale draft must not make the
+    # agent volunteer a booking on a price question, and a bare ack
+    # after a reply that never presented the draft must not commit it.
     # A draft for a CANCELLATION treats "ألغي" as a confirmation.
     from app.modules.ai.agents.clinic import booking_flow
 
@@ -1346,6 +1373,17 @@ async def _run_clinic_turn_impl(
             # "ألغي" confirms a cancellation — unless negated
             # ("مش عايز ألغي" refuses it and must never commit it).
             _confirm = booking_flow.is_cancel_confirmation(turn.text)
+        if _confirm and not is_booking_topic(
+            turn.text, draft=draft, last_assistant_text=_last_assistant_text
+        ):
+            # A bare ack ("تمام") after a reply that never presented
+            # the draft acks that reply — it must never commit a
+            # booking the patient never confirmed (live bug 2026-12-06:
+            # a stale draft + a stray "تمام" booked a slot unprompted).
+            # The draft stays awaiting and the turn continues to the
+            # model; an explicit "أكّد المعاد" still commits.
+            _confirm = False
+            _trace_ctx["decisions"]["draft_commit"] = "skipped_stale_ack"
         if _confirm:
             _ctx = ToolContext(
                 session=session,
@@ -1435,27 +1473,46 @@ async def _run_clinic_turn_impl(
     # appointment in focus (last_appointment_id), and who this patient
     # is (Patient row). All rendered digit-free — a numeral in a context
     # line is an ungrounded numeral the moment the model repeats it.
-    history = await load_history(
-        session,
-        params.tenant_id,
-        params.conversation_id,
-        exclude_message_id=params.inbound_message_id,
+    # Booking state is scoped to booking turns (live bug 2026-12-06):
+    # a stale pending_booking / draft made the model volunteer a
+    # booking on every turn, even price questions the patient never
+    # booked. Off-topic, the model sees none of it — the state itself
+    # is NOT discarded, so the patient can still return to the booking.
+    _booking_topic = is_booking_topic(
+        turn.text,
+        pending_booking=state.pending_booking if state else None,
+        draft=draft,
+        last_assistant_text=_last_assistant_text,
     )
-    pending_line = await _pending_booking_line(
-        session,
-        params.tenant_id,
-        state.pending_booking if state else None,
-        params.clinic_timezone or clinic.timezone,
+    pending_line = (
+        await _pending_booking_line(
+            session,
+            params.tenant_id,
+            state.pending_booking if state else None,
+            params.clinic_timezone or clinic.timezone,
+        )
+        if _booking_topic
+        else None
     )
-    focus_line = await _appointment_focus_line(
-        session,
-        params.tenant_id,
-        state.last_appointment_id if state else None,
-        params.clinic_timezone or clinic.timezone,
+    focus_line = (
+        await _appointment_focus_line(
+            session,
+            params.tenant_id,
+            state.last_appointment_id if state else None,
+            params.clinic_timezone or clinic.timezone,
+        )
+        if _booking_topic
+        else None
     )
-    draft_line = await _draft_line(draft, params.clinic_timezone or clinic.timezone)
+    draft_line = (
+        await _draft_line(draft, params.clinic_timezone or clinic.timezone)
+        if _booking_topic
+        else None
+    )
     patient_line = await _patient_line(session, params.tenant_id, params.patient_phone)
-    _timings["context_load_s"] = round(time.monotonic() - _t0, 3)
+    _timings["context_load_s"] = round(
+        _history_s + (time.monotonic() - _t0), 3
+    )
     has_content = bool(
         turn.text
         or turn.voice_transcript
@@ -1509,6 +1566,7 @@ async def _run_clinic_turn_impl(
             timeout_seconds=timeout_seconds,
             history=history or None,
             pending_booking=state.pending_booking if state else None,
+            draft=draft,
         )
 
     _t0 = time.monotonic()

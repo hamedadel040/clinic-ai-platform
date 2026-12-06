@@ -227,6 +227,11 @@ class TestPrefetchRunnerIntegration(unittest.IsolatedAsyncioTestCase):
             [ModelResponse(content="تمام، المعاد متاح", usage={"prompt_tokens": 10, "completion_tokens": 5})]
         )
         runner = SimpleRunner(client=client)
+        # A bare "أيوه" is a booking continuation ONLY because the
+        # agent's last reply asked about booking ("تحب أحجز لك؟") —
+        # pending_booking alone no longer counts (live bug 2026-12-06:
+        # a stale pending made every turn prefetch slots and propose a
+        # booking unprompted). The history carries that question.
         result = await runner.run(
             self.session,
             TENANT_ID,
@@ -240,6 +245,10 @@ class TestPrefetchRunnerIntegration(unittest.IsolatedAsyncioTestCase):
                 "service_id": str(self.seed["veneer"].id),
                 "date": monday.isoformat(),
             },
+            history=[
+                {"role": "user", "content": "عايز فينير بكرة"},
+                {"role": "assistant", "content": "تحب أحجز لك فينير بكرة الساعة 10؟"},
+            ],
         )
         self.assertEqual(client.calls, 1)
         tool_results = [m for m in client.seen_messages[0] if m.get("role") == "tool"]

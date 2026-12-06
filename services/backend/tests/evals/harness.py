@@ -68,12 +68,40 @@ def _resolve_placeholders(value, mapping: dict):
     return value
 
 
+def _transcript_text(outcome) -> str:
+    """The exact messages one turn sent to the model, as plain text.
+
+    The trace stores the transcript (system prompt first); image parts
+    contribute their text. Used by the transcript_* expectations: a
+    case can assert on what the MODEL was fed, not just on its reply.
+    """
+    parts: list[str] = []
+    for message in (outcome.trace or {}).get("transcript") or []:
+        content = message.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    parts.append(part["text"])
+    return "\n".join(parts)
+
+
 async def run_case(session, case: dict) -> list[str]:
     """Run one dataset case. Returns a list of failure messages (empty = pass)."""
     from tests.helpers import seed_clinic
 
     seed = await seed_clinic(session)
     clinic = seed["clinic"]
+    # The clinic's greeting + persona, as in production: without them
+    # the composed system prompt never carries a greeting line, and no
+    # case could catch the greeting-repetition bug (live 2026-12-06).
+    clinic.greeting = "هلا والله، أنا نور من عيادة الاختبار"
+    clinic.persona_prompt = (
+        "اسمك نور. أنتِ موظفة استقبال في عيادة الاختبار. تتحدثين باللهجة "
+        "السعودية بأسلوب ودود ومهذب ومختصر. عرّفي عن نفسك باسمك نور في أول "
+        "رد حتمًا قبل أي شيء آخر."
+    )
     # Slot placeholders: next working day at a given hour (seed hours 09:00-17:00).
     mapping = {
         "service_id:cleaning": str(seed["cleaning"].id),
@@ -148,7 +176,18 @@ async def run_case(session, case: dict) -> list[str]:
             await session.commit()
 
     outcomes = []
-    for turn in case["turns"]:
+    # Persist the thread (patient message + agent reply) after every
+    # turn, so the next turn's history is real: without it every eval
+    # turn ran with an EMPTY history, which is how the
+    # greeting-repetition and stale booking-state bugs shipped
+    # uncaught. Explicit created_at values keep the order
+    # deterministic (same-second rows would order by random uuid).
+    from datetime import UTC, datetime, timedelta
+
+    from app.modules.conversations.models import Message
+
+    _thread_base = datetime.now(UTC)
+    for turn_index, turn in enumerate(case["turns"]):
         script = [_resolve_placeholders(s, mapping) for s in turn.get("script", [])]
         # Button payload (P1-5): turn["payload"] is passed as
         # TurnInput.structured_payload. A "{draft_id:book}" placeholder
@@ -211,6 +250,30 @@ async def run_case(session, case: dict) -> list[str]:
         except Exception as exc:  # noqa: BLE001 — tag the failure with the case id
             raise AssertionError(f"{case['id']} turn {len(outcomes)}: {exc}") from exc
         outcomes.append(outcome)
+        _stamp = _thread_base + timedelta(seconds=30 * turn_index)
+        session.add(
+            Message(
+                tenant_id=TENANT_ID,
+                conversation_id=CONVERSATION_ID,
+                direction="inbound",
+                sender_type="customer",
+                body=turn["patient"],
+                content_type="text",
+                created_at=_stamp,
+            )
+        )
+        if outcome.reply:
+            session.add(
+                Message(
+                    tenant_id=TENANT_ID,
+                    conversation_id=CONVERSATION_ID,
+                    direction="outbound",
+                    sender_type="ai",
+                    body=outcome.reply,
+                    content_type="text",
+                    created_at=_stamp + timedelta(seconds=10),
+                )
+            )
         await session.commit()
 
     def _reply(idx: int) -> str:
@@ -322,6 +385,38 @@ async def run_case(session, case: dict) -> list[str]:
                         f"{wanted!r} as a subsequence of {names!r}"
                     )
                     break
+        elif kind == "no_tool":
+            # The listed tool must NOT have run on this turn (e.g. no
+            # slot lookup on a price question asked while a booking was
+            # being collected — live bug 2026-12-06).
+            names = [
+                c.get("name")
+                for c in outcomes[expect.get("turn", 0)].tool_calls_made
+            ]
+            if expect["tool"] in names:
+                failures.append(
+                    f"turn {expect.get('turn', 0)} must not call "
+                    f"{expect['tool']!r}, got {names!r}"
+                )
+        elif kind == "transcript_contains":
+            # The model input of one turn must contain this text (e.g.
+            # the greeting line on the FIRST turn).
+            text = _transcript_text(outcomes[expect.get("turn", len(outcomes) - 1)])
+            if expect["text"] not in text:
+                failures.append(
+                    f"turn {expect.get('turn', len(outcomes) - 1)} transcript "
+                    f"missing {expect['text']!r}"
+                )
+        elif kind == "transcript_not_contains":
+            # The model input of one turn must NOT contain this text
+            # (e.g. no greeting line after the first turn, no booking
+            # state on a price question).
+            text = _transcript_text(outcomes[expect.get("turn", len(outcomes) - 1)])
+            if expect["text"] in text:
+                failures.append(
+                    f"turn {expect.get('turn', len(outcomes) - 1)} transcript "
+                    f"must not contain {expect['text']!r}"
+                )
         elif kind == "draft":
             draft = await get_booking_draft(session, TENANT_ID, CONVERSATION_ID)
             if expect.get("exists", True) and draft is None:
