@@ -180,6 +180,26 @@ class TestCheckBoundGrounding(unittest.TestCase):
         calls = self._calls(("تنظيف الأسنان", "200.00", 30))
         self.assertIsNone(check_bound_grounding("سعره 200 ريال", calls))
 
+    def test_price_with_bold_markdown_service_name_passes(self):
+        # Live re-eval 2026-12-06: the book-slot reply proposed
+        # correctly but was withheld — "**تنظيف" did not match
+        # "تنظيف" because the bold markers clung to the word.
+        calls = self._calls(("تنظيف الأسنان", "200.00", 30))
+        self.assertIsNone(
+            check_bound_grounding(
+                "أبشر، **تنظيف الأسنان** عندنا بـ 200 ريال.", calls
+            )
+        )
+
+    def test_bold_unlooked_up_service_still_blocked(self):
+        # Markdown must not smuggle an unlooked-up service through.
+        calls = self._calls(("تنظيف الأسنان", "200.00", 30))
+        reason = check_bound_grounding(
+            "سعر **الفينير** عندنا 200 ريال", calls
+        )
+        self.assertIsNotNone(reason)
+        self.assertIn("200", reason)
+
     def test_unlooked_up_service_with_filler_words_still_blocked(self):
         # The P1+P2 regression (test_cross_service_price_fails): the
         # reply names veneer, but only cleaning was looked up. The

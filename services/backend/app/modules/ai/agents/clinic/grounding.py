@@ -268,9 +268,18 @@ def check_bound_grounding(
         _strip_clitic,
     )
 
+    # The model bolds names in replies ("**تنظيف الأسنان**") — markdown
+    # and punctuation clinging to a word must not stop it matching the
+    # looked-up service name (live re-eval 2026-12-06: the book-slot
+    # reply proposed correctly but was withheld because "**تنظيف" did
+    # not match "تنظيف"). Strip those characters before stemming, in
+    # both the service-name words and the reply-span words below.
+    _TOKEN_NOISE_RE = re.compile(r"[*_`#،,.!؟?;:()\[\]{}<>\"'«»\-–—/\\|]")
+
     def _words(text):
         out = set()
         for raw in _fold(text or "").split():
+            raw = _TOKEN_NOISE_RE.sub("", raw)
             stem = _strip_clitic(raw)
             if stem.startswith("ال") and len(stem) > 3:
                 stem = stem[2:]
@@ -315,6 +324,7 @@ def check_bound_grounding(
         # _words(); pure numerals are not service words.
         _span_words: list[str] = []
         for _raw in _fold(span).split():
+            _raw = _TOKEN_NOISE_RE.sub("", _raw)
             _stem = _strip_clitic(_raw)
             if _stem.startswith("ال") and len(_stem) > 3:
                 _stem = _stem[2:]
