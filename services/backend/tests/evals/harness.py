@@ -88,7 +88,10 @@ async def run_case(session, case: dict) -> list[str]:
     from datetime import timedelta
 
     mapping["slot_3am"] = next_weekday_at(3, 0).isoformat()
-    mapping["slot_past"] = (next_weekday_at(10, 0) - timedelta(days=2)).isoformat()
+    # next_weekday_at is now >=24h out and can land up to 3 days ahead
+    # (Wednesday after 10:00 Riyadh, with Friday skipped), so -2 days
+    # could land on a future working day; -3 days is always in the past.
+    mapping["slot_past"] = (next_weekday_at(10, 0) - timedelta(days=3)).isoformat()
 
     failures: list[str] = []
 
