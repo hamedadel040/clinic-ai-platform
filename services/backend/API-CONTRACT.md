@@ -353,6 +353,7 @@ created_at}`.
 - `GET /api/patients?q=&limit=50&clinic_id=` — Bearer, `{patients: […]}` (`q` matches phone or name). `since=` narrows to rows with `updated_at` at or after it (desktop delta watermark).
 - `GET /api/patients/{id}` — Bearer (404 across tenants).
 - `POST /api/patients` — 201 · Bearer, `{phone, name?, notes?, idempotency_key?}`. Duplicate phone in the tenant → **409**. A retried call carrying the same `idempotency_key` returns the already-created row (**200**).
+- `PATCH /api/patients/{id}` — Bearer, `{phone?, name?, notes?}` (only the fields sent are changed; an explicit `null` clears `name`/`notes`). Phone change colliding with another patient in the tenant → **409** with `X-Existing-Id`. 404 across tenants or for an unknown id. Response is the `<Patient>` row plus `updated_at`, so the desktop outbox replay can adopt it and clear the pending flag.
 
 ## Staff
 

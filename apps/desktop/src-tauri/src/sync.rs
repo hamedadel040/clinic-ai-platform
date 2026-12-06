@@ -330,8 +330,8 @@ fn push_outbox(conn: &Connection, t: &dyn Transport) -> (usize, usize, usize, bo
             }
             s => {
                 // 422 validation, 403, 404 (e.g. an endpoint that does
-                // not exist yet, like PATCH /api/patients/{id}): a retry
-                // will not help — park it as failed with the reason.
+                // not exist): a retry will not help — park it as failed
+                // with the reason.
                 let detail = resp
                     .body
                     .get("detail")

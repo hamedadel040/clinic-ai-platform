@@ -19,7 +19,7 @@ apps/desktop/
   build-desktop.sh          # build dashboard dist, then `cargo tauri build`
   src-tauri/
     Cargo.toml              # package `clinic-agent-desktop`
-    tauri.conf.json         # frontendDist ../dashboard/dist, Windows NSIS
+    tauri.conf.json         # frontendDist ../dashboard/dist (NSIS config kept, unused by CI)
     build.rs
     icons/                  # generated app icons (teal check)
     src/
@@ -148,8 +148,8 @@ No dashboard page was restyled or refactored; no `package.json` change
 
 ```bash
 # Windows (target): install Rust + Node, then
-./build-desktop.sh            # dashboard build + cargo tauri build (NSIS)
-# Linux (this VM): same script builds the Linux bundle instead.
+./build-desktop.sh            # dashboard build + plain binary (--no-bundle)
+# Linux (this VM): same script builds the Linux binary instead.
 cargo test                    # store unit tests + sync engine tests
 cargo test --test sync_engine # end-to-end sync tests on a temp DB
 ```
@@ -161,19 +161,25 @@ librsvg2-dev patchelf libsoup-3.0-dev` (installed on this VM with apt).
 ## Packaging
 
 Windows is the first target (Hamed's users are on Windows); macOS
-second. Tauri cannot cross-compile installers: a Windows installer
-must be built on Windows, a `.dmg` on macOS. The normal route is CI
+second. Tauri cannot cross-compile: a Windows `.exe` must be built
+on Windows, a `.dmg` on macOS. The normal route is CI
 (`.github/workflows/desktop-build.yml`): every push to `main` that
 touches `apps/desktop/`, `apps/dashboard/` or the workflow itself
-builds the Windows NSIS installer and the macOS `.dmg`, runs
-`cargo test`, and uploads the installers as workflow artifacts.
+builds the plain unsigned Windows `.exe` and the unsigned macOS
+`.dmg`, runs `cargo test`, and uploads them as workflow artifacts.
 
-### Building each installer
+Distribution decision (Hamed, 2026-12-06): the app ships as a plain
+unsigned Windows `.exe` — no installer, no signing certificates.
+SmartScreen warns on first run ("Run anyway"); that is accepted.
+The macOS `.dmg` stays unsigned and not notarized, so Gatekeeper
+blocks it by default — known limitation.
+
+### Building each artifact
 
 ```bash
 # Windows, on a Windows machine (or via the CI workflow):
-./build-desktop.sh            # dashboard build + NSIS installer
-# -> src-tauri/target/release/bundle/nsis/Clinic Agent_0.1.0_x64-setup.exe
+./build-desktop.sh            # dashboard build + plain .exe (no bundle)
+# -> src-tauri/target/release/clinic-agent-desktop.exe
 
 # macOS, on a Mac (or via the CI workflow):
 ./build-desktop.sh            # dashboard build + .dmg
@@ -186,9 +192,9 @@ npx --yes @tauri-apps/cli@^2 build --bundles deb
 ```
 
 `cargo tauri build` without `--bundles` builds every bundle target
-for the host OS. The CI pins `--bundles nsis` / `--bundles dmg`
-explicitly so a missing optional tool (WiX, see below) can never
-break the build.
+for the host OS. The CI pins `--no-bundle` for Windows (plain .exe)
+and `--bundles dmg` for macOS explicitly so a missing optional tool
+(WiX, see below) can never break the build.
 
 The bundle config lives in `src-tauri/tauri.conf.json`:
 
@@ -224,16 +230,20 @@ Note: the 1024×1024 entry inside the `.icns` is upscaled from the
 1024×1024 master icon is ever made, drop it in as `icons/icon.png`
 and re-run the script.
 
-### Code signing & notarization — NOT set up yet
+### Code signing & notarization — deliberately NOT set up
 
-The installers CI produces today are **unsigned**. That is usable but
-has real consequences: Windows SmartScreen warns on first run of the
-unsigned `.exe`, and macOS Gatekeeper blocks an unsigned,
-un-notarized `.dmg` by default (user must right-click → Open, or it
-is refused outright on newer macOS). Nothing here is faked: no
-certificates or keys exist in this repo, and none were invented.
+Distribution decision (Hamed, 2026-12-06): **drop the paid signing
+certificates entirely** — no Windows code-signing cert, no Apple
+Developer ID, no notarization. The app ships as a plain unsigned
+Windows `.exe`. That is usable but has real consequences: Windows
+SmartScreen warns on first run of the unsigned `.exe`, and macOS
+Gatekeeper blocks an unsigned, un-notarized `.dmg` by default (user
+must right-click → Open, or it is refused outright on newer macOS).
+Nothing here is faked: no certificates or keys exist in this repo,
+and none were invented. The sections below describe what signing
+*would* take, kept only so the decision can be revisited later.
 
-What Hamed needs for each platform:
+What signing would need, per platform:
 
 - **Windows:** a code-signing certificate (OV or EV; EV avoids most
   SmartScreen warnings). Then set `bundle.windows.certificateThumbprint`
@@ -318,9 +328,14 @@ What Hamed needs before updates work:
    + `relaunch()` from `@tauri-apps/plugin-process`), e.g. on the
    Settings page or at startup. Not written yet.
 
-Until then: users update by downloading a new installer from CI
-artifacts and running it over the old install (per-user NSIS install
-upgrades in place; the local `clinic.db` is untouched by reinstalls).
+Until then: users update by downloading a new `.exe` from CI
+artifacts and running it (the local `clinic.db` is untouched by
+replacing the binary).
+
+Decision (Hamed, 2026-12-06): no update-signing keypair was
+generated — the keypair itself is free and local, but there is no
+update-server host to publish to yet, so signing updates has
+nothing to sign for. Revisit when a host exists.
 
 ## Missing server endpoints (gaps — needed, not invented)
 
@@ -334,9 +349,11 @@ above is what runs:
 2. **Per-resource `?since=` filters** on the list endpoints
    (`/api/appointments`, `/api/conversations`, `/api/patients`) — same
    reason; the fallback currently pulls the full window instead.
-3. **`PATCH /api/patients/{id}`** — patient notes edited offline are
+3. **`PATCH /api/patients/{id}`** — implemented on the `desktop-gaps`
+   branch (backend `update_patient`): offline note edits now push
+   instead of parking as failed. ~~Patient notes edited offline are
    stored locally and enqueued, but the push fails (404) until this
-   exists. The failure is parked with its reason, not retried forever.
+   exists. The failure is parked with its reason, not retried forever.~~
 4. **Idempotency keys on `PATCH /api/appointments/{id}` and
    `POST /api/conversations/{id}/messages`** — the contract documents
    them only for create + reschedule. The engine sends the key anyway;
