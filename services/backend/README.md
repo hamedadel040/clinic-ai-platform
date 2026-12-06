@@ -341,6 +341,26 @@ security (Bearer auth, login, permissions), WhatsApp worker, and the
 enforced daily limits (consent opt-in/opt-out, LLM budget block,
 bot-message cap handover) in `tests/test_review2_gaps.py`.
 
+## Live-model smoke eval (nightly)
+
+`scripts/smoke_eval_live.py` runs five short patient turns against the
+**live** backend's `POST /agent/clinic/chat` on the dev clinic tenant
+(عيادة الابتسامة للأسنان) and asserts grounded replies: veneer 1500
+SAR, cleaning 200 SAR, hours Sat–Thu from 9, a real free slot offered
+as a booking draft (never confirmed — confirming would commit a real
+appointment), and handover when the patient asks for a human. Exit 0
+all pass, 1 scenario failure, 2 infra/auth problem. Stdlib only; 5
+model turns per run so it stays cheap on the free-tier LLM key. The
+workflow `.github/workflows/nightly-smoke-eval.yml` runs it daily at
+03:00 UTC (also manually via workflow_dispatch).
+
+It needs one secret, `AGENT_SERVICE_TOKEN`, set to the **same value**
+in the Railway backend service variables and the GitHub repo secret —
+the endpoint 401s fail-closed without it, and the script says so
+plainly instead of faking a pass. No LLM key is needed in GitHub: the
+backend already holds it. Run locally with
+`AGENT_SERVICE_TOKEN=<redacted> python3 scripts/smoke_eval_live.py`.
+
 ## Verification performed
 
 * `python -m compileall` over the whole tree: clean.
