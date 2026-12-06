@@ -24,6 +24,7 @@ from app.modules.ai.agents.clinic.runner import (
     SimpleRunner,
     _booking_proposal_missing,
 )
+from app.modules.ai.agents.clinic.verify import proposal_presented
 from app.modules.ai.agents.clinic.tools._shared import ToolContext
 from tests.helpers import (
     AGENT_ID,
@@ -509,6 +510,224 @@ class TestBookingProposalNudge(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.calls, 2)
         names = [c["name"] for c in result.tool_calls_made]
         self.assertIn("propose_change", names)
+
+
+class TestProposalPresented(unittest.TestCase):
+    """The proposal-presentation check (live reschedule bug 2026-12-06).
+
+    A propose_change that returned "proposed" must be presented by the
+    reply (its time, or "مقترح" / "المعاد الجديد", or the appointment +
+    service/doctor) and the reply must ask for confirmation.
+    """
+
+    def _reschedule_calls(self):
+        return [
+            {
+                "name": "propose_change",
+                "status": "ok",
+                "result": {
+                    "status": "proposed",
+                    "proposal": {
+                        "service_name": "تنظيف الأسنان",
+                        "doctor_name": "د. سارة أحمد",
+                        "status": "confirmed",
+                        "starts_at": "2026-12-07T10:00:00+03:00",
+                        "label": "الاثنين 7 ديسمبر 2026، الساعة 10:00 ص",
+                        "new_starts_at": "2026-12-07T11:00:00+03:00",
+                        "new_label": "الاثنين 7 ديسمبر 2026، الساعة 11:00 ص",
+                    },
+                },
+            }
+        ]
+
+    def test_live_draft_greeting_not_presented(self):
+        # The exact live reply from trace a035e910.
+        reply = (
+            "جهزت لك مسودة الرد:\n\n"
+            "«هلا والله أستاذ حامد 👋 أنا نور، من استقبال العيادة. "
+            "كيف أقدر أساعدك اليوم؟»\n\n"
+            "لو تحب أحط اسم العيادة في الجملة الثانية أو أضيف عبارة "
+            "تأكيد الحجز، قلّي وأعدّلها لك."
+        )
+        self.assertIs(proposal_presented(reply, self._reschedule_calls()), False)
+
+    def test_good_reply_presented(self):
+        self.assertIs(
+            proposal_presented(
+                "المعاد الجديد المقترح الساعة 11 — تحب أكّده؟",
+                self._reschedule_calls(),
+            ),
+            True,
+        )
+
+    def test_time_without_confirmation_ask_not_presented(self):
+        self.assertIs(
+            proposal_presented("المعاد الجديد الساعة 11.", self._reschedule_calls()),
+            False,
+        )
+
+    def test_no_proposal_returns_none(self):
+        self.assertIsNone(proposal_presented("هلا والله.", []))
+
+    def test_slot_taken_returns_none(self):
+        calls = [
+            {
+                "name": "propose_change",
+                "status": "ok",
+                "result": {"status": "slot_taken", "reason": "taken"},
+            }
+        ]
+        self.assertIsNone(proposal_presented("الوقت ده محجوز.", calls))
+
+
+class TestProposalPresentationNudge(unittest.IsolatedAsyncioTestCase):
+    """The runner re-asks when a proposal was made but the draft ignores it.
+
+    Live reschedule bug 2026-12-06: the model proposed 11:00 and then
+    sent a draft greeting. The runner now fires one extra round with
+    the proposal quoted; the verifier withholds the reply if the model
+    still ignores it (see the eval case reschedule-draft-reply-74).
+    """
+
+    async def asyncSetUp(self):
+        self.session = await make_session()
+        self.seed = await seed_clinic(self.session)
+        # A confirmed 10:00 cleaning for the test patient, so the
+        # scripted reschedule proposal resolves it.
+        from app.modules.ai.agents.clinic.tools import appointments
+        from app.modules.ai.agents.clinic.tools._shared import ToolContext
+        from tests.helpers import next_weekday_at
+
+        ctx = ToolContext(
+            session=self.session,
+            tenant_id=TENANT_ID,
+            clinic=self.seed["clinic"],
+            conversation_id=CONVERSATION_ID,
+            patient_phone=PATIENT_PHONE,
+            patient_name="مريض الاختبار",
+        )
+        await appointments._book_appointment(
+            ctx,
+            patient_name="مريض الاختبار",
+            service_id=str(self.seed["cleaning"].id),
+            starts_at=next_weekday_at(10, 0).isoformat(),
+            doctor_id=str(self.seed["doctor"].id),
+        )
+        await self.session.commit()
+
+    async def asyncTearDown(self):
+        await self.session.close()
+
+    def _monday_11am_iso(self):
+        monday = _next_weekday(0)
+        return datetime.combine(
+            monday, time(11, 0), tzinfo=ZoneInfo("Asia/Riyadh")
+        ).isoformat()
+
+    def _reschedule_args(self):
+        return {
+            "kind": "reschedule",
+            "starts_at": self._monday_11am_iso(),
+            "patient_name": "مريض الاختبار",
+        }
+
+    async def _run(self, responses, user_message="غيّر المعاد للساعة 11"):
+        client = _FakeClient(responses)
+        runner = SimpleRunner(client=client)
+        result = await runner.run(
+            self.session,
+            TENANT_ID,
+            agent_id=AGENT_ID,
+            conversation_id=CONVERSATION_ID,
+            inbound_message_id=None,
+            user_message=user_message,
+            clinic=self.seed["clinic"],
+            patient_phone=PATIENT_PHONE,
+        )
+        return client, result
+
+    async def test_draft_greeting_gets_nudged_into_presentation(self):
+        draft_greeting = (
+            "جهزت لك مسودة الرد:\n\n"
+            "«هلا والله أستاذ حامد 👋 أنا نور، من استقبال العيادة. "
+            "كيف أقدر أساعدك اليوم؟»\n\n"
+            "لو تحب أحط اسم العيادة في الجملة الثانية أو أضيف عبارة "
+            "تأكيد الحجز، قلّي وأعدّلها لك."
+        )
+        client, result = await self._run(
+            [
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="call-propose",
+                            name="propose_change",
+                            arguments=self._reschedule_args(),
+                        )
+                    ]
+                ),
+                ModelResponse(content=draft_greeting),
+                ModelResponse(
+                    content="المعاد الجديد المقترح الساعة 11 — تحب أكّده؟"
+                ),
+            ]
+        )
+        self.assertEqual(client.calls, 3)
+        self.assertEqual(
+            result.content, "المعاد الجديد المقترح الساعة 11 — تحب أكّده؟"
+        )
+        # The third model call carried the nudge with the proposed label.
+        nudge_call = client.seen_messages[2]
+        self.assertTrue(
+            any(
+                "11:00" in str(m.get("content") or "")
+                for m in nudge_call
+                if m.get("role") == "user"
+            )
+        )
+
+    async def test_direct_presentation_is_not_nudged(self):
+        client, result = await self._run(
+            [
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="call-propose",
+                            name="propose_change",
+                            arguments=self._reschedule_args(),
+                        )
+                    ]
+                ),
+                ModelResponse(
+                    content="المعاد الجديد المقترح الساعة 11 — تحب أكّده؟"
+                ),
+            ]
+        )
+        self.assertEqual(client.calls, 2)
+        self.assertEqual(
+            result.content, "المعاد الجديد المقترح الساعة 11 — تحب أكّده؟"
+        )
+
+    async def test_nudge_fires_at_most_once(self):
+        draft_greeting = "جهزت لك مسودة الرد: «هلا والله أستاذ حامد 👋 أنا نور، من استقبال العيادة.»"
+        client, result = await self._run(
+            [
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="call-propose",
+                            name="propose_change",
+                            arguments=self._reschedule_args(),
+                        )
+                    ]
+                ),
+                ModelResponse(content=draft_greeting),
+                ModelResponse(content=draft_greeting),
+            ]
+        )
+        self.assertEqual(client.calls, 3)
+        # The runner returns the still-bad draft; the verifier withholds
+        # it downstream (eval case reschedule-draft-reply-74).
+        self.assertEqual(result.content, draft_greeting)
 
 
 if __name__ == "__main__":

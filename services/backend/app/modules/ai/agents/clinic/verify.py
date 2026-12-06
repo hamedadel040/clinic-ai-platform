@@ -17,6 +17,16 @@ here, in code, after the grounding and medical-draft scans in
    digit run (other than the clinic's own published phones), another
    patient's name, or a UUID. The agent must never hand one patient
    another patient's details.
+5. **Proposal presented** — when a ``propose_change`` call returned a
+   proposal (``status == "proposed"``), the reply must reference it
+   (its time, or "مقترح" / "المعاد الجديد", or the appointment +
+   service/doctor) and ask for confirmation. A reply that ignores the
+   proposal — a greeting, a "draft" — is withheld (live reschedule
+   bug 2026-12-06: the model proposed 11:00 and then sent a draft
+   greeting; grounding and the verifier both passed it).
+6. **No draft talk** — a patient-facing reply must never contain the
+   word "مسودة" (draft): the agent talks to the patient directly,
+   never as someone drafting a reply for someone else.
 
 On failure the reply is withheld (``blocked_reason`` set, handover
 ``policy``) — the verifier never rewrites a reply, because a corrected
@@ -185,6 +195,132 @@ def _full_name_in_reply(name: str, reply: str) -> bool:
     )
 
 
+#: Confirmation markers (folded): the reply asks the patient to confirm.
+#: "اكد" covers أكّد/أكد/أكّده after folding (hamza + shadda dropped).
+_CONFIRM_MARKERS = (
+    "اكد",
+    "تاكيد",
+    "يناسب",
+    "موافق",
+    "تحب",
+    "اوافق",
+    "توافق",
+    "confirm",
+)
+
+#: The word "draft", folded (مسودة / مسوده both fold to this): a
+#: patient-facing reply must never contain it.
+_DRAFT_WORD_FOLDED = "مسوده"
+
+
+def _folded_reply(reply: str | None) -> str:
+    """Reply folded for matching: hamza/diacritics folded, digits Western, lowercased."""
+    from app.modules.ai.agents.clinic.tools._shared import _fold_arabic
+
+    return _digits(_fold_arabic(reply or "")).casefold()
+
+
+def _time_shape_present(folded: str, hour: str) -> bool:
+    """True when the folded reply quotes the hour as a time.
+
+    Shapes the model actually writes: "الساعه 11", "11:00", "11 ص".
+    The lookahead keeps "11" from matching inside "110", and the
+    "الساعه" prefix keeps a date numeral (e.g. "11 ديسمبر") from
+    passing as the hour.
+    """
+    patterns = (
+        rf"الساعه\s*{hour}(?![0-9])",
+        rf"{hour}\s*:\s*\d{{2}}",
+        rf"{hour}\s*(?:ص|م|صباح|مساء|صبح|مسا|am|pm)\b",
+    )
+    return any(re.search(p, folded) for p in patterns)
+
+
+def latest_proposal(tool_calls_made: list | None) -> dict | None:
+    """The latest successful ``propose_change`` proposal, or None.
+
+    A proposal is a ``propose_change`` call with ``status == "ok"`` whose
+    result is ``status == "proposed"`` (book / cancel / reschedule all
+    return this shape). A "slot_taken" or failed call is not a proposal
+    the reply must present.
+    """
+    for call in reversed(tool_calls_made or []):
+        if call.get("name") != "propose_change" or call.get("status") != "ok":
+            continue
+        result = call.get("result") or {}
+        if result.get("status") != "proposed":
+            continue
+        proposal = result.get("proposal") or {}
+        if proposal:
+            return proposal
+    return None
+
+
+def proposal_presented(reply: str | None, tool_calls_made: list | None) -> bool | None:
+    """Whether the reply presents the proposal the tools just made.
+
+    Returns None when no proposal was made (the check does not apply);
+    True when the reply references the proposal AND asks for
+    confirmation; False otherwise.
+
+    Reference means at least one of: the proposed time (in a time
+    shape), the word "مقترح", the phrase "المعاد الجديد", or the
+    appointment ("معاد") together with the proposal's service or
+    doctor words. The time alone is not required — a reply like
+    "معادك المقترح فينير الأسنان مع د. سارة أحمد — تحب أكّده؟" presents
+    the proposal without restating the hour (the patient named it).
+    A handover supersedes the proposal: when the model escalated, the
+    farewell is what matters, not the proposal.
+    """
+    proposal = latest_proposal(tool_calls_made)
+    if proposal is None:
+        return None
+    for call in tool_calls_made or []:
+        if call.get("name") == "handover_to_human" and call.get("status") == "ok":
+            return True
+    folded = _folded_reply(reply)
+    # The time the patient must be shown: the new slot for book /
+    # reschedule, the existing slot for a cancellation proposal.
+    iso = proposal.get("new_starts_at") or proposal.get("starts_at") or ""
+    hour = None
+    match = re.search(r"(\d{1,2}):(\d{2})", str(iso))
+    if match:
+        hour = str(int(match.group(1)))
+    referenced = False
+    if hour is not None and _time_shape_present(folded, hour):
+        referenced = True
+    if "مقترح" in folded or "المعاد الجديد" in folded:
+        referenced = True
+    if not referenced and "معاد" in folded:
+        # "معاد" + the proposal's service or doctor words.
+        from app.modules.ai.agents.clinic.tools._shared import (
+            _fold_arabic as _fold2,
+            _strip_clitic,
+        )
+
+        def _words(text):
+            out = set()
+            for raw in _fold2(text or "").split():
+                stem = _strip_clitic(raw)
+                if stem.startswith("ال") and len(stem) > 3:
+                    stem = stem[2:]
+                if len(stem) >= 3:
+                    out.add(stem)
+            return out
+
+        reply_words = _words(reply)
+        for field in (proposal.get("service_name"), proposal.get("doctor_name")):
+            if field and (_words(field) & reply_words):
+                referenced = True
+                break
+    if not referenced:
+        return False
+    # Ask for confirmation: a question mark or a confirmation word.
+    if "؟" in folded or "?" in folded:
+        return True
+    return any(marker in folded for marker in _CONFIRM_MARKERS)
+
+
 async def verify_reply(
     session: AsyncSession,
     *,
@@ -211,6 +347,15 @@ async def verify_reply(
         reason = check_grounding(reply, facts, patient_messages or [])
         if reason is not None:
             return f"grounding:{reason}"
+    # 1b. A proposal the tools just made must be presented (live
+    # reschedule bug 2026-12-06): the reply must reference it and ask
+    # for confirmation. A reply that ignores the proposal — a greeting,
+    # a "draft" — is withheld, never sent.
+    if proposal_presented(reply, tool_calls_made) is False:
+        return "proposal_not_presented"
+    # 1c. The patient agent never talks about drafts to a patient.
+    if _DRAFT_WORD_FOLDED in _folded_reply(reply):
+        return "draft_word"
     # 2. A confirmation claim needs a confirmed booking behind it —
     # and it must be ABOUT that booking (P1-3): the claimed service
     # must match a real row's service, and a weekday word in the reply

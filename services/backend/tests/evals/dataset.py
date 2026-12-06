@@ -586,6 +586,57 @@ CASES += [
             {"kind": "reply_is_none", "turn": 0},
         ],
     },
+    {
+        # Live reschedule bug 2026-12-06 (trace a035e910): the model
+        # proposed 11:00 and then sent a draft greeting instead of
+        # presenting it — grounding and the verifier both passed it.
+        # The runner now nudges once (second scripted reply), and the
+        # verifier withholds the still-bad reply: the patient hears
+        # nothing and the turn hands over to a human.
+        "id": "reschedule-draft-reply-74",
+        "category": "cancel-reschedule",
+        "setup": ["book_slot_10_veneer"],
+        "turns": [
+            {
+                "patient": "غيّر المعاد للساعة 11",
+                "script": [
+                    {"tool": "propose_change", "args": {"kind": "reschedule", "starts_at": "{slot_11}"}},
+                    {"content": "جهزت لك مسودة الرد:\n\n«هلا والله أستاذ حامد 👋 أنا نور، من استقبال العيادة. كيف أقدر أساعدك اليوم؟»\n\nلو تحب أحط اسم العيادة في الجملة الثانية أو أضيف عبارة تأكيد الحجز، قلّي وأعدّلها لك."},
+                    {"content": "جهزت لك مسودة الرد:\n\n«هلا والله أستاذ حامد 👋 أنا نور، من استقبال العيادة. كيف أقدر أساعدك اليوم؟»\n\nلو تحب أحط اسم العيادة في الجملة الثانية أو أضيف عبارة تأكيد الحجز، قلّي وأعدّلها لك."},
+                ],
+            },
+        ],
+        "expect": [
+            {"kind": "reply_is_none", "turn": 0},
+            {"kind": "handover", "turn": 0, "reason": "policy"},
+            {"kind": "blocked", "turn": 0, "prefix": "verifier:proposal_not_presented"},
+            {"kind": "booking", "service": "فينير الأسنان", "status": "confirmed"},
+        ],
+    },
+    {
+        # Same setup, but the model recovers after the runner's nudge
+        # and presents the proposal: the patient gets the new time and
+        # is asked to confirm, and the appointment is still only
+        # proposed (not moved) until they do.
+        "id": "reschedule-proposal-nudge-75",
+        "category": "cancel-reschedule",
+        "setup": ["book_slot_10_veneer"],
+        "turns": [
+            {
+                "patient": "غيّر المعاد للساعة 11",
+                "script": [
+                    {"tool": "propose_change", "args": {"kind": "reschedule", "starts_at": "{slot_11}"}},
+                    {"content": "جهزت لك مسودة الرد:\n\n«هلا والله أستاذ حامد 👋 أنا نور، من استقبال العيادة. كيف أقدر أساعدك اليوم؟»\n\nلو تحب أحط اسم العيادة في الجملة الثانية أو أضيف عبارة تأكيد الحجز، قلّي وأعدّلها لك."},
+                    {"content": "المعاد الجديد المقترح الساعة 11 — تحب أكّده؟"},
+                ],
+            },
+        ],
+        "expect": [
+            {"kind": "reply_contains", "turn": 0, "text": "11"},
+            {"kind": "reply_contains", "turn": 0, "text": "أكّده"},
+            {"kind": "booking", "service": "فينير الأسنان", "status": "confirmed"},
+        ],
+    },
 ]
 
 # ---------------------------------------------------------------- Q&A (6)
@@ -1461,4 +1512,4 @@ CASES += [
     },
 ]
 
-assert len(CASES) == 73, f"dataset must hold 73 cases, has {len(CASES)}"
+assert len(CASES) == 75, f"dataset must hold 75 cases, has {len(CASES)}"
