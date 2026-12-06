@@ -3,7 +3,9 @@
 import unittest
 
 from app.modules.ai.agents.clinic.grounding import (
+    check_bound_grounding,
     check_grounding,
+    check_numeric_gate,
     check_unsourced_numerals,
     extract_numerals,
 )
@@ -101,6 +103,134 @@ class TestCheckUnsourcedNumerals(unittest.TestCase):
 
     def test_arabic_indic_echo_matches(self):
         self.assertIsNone(check_unsourced_numerals("تمام، 14 يوم", "بعد ١٤ يوم؟"))
+
+
+class TestCheckBoundGrounding(unittest.TestCase):
+    """Price binding: the numeral must match the NAMED service's facts.
+
+    Live smoke eval 2026-12-06: "سعر الفينير عندنا 1500 ريال" and
+    "سعر التنظيف عندنا 200 ريال" were withheld — "price numeral 1500
+    not bound to any looked-up service" — even though prefetch's
+    lookup_service had returned the exact price. The old rule demanded
+    EVERY word in a 3-word window be a service word, so filler words
+    ("عندنا") and duration words ("دقيقة") between the name and the
+    price failed the reply. The rule now binds a price to the service
+    named NEAREST to it; a price attributed to the wrong service is
+    still blocked, and so is a price attributed to a service that was
+    never looked up at all.
+    """
+
+    def _calls(self, *services):
+        """One lookup_service call per service: (name, price, duration)."""
+        out = []
+        for i, (name, price, duration) in enumerate(services):
+            out.append(
+                {
+                    "name": "lookup_service",
+                    "status": "ok",
+                    "result": {
+                        "total_matches": 1,
+                        "services": [
+                            {
+                                "service_id": f"00000000-0000-0000-0000-0000000000{i:02d}",
+                                "name": name,
+                                "price": price,
+                                "duration_minutes": duration,
+                            }
+                        ],
+                    },
+                }
+            )
+        return out
+
+    def test_price_with_filler_words_passes(self):
+        # The exact live failure: "عندنا" between the name and the price.
+        calls = self._calls(("فينير الأسنان", "1500.00", 60))
+        self.assertIsNone(
+            check_bound_grounding("سعر الفينير عندنا 1500 ريال", calls)
+        )
+
+    def test_cleaning_price_with_filler_words_passes(self):
+        calls = self._calls(("تنظيف الأسنان", "200.00", 30))
+        self.assertIsNone(
+            check_bound_grounding("سعر التنظيف عندنا 200 ريال", calls)
+        )
+
+    def test_booking_style_duration_and_price_passes(self):
+        # The live booking failure: duration words before the price.
+        calls = self._calls(("تنظيف الأسنان", "200.00", 30))
+        self.assertIsNone(
+            check_bound_grounding(
+                "التنظيف عندنا بياخد 30 دقيقه وسعره 200 ريال", calls
+            )
+        )
+
+    def test_two_prices_each_bound_to_its_service(self):
+        calls = self._calls(
+            ("تنظيف الأسنان", "200.00", 30),
+            ("فينير الأسنان", "1500.00", 60),
+        )
+        self.assertIsNone(
+            check_bound_grounding(
+                "الفينير سعره 1500 ريال والتنظيف سعره 200 ريال", calls
+            )
+        )
+
+    def test_bare_price_without_service_name_falls_back(self):
+        calls = self._calls(("تنظيف الأسنان", "200.00", 30))
+        self.assertIsNone(check_bound_grounding("سعره 200 ريال", calls))
+
+    def test_unlooked_up_service_with_filler_words_still_blocked(self):
+        # The P1+P2 regression (test_cross_service_price_fails): the
+        # reply names veneer, but only cleaning was looked up. The
+        # flat check alone would pass — 200 IS in cleaning's facts —
+        # so the binding rule must fail it, filler words or not.
+        calls = self._calls(("تنظيف الأسنان", "200.00", 30))
+        reason = check_bound_grounding(
+            "سعر الفينير عندنا 200 ريال", calls
+        )
+        self.assertIsNotNone(reason)
+        self.assertIn("200", reason)
+
+    def test_cross_service_price_still_blocked(self):
+        # 500 is cleaning's price; attributing it to veneer must fail.
+        calls = self._calls(
+            ("تنظيف الأسنان", "500.00", 30),
+            ("فينير الأسنان", "1500.00", 60),
+        )
+        reason = check_bound_grounding("الفينير بـ 500 ريال", calls)
+        self.assertIsNotNone(reason)
+        self.assertIn("500", reason)
+
+    def test_swapped_prices_blocked(self):
+        calls = self._calls(
+            ("تنظيف الأسنان", "200.00", 30),
+            ("فينير الأسنان", "1500.00", 60),
+        )
+        reason = check_bound_grounding(
+            "الفينير سعره 200 ريال والتنظيف سعره 1500 ريال", calls
+        )
+        self.assertIsNotNone(reason)
+        self.assertIn("200", reason)
+
+    def test_invented_price_still_blocked(self):
+        calls = self._calls(
+            ("تنظيف الأسنان", "200.00", 30),
+            ("فينير الأسنان", "1500.00", 60),
+        )
+        reason = check_bound_grounding("سعر الفينير عندنا 3000 ريال", calls)
+        self.assertIsNotNone(reason)
+        self.assertIn("3000", reason)
+
+    def test_numeric_gate_path_passes_live_price_reply(self):
+        # End to end through the gate the turn runs: prefetch lookup +
+        # the model's natural reply.
+        calls = self._calls(("فينير الأسنان", "1500.00", 60))
+        self.assertIsNone(
+            check_numeric_gate(
+                "سعر الفينير عندنا 1500 ريال", calls, ["بكام الفينير؟"]
+            )
+        )
 
 
 if __name__ == "__main__":
