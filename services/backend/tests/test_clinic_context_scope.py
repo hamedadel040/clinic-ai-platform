@@ -156,16 +156,24 @@ class TestContextScope(unittest.IsolatedAsyncioTestCase):
         await self.session.commit()
 
     async def _set_pending_and_draft(self):
-        """A cleaning booking being collected + a 9:00 proposal waiting."""
+        """A cleaning booking being collected + a 9:00 proposal waiting.
+
+        Returns (pending, draft): direct run_prefetch calls must pass
+        them explicitly — run_prefetch does NOT load the pending state
+        itself, so calling it without them tests nothing about the
+        pending state (both earlier direct-prefetch tests were
+        vacuous for exactly this reason).
+        """
+        pending = {
+            "service_id": str(self.seed["cleaning"].id),
+            "doctor_id": None,
+            "date": next_weekday_at(10, 0).date().isoformat(),
+        }
         await set_pending_booking(
             self.session,
             TENANT_ID,
             CONVERSATION_ID,
-            {
-                "service_id": str(self.seed["cleaning"].id),
-                "doctor_id": None,
-                "date": next_weekday_at(10, 0).date().isoformat(),
-            },
+            pending,
         )
         draft = booking_flow.build_draft(
             action="book",
@@ -186,7 +194,7 @@ class TestContextScope(unittest.IsolatedAsyncioTestCase):
             self.session, TENANT_ID, CONVERSATION_ID, draft
         )
         await self.session.commit()
-        return draft
+        return pending, draft
 
     async def _confirmed_bookings(self) -> list:
         rows = (
@@ -280,7 +288,7 @@ class TestContextScope(unittest.IsolatedAsyncioTestCase):
         self.assertIn("get_free_slots", names)
 
     async def test_hours_question_naming_a_day_gets_no_slots(self):
-        await self._set_pending_and_draft()
+        pending, _draft = await self._set_pending_and_draft()
         ctx = ToolContext(
             session=self.session,
             tenant_id=TENANT_ID,
@@ -289,7 +297,11 @@ class TestContextScope(unittest.IsolatedAsyncioTestCase):
             patient_phone=PATIENT_PHONE,
             patient_name="مريض الاختبار",
         )
-        items = await run_prefetch(ctx, user_message="بكام التنظيف بكرة؟")
+        items = await run_prefetch(
+            ctx,
+            user_message="بكام التنظيف بكرة؟",
+            pending_booking=pending,
+        )
         self.assertEqual([i["name"] for i in items], ["lookup_service"])
 
     # --- the stale-draft commit hazard ---------------------------------
@@ -343,7 +355,7 @@ class TestContextScope(unittest.IsolatedAsyncioTestCase):
     # --- prefetch: the message names the service, not the pending -----
 
     async def test_prefetch_service_resolution_prefers_message(self):
-        await self._set_pending_and_draft()
+        pending, _draft = await self._set_pending_and_draft()
         ctx = ToolContext(
             session=self.session,
             tenant_id=TENANT_ID,
@@ -352,7 +364,11 @@ class TestContextScope(unittest.IsolatedAsyncioTestCase):
             patient_phone=PATIENT_PHONE,
             patient_name="مريض الاختبار",
         )
-        items = await run_prefetch(ctx, user_message="بكام الفينير؟")
+        items = await run_prefetch(
+            ctx,
+            user_message="بكام الفينير؟",
+            pending_booking=pending,
+        )
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["name"], "lookup_service")
         services = items[0]["outcome"]["result"]["services"]
