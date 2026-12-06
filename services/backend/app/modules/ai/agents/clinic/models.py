@@ -636,6 +636,24 @@ class AgentTrace(TenantMixin, AppendOnlyCreatedAtMixin, Base):
     # Per-stage timings (turn stages + runner model_calls/tools), as
     # recorded on the TurnOutcome.
     timings: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    # End-to-end latency breakdown (milliseconds) — see turn.py
+    # build_latency_breakdown: queue wait, turn stages, per-attempt
+    # model calls, tools, plus total_latency_ms and budget_status.
+    # The ms-precision record of where the turn's time went; the
+    # second-precision ``timings`` above is kept for the existing viewer.
+    latency_breakdown: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    # Inbound received -> reply committed, in milliseconds. None when
+    # the inbound timestamp was unknown (simulator / chat API turns).
+    total_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Latency budget verdict: "ok" | "over_30s" | "over_60s" |
+    # "unknown" (no inbound timestamp). A breach is observability only
+    # — it never changed the reply.
+    budget_status: Mapped[str] = mapped_column(String(16), nullable=False, default="unknown")
+    # The model's own reasoning/thinking for this turn, verbatim, when
+    # the provider returned it separately from the reply. None when no
+    # call returned reasoning — the transcript's assistant turns are
+    # the fallback record. Capped on write (see trace.py).
+    reasoning: Mapped[str | None] = mapped_column(Text, nullable=True)
     # The reply the patient got (None when withheld / handed over).
     reply: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Outcome summary for the list view: "replied" | "withheld" |

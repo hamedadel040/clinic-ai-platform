@@ -238,6 +238,7 @@ async def _run_turn(
     # The stored inbound row's id, so history excludes the message this
     # turn is answering (ingest stored it before fanning out).
     inbound_id = None
+    inbound_created_at = None
     if message.channel_message_id:
         from app.modules.conversations.models import Message
 
@@ -252,6 +253,10 @@ async def _run_turn(
         ).scalar_one_or_none()
         if stored is not None:
             inbound_id = stored.id
+            # The latency breakdown's t0: when the inbound ARRIVED (the
+            # webhook's stored timestamp), so the trace can report the
+            # end-to-end reply latency and the queue/drain wait.
+            inbound_created_at = stored.created_at
     return await run_clinic_turn(
         session,
         TurnInput(
@@ -259,6 +264,7 @@ async def _run_turn(
             agent_id=agent_id, patient_phone=phone,
             patient_name=message.customer_name,
             inbound_message_id=inbound_id,
+            inbound_created_at=inbound_created_at,
             body=message.body, content_type=message.content_type,
             channel=channel, clinic_timezone=clinic.timezone,
             structured_payload=_button_payload_from_raw(message),

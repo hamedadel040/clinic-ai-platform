@@ -100,11 +100,19 @@ async def _with_retries(post_once, *, timeout: float) -> tuple[dict, dict]:
 
     Returns ``(data, stats)`` where stats records how hard the call
     was: ``attempts`` (1 = no retry), ``retry_wait_s`` (total seconds
-    slept between attempts) and ``statuses`` (the HTTP status of each
-    failed attempt, None for a transport failure). A non-retryable
-    failure raises immediately; exhaustion after ``_MAX_ATTEMPTS``
-    raises ``DomainError``. No key material ever appears in these
-    errors (only the HTTP status).
+    slept between attempts), ``statuses`` (the HTTP status of each
+    failed attempt, None for a transport failure) and
+    ``attempts_detail`` (one entry per attempt: ``attempt``,
+    ``seconds`` — the HTTP round-trip for that attempt alone, not
+    counting the retry sleep — and ``status``: the HTTP status, ``ok``
+    for the attempt that succeeded, None for a transport failure,
+    ``"error"`` for a non-retryable failure). The per-attempt seconds
+    are what the latency breakdown uses to show where the time went
+    inside one model call (a 429 attempt that took 8s + a 4s retry
+    sleep + a 6s success reads very differently from a single 18s
+    generation). A non-retryable failure raises immediately; exhaustion
+    after ``_MAX_ATTEMPTS`` raises ``DomainError``. No key material
+    ever appears in these errors (only the HTTP status).
 
     ``timeout`` is a DEADLINE for the whole call, not per attempt: the
     runner passes the turn's remaining budget, and a retry sleep is
@@ -118,14 +126,30 @@ async def _with_retries(post_once, *, timeout: float) -> tuple[dict, dict]:
     deadline = time.monotonic() + max(0.0, timeout)
     data: dict | None = None
     last_error: Exception | None = None
-    stats: dict = {"attempts": 0, "retry_wait_s": 0.0, "statuses": []}
+    stats: dict = {
+        "attempts": 0,
+        "retry_wait_s": 0.0,
+        "statuses": [],
+        "attempts_detail": [],
+    }
     for attempt in range(1, _MAX_ATTEMPTS + 1):
         stats["attempts"] = attempt
+        _attempt_started = time.monotonic()
         try:
             data = await post_once(timeout=max(0.0, deadline - time.monotonic()))
+            stats["attempts_detail"].append({
+                "attempt": attempt,
+                "seconds": round(time.monotonic() - _attempt_started, 3),
+                "status": "ok",
+            })
             last_error = None
             break
         except _RetryableModelError as exc:
+            stats["attempts_detail"].append({
+                "attempt": attempt,
+                "seconds": round(time.monotonic() - _attempt_started, 3),
+                "status": exc.status_code,
+            })
             last_error = exc
             stats["statuses"].append(exc.status_code)
             logger.warning(
@@ -147,8 +171,27 @@ async def _with_retries(post_once, *, timeout: float) -> tuple[dict, dict]:
             wait = min(wait, remaining)
             stats["retry_wait_s"] = round(stats["retry_wait_s"] + wait, 3)
             await asyncio.sleep(wait)
+        except DomainError as exc:
+            # A non-retryable failure (400/401/403/404/422): the one
+            # attempt still counts — record it and carry the partial
+            # stats on the error, so the caller (runner._complete) can
+            # show the attempt instead of a bare failure.
+            stats["attempts_detail"].append({
+                "attempt": attempt,
+                "seconds": round(time.monotonic() - _attempt_started, 3),
+                "status": "error",
+            })
+            exc.details = {**getattr(exc, "details", {}), "call_stats": stats}
+            raise
     if data is None:
-        raise DomainError(f"model call failed: {last_error}") from last_error
+        # Exhaustion (or no budget left for another attempt): the
+        # caller never sees `stats` on the success path, so carry it
+        # on the error — without it a 4×429 call that burned 40s
+        # would look identical to a call that failed instantly.
+        raise DomainError(
+            f"model call failed: {last_error}",
+            details={"call_stats": stats},
+        ) from last_error
     return data, stats
 
 
@@ -167,8 +210,18 @@ class ModelResponse:
     #: Wall-clock seconds this one model call took (all attempts).
     seconds: float = 0.0
     #: Retry detail from ``_with_retries``: attempts / retry_wait_s /
-    #: statuses. Empty for a fake/test client that never posts.
+    #: statuses / attempts_detail. Empty for a fake/test client that
+    #: never posts.
     call_stats: dict = field(default_factory=dict)
+    #: The model's own reasoning/thinking for this call, verbatim, when
+    #: the provider returns it separately from the reply (OpenAI-
+    #: compatible ``reasoning_content`` from Qwen3-style models, or
+    #: Anthropic ``thinking`` blocks). None when the provider does not
+    #: return separate reasoning — the transcript's assistant turns
+    #: (pre-tool-call text) are the fallback record of what the model
+    #: said before acting. Never contains secrets; it is the model's
+    #: own words about the turn.
+    reasoning: str | None = None
 
 
 class ModelClient:
@@ -397,11 +450,16 @@ def _anthropic_response_to_model(data: dict) -> ModelResponse:
     """
     text_parts: list[str] = []
     tool_calls: list[ToolCall] = []
+    thinking_parts: list[str] = []
     for block in data.get("content") or []:
         if not isinstance(block, dict):
             continue
         if block.get("type") == "text" and block.get("text"):
             text_parts.append(block["text"])
+        elif block.get("type") == "thinking" and block.get("thinking"):
+            # Anthropic thinking blocks: the model's reasoning, kept
+            # verbatim for the trace (see ModelResponse.reasoning).
+            thinking_parts.append(block["thinking"])
         elif block.get("type") == "tool_use":
             arguments = block.get("input") or {}
             if not isinstance(arguments, dict):
@@ -427,6 +485,7 @@ def _anthropic_response_to_model(data: dict) -> ModelResponse:
         content="\n".join(text_parts) or None,
         tool_calls=tool_calls,
         usage=model_usage,
+        reasoning="\n".join(thinking_parts) or None,
     )
 
 
@@ -539,12 +598,21 @@ class EnvModelClient(_PooledHttpClient, ModelClient):
             tool_calls.append(
                 ToolCall(id=raw.get("id") or "", name=fn.get("name") or "", arguments=arguments)
             )
+        # Reasoning, when the provider returns it separately from the
+        # reply: Qwen3-style models expose ``reasoning_content`` on the
+        # choice message (some gateways use ``reasoning``). Captured
+        # verbatim for the trace — never requested, never modified, so
+        # the model's behaviour and cost are unchanged.
+        reasoning = choice.get("reasoning_content") or choice.get("reasoning")
+        if reasoning is not None and not isinstance(reasoning, str):
+            reasoning = str(reasoning)
         return ModelResponse(
             content=choice.get("content"),
             tool_calls=tool_calls,
             usage=data.get("usage") or {},
             seconds=round(_time.monotonic() - _call_started, 3),
             call_stats=stats,
+            reasoning=reasoning or None,
         )
 
 

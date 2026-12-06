@@ -25,6 +25,15 @@ What a trace contains
   medical gate, draft, context load, runner, grounding, verifier,
   state patch, handover packet) plus the runner's per-model-call and
   per-tool entries.
+* ``latency_breakdown`` / ``total_latency_ms`` / ``budget_status`` —
+  the end-to-end latency in milliseconds (inbound received -> reply
+  committed): the queue/drain wait, the turn stages, each model call
+  broken into its retry attempts, and the budget verdict (``ok`` /
+  ``over_30s`` / ``over_60s`` / ``unknown``). A breach is recorded,
+  never acted on.
+* ``reasoning`` — the model's own thinking for the turn, verbatim,
+  when the provider returned it separately from the reply. The
+  transcript's assistant turns are the fallback record.
 * ``tokens_in`` / ``tokens_out`` and the ``model`` id that served the
   turn; the final ``reply`` (or None when withheld).
 
@@ -61,6 +70,10 @@ logger = logging.getLogger(__name__)
 #: storage — a tool result can be long, and a trace row must stay a
 #: readable record, not a dump. The cut is marked, never silent.
 _MAX_MESSAGE_CHARS = 12000
+
+#: The model's reasoning is capped the same way: a thinking model can
+#: reason at length, and the trace row must stay readable.
+_MAX_REASONING_CHARS = 12000
 
 #: Image URLs in the transcript are signed provider-fetchable URLs:
 #: redact the value, keep the fact that an image rode the call.
@@ -160,6 +173,12 @@ async def record_turn_trace(
                 select(Clinic).where(Clinic.tenant_id == params.tenant_id)
             )
         ).scalar_one_or_none()
+        reasoning = getattr(outcome, "reasoning", None)
+        if reasoning is not None and len(reasoning) > _MAX_REASONING_CHARS:
+            reasoning = (
+                reasoning[:_MAX_REASONING_CHARS]
+                + f"\n[…قطع عند {_MAX_REASONING_CHARS} حرف…]"
+            )
         row = AgentTrace(
             tenant_id=params.tenant_id,
             clinic_id=clinic.id if clinic is not None else None,
@@ -177,6 +196,10 @@ async def record_turn_trace(
             tool_calls=list(trace_payload.get("tool_calls") or []),
             decisions=dict(trace_payload.get("decisions") or {}),
             timings=dict(getattr(outcome, "timings", None) or {}),
+            latency_breakdown=dict(getattr(outcome, "latency_breakdown", None) or {}),
+            total_latency_ms=getattr(outcome, "total_latency_ms", None),
+            budget_status=getattr(outcome, "budget_status", None) or "unknown",
+            reasoning=reasoning,
             reply=getattr(outcome, "reply", None),
             outcome=summarize_outcome(outcome),
         )

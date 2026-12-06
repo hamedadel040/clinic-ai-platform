@@ -229,6 +229,11 @@ class AgentRunResult:
     # ``reask_s`` are the grounded-regen and empty-reply re-ask calls,
     # ``prefetch_s`` is the deterministic pre-fetch before round 1.
     timings: dict = field(default_factory=dict)
+    # The model's own reasoning/thinking for this run, verbatim, when
+    # the provider returned it separately from the reply (one block per
+    # model call, in order). None when no call returned reasoning —
+    # the transcript's assistant turns are the fallback record.
+    reasoning: str | None = None
     # The EXACT messages sent to the model (system prompt first, then
     # context lines, history, the patient message, tool calls + tool
     # results) — sanitized (image URLs redacted) for the agent trace.
@@ -236,6 +241,24 @@ class AgentRunResult:
     # grows by the assistant + tool messages, so this lags by at most
     # one round when the run stops on the deadline mid-loop.
     transcript: list = field(default_factory=list)
+
+
+def _join_reasoning(parts: list[dict]) -> str | None:
+    """Per-call reasoning blocks joined into one readable record.
+
+    One section per model call (round + kind), so a reader can tell
+    which thinking produced which answer or tool call. Returns None
+    when no call returned reasoning.
+    """
+    texts = []
+    for part in parts:
+        text = (part or {}).get("reasoning")
+        if not text:
+            continue
+        texts.append(
+            f"— round {part.get('round')} ({part.get('kind')}) —\n{text}"
+        )
+    return "\n\n".join(texts) if texts else None
 
 
 class SimpleRunner:
@@ -271,6 +294,13 @@ class SimpleRunner:
         # AgentRunResult, but the turn still wants to trace what the
         # model was sent. Refreshed on every model call (see _complete).
         self.last_transcript: list = []
+        # Last run's model reasoning, verbatim (see AgentRunResult):
+        # collected per model call in _complete, so a run that raises
+        # mid-loop still leaves the thinking behind the calls it made.
+        # Reset at the start of every run(); None when no call returned
+        # reasoning.
+        self.last_reasoning: str | None = None
+        self._reasoning_parts: list[dict] = []
 
     async def _complete(
         self,
@@ -288,7 +318,10 @@ class SimpleRunner:
         Success appends the usual entry (seconds / attempts / retry
         wait / tokens); a raise appends a ``failed: True`` entry with
         the seconds spent and re-raises, so the caller can still see
-        where the time went.
+        where the time went. ``attempts_detail`` (from the client's
+        call_stats) breaks the call into its retry attempts — each
+        attempt's own seconds and HTTP status — so a 429-heavy call
+        reads as attempts, not one opaque duration.
         """
         # The trace hook: what the model is about to be sent, sanitized
         # (image URLs redacted). Refreshed on every call, so a run that
@@ -302,6 +335,7 @@ class SimpleRunner:
             "attempts": None,
             "retry_wait_s": 0.0,
             "retry_statuses": [],
+            "attempts_detail": [],
             "tokens_in": 0,
             "tokens_out": 0,
         }
@@ -310,9 +344,20 @@ class SimpleRunner:
             response = await _client.complete(
                 messages, tools=tools, timeout=timeout
             )
-        except Exception:
+        except Exception as exc:
             entry["seconds"] = round(time.monotonic() - started, 3)
             entry["failed"] = True
+            # A call that died on retries still has its attempt record:
+            # _with_retries carries the stats on the raised DomainError
+            # (details.call_stats). Without it a 4x429 call that burned
+            # 40s would look identical to a call that failed instantly.
+            _stats = getattr(exc, "details", None) or {}
+            _call_stats = _stats.get("call_stats") or {}
+            if _call_stats:
+                entry["attempts"] = _call_stats.get("attempts")
+                entry["retry_wait_s"] = _call_stats.get("retry_wait_s", 0.0)
+                entry["retry_statuses"] = _call_stats.get("statuses", [])
+                entry["attempts_detail"] = _call_stats.get("attempts_detail", [])
             timings_list.append(entry)
             self.last_model_calls = list(timings_list)
             raise
@@ -320,6 +365,17 @@ class SimpleRunner:
         entry["attempts"] = (response.call_stats or {}).get("attempts", 1)
         entry["retry_wait_s"] = (response.call_stats or {}).get("retry_wait_s", 0.0)
         entry["retry_statuses"] = (response.call_stats or {}).get("statuses", [])
+        entry["attempts_detail"] = (response.call_stats or {}).get(
+            "attempts_detail", []
+        )
+        if not entry["attempts_detail"]:
+            # A fake/test client that never posts has no call_stats:
+            # the complete() call itself IS the one attempt, measured
+            # above — synthesize it so every model call always carries
+            # a complete attempt record.
+            entry["attempts_detail"] = [
+                {"attempt": 1, "seconds": entry["seconds"], "status": "ok"}
+            ]
         entry["tokens_in"] = int((response.usage or {}).get("prompt_tokens") or 0)
         entry["tokens_out"] = int((response.usage or {}).get("completion_tokens") or 0)
         entry["cache_read_tokens"] = int(
@@ -327,6 +383,15 @@ class SimpleRunner:
         )
         timings_list.append(entry)
         self.last_model_calls = list(timings_list)
+        # Reasoning, verbatim per call: what the model thought before
+        # it answered / called tools. Kept on the instance (like
+        # last_transcript) so a run that raises mid-loop still leaves
+        # the thinking behind the calls it made.
+        if getattr(response, "reasoning", None):
+            self._reasoning_parts.append(
+                {"round": round_no, "kind": kind, "reasoning": response.reasoning}
+            )
+            self.last_reasoning = _join_reasoning(self._reasoning_parts)
         return response
 
     async def run(
@@ -354,6 +419,10 @@ class SimpleRunner:
     ) -> AgentRunResult:
         run_id = uuid.uuid4()
         started = time.monotonic()
+        # Fresh reasoning record for this run (see _complete): a shared
+        # runner must not leak the previous run's thinking into this one.
+        self._reasoning_parts = []
+        self.last_reasoning = None
         from app.modules.ai.agents.clinic.booking_validation import weekday_word_in
 
         ctx = ToolContext(
@@ -882,6 +951,7 @@ class SimpleRunner:
             run_id=run_id,
             handover_reason=handover_reason,
             timings=_build_timings(),
+            reasoning=self.last_reasoning,
             transcript=list(self.last_transcript),
         )
 
