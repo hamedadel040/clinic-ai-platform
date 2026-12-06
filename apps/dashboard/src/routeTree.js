@@ -18,6 +18,7 @@ import { Route as ResetPasswordRouteImport } from "./routes/reset-password";
 import { Route as AuthedAppointmentsRouteImport } from "./routes/_authed/appointments";
 import { Route as AuthedDashboardRouteImport } from "./routes/_authed/dashboard";
 import { Route as AuthedInboxRouteImport } from "./routes/_authed/inbox";
+import { Route as AuthedHandoversRouteImport } from "./routes/_authed/handovers";
 import { Route as AuthedReportsRouteImport } from "./routes/_authed/reports";
 import { Route as AuthedSettingsRouteImport } from "./routes/_authed/settings";
 import { Route as AuthedAssistantRouteImport } from "./routes/_authed/assistant";
@@ -71,6 +72,11 @@ const AuthedDashboardRoute = AuthedDashboardRouteImport.update({
 const AuthedInboxRoute = AuthedInboxRouteImport.update({
   id: "/inbox",
   path: "/inbox",
+  getParentRoute: () => AuthedRoute,
+});
+const AuthedHandoversRoute = AuthedHandoversRouteImport.update({
+  id: "/handovers",
+  path: "/handovers",
   getParentRoute: () => AuthedRoute,
 });
 const AuthedReportsRoute = AuthedReportsRouteImport.update({
@@ -139,6 +145,7 @@ const AuthedRouteChildren = {
   AuthedAppointmentsRoute,
   AuthedDashboardRoute,
   AuthedInboxRoute,
+  AuthedHandoversRoute,
   AuthedReportsRoute,
   AuthedSettingsRoute: AuthedSettingsRouteWithChildren,
   AuthedAssistantRoute,

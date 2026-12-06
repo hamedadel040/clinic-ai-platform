@@ -318,6 +318,19 @@ export const rescheduleAppointment = ({ data }) =>
   });
 
 // --- Inbox ------------------------------------------------------------------
+// GET /api/handovers/unaccepted -> {sla_minutes, handovers: [...]}
+// (P1-8). Open handover rows nobody has accepted yet, oldest first.
+// Each row: {id, conversation_id, reason, note, status, created_at,
+// overdue}. Tenant-scoped by the Bearer <redacted> — no clinic_id query
+// param. The endpoint carries NO patient or channel fields, so the page
+// joins each row to its conversation from listConversations (same
+// ["conversations", clinicId] cache key the inbox uses) for the patient
+// name/phone, channel and last message. There is NO accept endpoint on
+// the backend yet (accept_handover exists only as a server-side helper),
+// so the dashboard does not invent one: staff act by opening the
+// conversation in the inbox.
+export const listUnacceptedHandovers = () => apiFetch("/api/handovers/unaccepted");
+
 // GET /api/conversations?clinic_id= -> {conversations: [...]}.
 // Each conversation carries `last_preview` — the latest message body
 // (truncated), so the list shows a real preview instead of "—".
