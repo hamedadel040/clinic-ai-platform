@@ -42,6 +42,7 @@ from app.modules.ai.agents.clinic.models import Clinic
 from app.modules.ai.agents.clinic.prefetch import has_booking_intent, run_prefetch
 from app.modules.ai.agents.clinic.prompts import StyleDirective, compose_system_prompt
 from app.modules.ai.agents.clinic.tools import specs as tool_specs
+from app.modules.ai.agents.clinic.verify import latest_proposal, proposal_presented
 from app.modules.ai.agents.clinic.tools._shared import ToolContext
 from app.modules.ai.agents.clinic.trace import sanitize_transcript
 from app.core.errors import DomainError
@@ -89,6 +90,23 @@ _BOOKING_PROPOSAL_NUDGE_EN = (
     "earliest free slot right away instead of asking morning or "
     "evening — the patient can change it afterwards."
 )
+
+
+#: One-round instruction when a proposal was made but the draft ignores
+#: it (live reschedule bug 2026-12-06): the model got the
+#: propose_change result and still replied with a greeting / "draft".
+#: Fired at most once per run, mirroring the booking-proposal nudge.
+#: The proposed label is quoted so the model can present the exact time.
+def _proposal_presentation_nudge(label: str, lang: str = "ar") -> str:
+    if lang == "en":
+        return (
+            f"The proposal from propose_change is: {label} — present this exact appointment to the patient and ask them to confirm. "
+            "Do not reply with a greeting or general words without the proposal, and never say you prepared a draft — you are talking to the patient directly."
+        )
+    return (
+        f"المعاد المقترح من نتيجة propose_change هو: {label} — اعرض المعاد ده على المريض واسأله يأكد. "
+        "متردش بتحية أو كلام عام من غير المعاد المقترح، ومتقولش إنك جهزت مسودة — انت بتكلم المريض نفسه مباشرة."
+    )
 
 
 #: A time quoted in a draft (HH:MM, or "الساعة H") — the shape the
@@ -524,6 +542,10 @@ class SimpleRunner:
         # for the patient to confirm. Fired at most once per run, when
         # the draft offers a booking but no proposal was made.
         _booking_nudged = False
+        # Proposal-presentation nudge (live reschedule bug 2026-12-06):
+        # with a proposal in hand the model answered with a greeting /
+        # "draft" instead of presenting it. Fired at most once per run.
+        _proposal_nudged = False
         for _round in range(_max_rounds):
             if _remaining_timeout() <= 0:
                 # Turn budget spent: stop starting new model calls.
@@ -580,6 +602,37 @@ class SimpleRunner:
                             "content": _BOOKING_PROPOSAL_NUDGE_EN
                             if _nudge_lang == "en"
                             else _BOOKING_PROPOSAL_NUDGE,
+                        }
+                    )
+                    continue
+                if (
+                    draft
+                    and not _proposal_nudged
+                    and proposal_presented(draft, tool_calls_made) is False
+                    and _remaining_timeout() > 0
+                    and round_no < _max_rounds
+                ):
+                    # One extra round with the proposal quoted: the draft
+                    # above ignored a proposal the tools just made, so
+                    # the patient would get a greeting instead of the
+                    # time they asked to change.
+                    _proposal_nudged = True
+                    draft = None
+                    _proposal = latest_proposal(tool_calls_made)
+                    _label = (
+                        ((_proposal or {}).get("new_label") or (_proposal or {}).get("label") or "")
+                        if _proposal
+                        else ""
+                    )
+                    _nudge_lang = (
+                        (style_directive.response_language if style_directive else None)
+                        or clinic.response_language
+                        or "ar"
+                    )
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": _proposal_presentation_nudge(_label, _nudge_lang),
                         }
                     )
                     continue
