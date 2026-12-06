@@ -637,6 +637,36 @@ CASES += [
             {"kind": "booking", "service": "فينير الأسنان", "status": "confirmed"},
         ],
     },
+    {
+        # Live cancel bug 2026-12-06 (trace d083f1f9): the cancel reply
+        # correctly named the appointment's weekday, but the numeric
+        # gate withheld it — the gate compared the weekday against the
+        # cancellation-policy item's updated_at (a Saturday) instead of
+        # the appointment date (a Monday). The gate now counts only
+        # real appointment/slot dates, so the reply passes. The
+        # appointment is always 1-3 days ahead while the seeded
+        # policy's updated_at is now, so their weekdays always differ
+        # and this case deterministically reproduces the bug on main.
+        "id": "cancel-weekday-gate-76",
+        "category": "cancel-reschedule",
+        "setup": ["book_slot_10_veneer"],
+        "turns": [
+            {
+                "patient": "الغي الحجز",
+                "script": [
+                    {"tool": "get_my_appointments", "args": {}},
+                    {"tool": "propose_change", "args": {"kind": "cancel"}},
+                    {"tool": "get_clinic_info", "args": {"topic": "cancellation"}},
+                    {"content": "عندك معاد فينير الأسنان مع د. سارة أحمد يوم {weekday_ar} الساعة 10:00 ص — الإلغاء مجاني قبل 24 ساعة — تأكد لو تبي ألغي؟"},
+                ],
+            },
+        ],
+        "expect": [
+            {"kind": "reply_contains", "turn": 0, "text": "10:00"},
+            {"kind": "grounding", "turn": 0, "value": "ok"},
+            {"kind": "booking", "service": "فينير الأسنان", "status": "confirmed"},
+        ],
+    },
 ]
 
 # ---------------------------------------------------------------- Q&A (6)
@@ -1512,4 +1542,4 @@ CASES += [
     },
 ]
 
-assert len(CASES) == 75, f"dataset must hold 75 cases, has {len(CASES)}"
+assert len(CASES) == 76, f"dataset must hold 76 cases, has {len(CASES)}"
