@@ -311,6 +311,16 @@ _DASHBOARD_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("doctors", "idempotency_key", "VARCHAR(128)"),
     ("appointments", "patch_idempotency_key", "VARCHAR(128)"),
     ("waitlist_entries", "idempotency_key", "VARCHAR(128)"),
+    # 016_latency_instrumentation: per-stage latency + reasoning on
+    # agent_traces (see migrations/016_latency_instrumentation.sql).
+    # Same class of gap as the columns above: create_all never adds a
+    # column to an existing table, so a dev DB created before this
+    # change would otherwise fail every trace insert with "no column
+    # named latency_breakdown".
+    ("agent_traces", "latency_breakdown", "JSON NOT NULL DEFAULT '{}'"),
+    ("agent_traces", "total_latency_ms", "INTEGER"),
+    ("agent_traces", "budget_status", "VARCHAR(16) NOT NULL DEFAULT 'unknown'"),
+    ("agent_traces", "reasoning", "TEXT"),
     # The sync_deletions table itself is created by create_all in
     # init_db() (see clinic/models.py SyncDeletion); the migration
     # 011_sync_delta.sql is the source of truth for Supabase.

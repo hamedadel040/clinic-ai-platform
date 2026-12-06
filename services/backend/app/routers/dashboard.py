@@ -3443,6 +3443,8 @@ def _trace_list_out(row: AgentTrace) -> dict:
         "blocked_reason": decisions.get("blocked_reason"),
         "tool_call_count": len(row.tool_calls or []),
         "duration_s": (row.timings or {}).get("total_s"),
+        "total_latency_ms": row.total_latency_ms,
+        "budget_status": row.budget_status,
         "created_at": _s(row.created_at),
     }
 
@@ -3454,6 +3456,8 @@ def _trace_detail_out(row: AgentTrace) -> dict:
     out["tool_calls"] = row.tool_calls or []
     out["decisions"] = row.decisions or {}
     out["timings"] = row.timings or {}
+    out["latency_breakdown"] = row.latency_breakdown or {}
+    out["reasoning"] = row.reasoning
     out["reply"] = row.reply
     return out
 

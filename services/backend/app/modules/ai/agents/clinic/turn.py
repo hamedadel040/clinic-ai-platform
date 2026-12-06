@@ -91,6 +91,149 @@ logger = logging.getLogger(__name__)
 #: regeneration, no second image pass).
 TURN_DEADLINE_SECONDS = 45.0
 
+#: Latency budget for a patient-visible reply (Hamed, 2026-12-06): a
+#: reply must arrive in UNDER 30 seconds; 60 seconds is the absolute
+#: maximum — anything over is a problem. These are observability
+#: thresholds only: a breach is RECORDED (budget_status + decisions),
+#: it never changes the reply, the grounding, or the handover.
+LATENCY_BUDGET_WARN_MS = 30_000
+LATENCY_BUDGET_MAX_MS = 60_000
+
+#: Budget verdicts, in order of severity.
+BUDGET_OK = "ok"
+BUDGET_OVER_30S = "over_30s"
+BUDGET_OVER_60S = "over_60s"
+BUDGET_UNKNOWN = "unknown"
+
+
+def latency_budget_status(total_latency_ms: int | None) -> str:
+    """Budget verdict for one turn's end-to-end latency.
+
+    ``None`` (no inbound timestamp — simulator / chat API turns) is
+    ``unknown``: the turn cannot be judged against the budget without
+    an arrival time.
+    """
+    if total_latency_ms is None:
+        return BUDGET_UNKNOWN
+    if total_latency_ms > LATENCY_BUDGET_MAX_MS:
+        return BUDGET_OVER_60S
+    if total_latency_ms > LATENCY_BUDGET_WARN_MS:
+        return BUDGET_OVER_30S
+    return BUDGET_OK
+
+
+def build_latency_breakdown(
+    *,
+    inbound_created_at: datetime | None,
+    turn_started_at: datetime,
+    reply_committed_at: datetime,
+    timings: dict,
+) -> tuple[dict, int | None, str]:
+    """End-to-end latency breakdown for one turn (all milliseconds).
+
+    Returns ``(breakdown, total_latency_ms, budget_status)``.
+
+    * ``total_latency_ms`` — inbound received (the webhook's stored
+      message timestamp) to the reply committed by the turn. None when
+      the inbound timestamp is unknown (simulator / chat API).
+    * ``queue_wait_ms`` — inbound received to the turn starting: the
+      webhook + worker-drain wait. This is the time the patient spends
+      with NOTHING happening, before the agent even starts thinking.
+    * ``turn_total_ms`` — the turn itself (``timings["total_s"]``).
+    * ``stages_ms`` — each turn stage in ms (from ``timings``' ``*_s``
+      keys, runner model/tools broken out separately below).
+    * ``model_calls`` / ``model_total_ms`` / ``tools`` /
+      ``tools_total_ms`` — the runner's per-call entries, converted to
+      ms (including ``attempts_detail``: each retry attempt's own
+      seconds and HTTP status, so a 429-heavy call is visible).
+
+    The WhatsApp send itself is NOT in here: the trace is written
+    when the turn commits the reply, before the outbox sends it (the
+    send is a separate, usually sub-second, step — see the outbound
+    message row for it). The breakdown answers "where did the agent
+    pipeline lose the time", not "when did Meta deliver it".
+    """
+    queue_wait_ms = None
+    total_latency_ms = None
+    if inbound_created_at is not None:
+        queue_wait_ms = max(
+            0,
+            round(
+                (turn_started_at - inbound_created_at).total_seconds() * 1000
+            ),
+        )
+        total_latency_ms = max(
+            0,
+            round(
+                (reply_committed_at - inbound_created_at).total_seconds() * 1000
+            ),
+        )
+    turn_total_ms = round(float(timings.get("total_s") or 0.0) * 1000)
+    stages_ms = {
+        key[:-2]: round(float(value) * 1000)
+        for key, value in timings.items()
+        if key.endswith("_s") and key != "total_s" and isinstance(value, (int, float))
+    }
+    runner_timings = timings.get("runner") or {}
+    model_calls = []
+    for call in runner_timings.get("model_calls") or []:
+        entry = {
+            "round": call.get("round"),
+            "kind": call.get("kind"),
+            "ms": round(float(call.get("seconds") or 0.0) * 1000),
+            "attempts": call.get("attempts"),
+            "retry_wait_ms": round(float(call.get("retry_wait_s") or 0.0) * 1000),
+            "retry_statuses": list(call.get("retry_statuses") or []),
+            "attempts_detail": [
+                {
+                    "attempt": a.get("attempt"),
+                    "ms": round(float(a.get("seconds") or 0.0) * 1000),
+                    "status": a.get("status"),
+                }
+                for a in (call.get("attempts_detail") or [])
+            ],
+            "tokens_in": call.get("tokens_in", 0),
+            "tokens_out": call.get("tokens_out", 0),
+        }
+        if call.get("cache_read_tokens"):
+            entry["cache_read_tokens"] = call["cache_read_tokens"]
+        if call.get("failed"):
+            entry["failed"] = True
+        model_calls.append(entry)
+    tools = [
+        {
+            "name": t.get("name"),
+            "ms": round(float(t.get("seconds") or 0.0) * 1000),
+            "cached": bool(t.get("cached")),
+            "prefetched": bool(t.get("prefetched")),
+            "parallel": bool(t.get("parallel")),
+        }
+        for t in (runner_timings.get("tools") or [])
+    ]
+    budget_status = latency_budget_status(total_latency_ms)
+    breakdown = {
+        "inbound_received_at": (
+            inbound_created_at.isoformat() if inbound_created_at else None
+        ),
+        "turn_started_at": turn_started_at.isoformat(),
+        "reply_committed_at": reply_committed_at.isoformat(),
+        "queue_wait_ms": queue_wait_ms,
+        "turn_total_ms": turn_total_ms,
+        "total_latency_ms": total_latency_ms,
+        "budget_status": budget_status,
+        "stages_ms": stages_ms,
+        "model_calls": model_calls,
+        "model_total_ms": round(
+            float(runner_timings.get("model_total_s") or 0.0) * 1000
+        ),
+        "tools": tools,
+        "tools_total_ms": round(
+            float(runner_timings.get("tools_total_s") or 0.0) * 1000
+        ),
+    }
+    return breakdown, total_latency_ms, budget_status
+
+
 #: Photos processed per turn — the rest are acknowledged, not interpreted.
 MAX_PHOTOS_PER_TURN = 1
 
@@ -134,6 +277,13 @@ class TurnInput:
     patient_locale: str | None = None
     # The message this turn answers — keys the runner's tool-call idempotency.
     inbound_message_id: uuid.UUID | None = None
+    # When the inbound message ARRIVED (the webhook's stored message
+    # timestamp). The latency breakdown's t0: without it the turn can
+    # only report its own duration, never the end-to-end reply latency
+    # (inbound -> reply) or the queue/drain wait. None for turns with
+    # no stored inbound (simulator / chat API) — the budget is then
+    # "unknown".
+    inbound_created_at: datetime | None = None
     # --- raw message fields, passed straight to build_turn ---
     body: str | None = None
     content_type: str | None = None
@@ -193,6 +343,19 @@ class TurnOutcome:
     # grounding_s, verifier_s, state_patch_s, handover_packet_s) and a
     # nested ``runner`` dict from the runner (per model call + per tool).
     timings: dict = field(default_factory=dict)
+    # End-to-end latency (milliseconds) — see build_latency_breakdown:
+    # the ms breakdown (queue wait, turn stages, per-attempt model
+    # calls, tools), the inbound -> reply-committed total, and the
+    # budget verdict (ok / over_30s / over_60s / unknown). Built in
+    # _out() so EVERY exit path carries it, including turns that never
+    # reached the model.
+    latency_breakdown: dict = field(default_factory=dict)
+    total_latency_ms: int | None = None
+    budget_status: str = BUDGET_UNKNOWN
+    # The model's own reasoning/thinking for this turn, verbatim (from
+    # the runner — None when no model call returned reasoning). The
+    # transcript's assistant turns are the fallback record.
+    reasoning: str | None = None
     # Interactive reply buttons for the awaiting draft (P1-5): the
     # caller sends these with the reply so the next tap carries the
     # draft id in its payload.
@@ -549,6 +712,14 @@ async def _run_clinic_turn_impl(
 ) -> TurnOutcome:
     """One clinic turn through the whole stack (see ``run_clinic_turn``)."""
     started = time.monotonic()
+    # Wall-clock twin of ``started``: the latency breakdown needs real
+    # timestamps (inbound -> turn start -> reply committed), and the
+    # monotonic clock has no wall time.
+    _turn_started_wall = datetime.now(UTC)
+    # Bound early: _out() reads _runner.last_transcript / last_reasoning,
+    # and every _out() call happens after the runner is built — but an
+    # early return before the build must not raise UnboundLocalError.
+    _runner = None
     # Latency instrumentation: stage durations (seconds) recorded here
     # and attached to every TurnOutcome via _out().
     _timings: dict = {}
@@ -569,8 +740,29 @@ async def _run_clinic_turn_impl(
         t = dict(_timings)
         t["total_s"] = round(time.monotonic() - started, 3)
         kwargs["timings"] = t
+        # End-to-end latency, built here so EVERY exit path carries it
+        # (a medical-gate turn has no runner, a model_error turn has no
+        # reply — both still get a breakdown and a budget verdict).
+        # The reply is "committed" when this outcome is built: the
+        # caller sends it next, so this is the agent-side total.
+        _breakdown, _total_ms, _budget = build_latency_breakdown(
+            inbound_created_at=params.inbound_created_at,
+            turn_started_at=_turn_started_wall,
+            reply_committed_at=datetime.now(UTC),
+            timings=t,
+        )
+        kwargs["latency_breakdown"] = _breakdown
+        kwargs["total_latency_ms"] = _total_ms
+        kwargs["budget_status"] = _budget
+        # The runner's verbatim reasoning (None when no model call
+        # returned any, or when the turn never reached the runner).
+        kwargs["reasoning"] = getattr(_runner, "last_reasoning", None)
         decisions = dict(_trace_ctx["decisions"])
         decisions["grounding"] = kwargs.get("grounding", "skipped_no_facts")
+        # The budget verdict, visible in the trace viewer: a breach is
+        # recorded here (and on the trace row) — it never changes the
+        # reply, the grounding, or the handover.
+        decisions["latency_budget"] = _budget
         if kwargs.get("blocked_reason"):
             decisions["blocked_reason"] = kwargs["blocked_reason"]
         if kwargs.get("handover_reason"):
