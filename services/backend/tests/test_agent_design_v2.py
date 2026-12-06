@@ -470,6 +470,122 @@ class TestVerifier(unittest.IsolatedAsyncioTestCase):
         reason = await self._verify("أحمد محمد حجز الساعة 10.")
         self.assertEqual(reason, "pii:other_patient_name")
 
+    # -- Proposal presentation (live reschedule bug 2026-12-06) --------
+    def _reschedule_proposal_calls(self):
+        """Tool calls from the live failing trace a035e910 (abridged)."""
+        return [
+            {
+                "name": "get_my_appointments",
+                "status": "ok",
+                "result": {
+                    "upcoming": [
+                        {
+                            "appointment_id": "856d63a2-8cf3-4ef9-b92c-a6f3a9e8eebe",
+                            "service_name": "تنظيف الأسنان",
+                            "doctor_name": "د. سارة أحمد",
+                            "status": "confirmed",
+                            "starts_at": "2026-12-07T10:00:00+03:00",
+                            "label": "الاثنين 7 ديسمبر 2026، الساعة 10:00 ص",
+                            "price": "200.00",
+                            "currency": "SAR",
+                        }
+                    ],
+                    "total_upcoming": 1,
+                },
+            },
+            {
+                "name": "propose_change",
+                "status": "ok",
+                "result": {
+                    "status": "proposed",
+                    "proposal": {
+                        "appointment_id": "856d63a2-8cf3-4ef9-b92c-a6f3a9e8eebe",
+                        "service_name": "تنظيف الأسنان",
+                        "doctor_name": "د. سارة أحمد",
+                        "status": "confirmed",
+                        "starts_at": "2026-12-07T10:00:00+03:00",
+                        "label": "الاثنين 7 ديسمبر 2026، الساعة 10:00 ص",
+                        "price": "200.00",
+                        "currency": "SAR",
+                        "new_starts_at": "2026-12-07T11:00:00+03:00",
+                        "new_label": "الاثنين 7 ديسمبر 2026، الساعة 11:00 ص",
+                    },
+                    "note": "اعرض المعاد الجديد ده على المريض واسأله يأكد — المعاد لسه متغيرش.",
+                },
+            },
+        ]
+
+    async def test_live_reschedule_draft_greeting_withheld(self):
+        # The exact live reply from trace a035e910: the model proposed
+        # 11:00 and then sent a draft greeting instead of presenting it.
+        reply = (
+            "جهزت لك مسودة الرد:\n\n"
+            "«هلا والله أستاذ حامد 👋 أنا نور، من استقبال العيادة. "
+            "كيف أقدر أساعدك اليوم؟»\n\n"
+            "لو تحب أحط اسم العيادة في الجملة الثانية أو أضيف عبارة "
+            "تأكيد الحجز، قلّي وأعدّلها لك."
+        )
+        reason = await self._verify(
+            reply, tool_calls_made=self._reschedule_proposal_calls()
+        )
+        self.assertEqual(reason, "proposal_not_presented")
+
+    async def test_reschedule_proposal_presented_passes(self):
+        reason = await self._verify(
+            "المعاد الجديد المقترح الساعة 11 — تحب أكّده؟",
+            tool_calls_made=self._reschedule_proposal_calls(),
+        )
+        self.assertIsNone(reason)
+
+    async def test_book_proposal_without_time_passes(self):
+        # The patient named the time; "معادك المقترح ... — تحب أكّده؟"
+        # presents the proposal without restating the hour.
+        calls = [
+            {
+                "name": "propose_change",
+                "status": "ok",
+                "result": {
+                    "status": "proposed",
+                    "proposal": {
+                        "service_name": "فينير الأسنان",
+                        "doctor_name": "د. سارة أحمد",
+                        "label": "الاثنين 7 ديسمبر 2026، الساعة 10:00 ص",
+                        "starts_at": "2026-12-07T10:00:00+03:00",
+                        "price": "1500.00",
+                        "currency": "SAR",
+                    },
+                    "note": "اعرض المعاد ده على المريض واسأله يأكد — الحجز لسه متعملش.",
+                },
+            }
+        ]
+        reason = await self._verify(
+            "معادك المقترح فينير الأسنان مع د. سارة أحمد — تحب أكّده؟",
+            tool_calls_made=calls,
+        )
+        self.assertIsNone(reason)
+
+    async def test_proposal_without_confirmation_ask_withheld(self):
+        # Presents the time but never asks the patient to confirm.
+        reason = await self._verify(
+            "المعاد الجديد الساعة 11.",
+            tool_calls_made=self._reschedule_proposal_calls(),
+        )
+        self.assertEqual(reason, "proposal_not_presented")
+
+    async def test_draft_word_withheld(self):
+        # Presents the time, but talks about a "draft" to the patient.
+        reason = await self._verify(
+            "جهزت لك مسودة: المعاد الجديد الساعة 11 — تحب أكّده؟",
+            tool_calls_made=self._reschedule_proposal_calls(),
+        )
+        self.assertEqual(reason, "draft_word")
+
+    async def test_greeting_without_proposal_passes(self):
+        # No proposal was made, so the proposal check does not apply.
+        self.assertIsNone(
+            await self._verify("هلا والله، أنا نور من استقبال العيادة.")
+        )
+
 
 class TestHandoverPacket(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
