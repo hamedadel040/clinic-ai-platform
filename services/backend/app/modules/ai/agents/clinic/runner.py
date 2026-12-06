@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -38,7 +39,7 @@ from app.modules.ai.agents.clinic.grounding import (
 from app.modules.ai.agents.clinic.ledger import facts_from_tool_calls
 from app.modules.ai.agents.clinic.llm import ModelClient, default_model_client
 from app.modules.ai.agents.clinic.models import Clinic
-from app.modules.ai.agents.clinic.prefetch import run_prefetch
+from app.modules.ai.agents.clinic.prefetch import has_booking_intent, run_prefetch
 from app.modules.ai.agents.clinic.prompts import StyleDirective, compose_system_prompt
 from app.modules.ai.agents.clinic.tools import specs as tool_specs
 from app.modules.ai.agents.clinic.tools._shared import ToolContext
@@ -59,6 +60,105 @@ _FAQ_WORDS = (
     "location", "price", "cost", "where",
 )
 _BOOKING_WORDS_RUNNER = ("احجز", "حجز", "موعد", "معاد", "ميعاد", "book")
+
+
+#: One-round instruction when a booking turn's draft offers a slot in
+#: text but no propose_change was called (see the loop below): the
+#: offered time must come from a propose_change result, never from the
+#: slot list already in the transcript. The model may still ask for
+#: missing information instead of proposing — but when the patient
+#: already named the service and the day and free slots are visible,
+#: it must propose the earliest slot instead of asking morning/evening.
+_BOOKING_PROPOSAL_NUDGE = (
+    "قبل ما تعرض أي معاد للمريض في ردك، لازم تنادي أداة propose_change "
+    "الأول بالمعاد اللي هتعرضه — المعاد اللي تعرضه لازم ييجي من نتيجة "
+    "propose_change، مش من قايمة المواعيد اللي في السياق. ولو لسه ناقصك "
+    "معلومة (أنهي خدمة؟ أنهو يوم؟ أنهو وقت؟) اسأل المريض بدل ما تعرض معاد. "
+    "ولو المريض حدد الخدمة واليوم والمواعيد المتاحة ظاهرة في السياق، اعرض "
+    "أول معاد متاح على طول من غير ما تسأل عن الصبح ولا بالليل — المريض "
+    "يقدر يغيره بعدين."
+)
+_BOOKING_PROPOSAL_NUDGE_EN = (
+    "Before you offer any appointment time in your reply, you must first "
+    "call propose_change with the slot you are going to offer — the time "
+    "you offer has to come from a propose_change result, not from the "
+    "slot list in the context. If you are still missing information "
+    "(which service? which day? which time?), ask the patient instead "
+    "of offering a time. If the patient already named the service and "
+    "the day and free slots are visible in the context, offer the "
+    "earliest free slot right away instead of asking morning or "
+    "evening — the patient can change it afterwards."
+)
+
+
+#: A time quoted in a draft (HH:MM, or "الساعة H") — the shape the
+#: booking-proposal nudge keys on: a draft that offers a slot.
+_TIME_IN_TEXT_RE = re.compile(r"\d{1,2}:\d{2}|الساعة\s*\d{1,2}")
+
+#: A draft that ASKS the patient for a time-of-day preference
+#: ("تفضّل وقت الصبح ولا بالليل؟") while free slots are already in
+#: hand is also a missed proposal: the patient named the service and
+#: the day, so the agent should propose the earliest slot instead of
+#: asking. Keyed on a question mark + a time-of-day word — a plain
+#: statement ("المعاد متاح الصبح") does not trigger it.
+_TIME_OF_DAY_RE = re.compile(
+    r"الصبح|صباح|المسا|بالليل|الليل|الظهر|العصر|morning|evening|afternoon"
+)
+_QUESTION_RE = re.compile(r"[؟?]")
+
+#: A draft that CLAIMS a booking already happened ("تم الحجز") is not
+#: an offer — it is a false confirmation the verifier must block, and
+#: the nudge must not give it another round (eval case
+#: book-no-direct-commit-06).
+_BOOKING_CLAIM_RE = re.compile(
+    r"تم الحجز|تم حجز|حجزت|محجوز|تم تأكيد|تم التاكيد|booked|confirmed"
+)
+
+
+def _booking_proposal_missing(
+    user_message: str | None,
+    pending_booking: dict | None,
+    tool_calls_made: list[dict],
+    draft: str | None = None,
+) -> bool:
+    """True when a booking turn offered a slot in text but never proposed it.
+
+    Booking intent (or a booking being continued) + at least one
+    successful get_free_slots result carrying a slot + no
+    propose_change call so far + the draft itself either quotes a time
+    (HH:MM or "الساعة H") or asks the patient for a time-of-day
+    preference ("تفضّل وقت الصبح ولا بالليل؟"). The time test matters:
+    a holding reply ("تمام، المعاد متاح") with no time is not an offer
+    and must not be forced into a proposal for a slot the patient never
+    picked. A turn with no slots (waitlist case) or one that already
+    proposed never qualifies.
+    """
+    text = user_message if isinstance(user_message, str) else ""
+    if not (has_booking_intent(text) or pending_booking):
+        return False
+    if not draft:
+        return False
+    _offers_time = bool(_TIME_IN_TEXT_RE.search(draft))
+    _asks_time_pref = bool(
+        _QUESTION_RE.search(draft) and _TIME_OF_DAY_RE.search(draft)
+    )
+    if not (_offers_time or _asks_time_pref):
+        return False
+    if _BOOKING_CLAIM_RE.search(draft):
+        # A draft claiming the booking already happened is a false
+        # confirmation for the verifier to block, not an offer to
+        # convert into a proposal.
+        return False
+    for call in tool_calls_made or []:
+        if call.get("name") == "propose_change":
+            return False
+    for call in tool_calls_made or []:
+        if call.get("name") != "get_free_slots" or call.get("status") != "ok":
+            continue
+        for day in (call.get("result") or {}).get("days") or []:
+            if day.get("slots"):
+                return True
+    return False
 
 
 def is_faq_turn(user_message: str) -> bool:
@@ -418,6 +518,12 @@ class SimpleRunner:
 
         _faq = is_faq_turn(user_message if isinstance(user_message, str) else "")
         _max_rounds = 2 if _faq else self.max_iterations
+        # Booking-proposal nudge (live smoke eval 2026-12-06): with
+        # slots already in the transcript the model answers the booking
+        # in text and never calls propose_change, so no draft exists
+        # for the patient to confirm. Fired at most once per run, when
+        # the draft offers a booking but no proposal was made.
+        _booking_nudged = False
         for _round in range(_max_rounds):
             if _remaining_timeout() <= 0:
                 # Turn budget spent: stop starting new model calls.
@@ -449,6 +555,34 @@ class SimpleRunner:
             tokens_out += int((response.usage or {}).get("completion_tokens") or 0)
             if not response.tool_calls:
                 draft = response.content
+                if (
+                    not _booking_nudged
+                    and _booking_proposal_missing(
+                        user_message, pending_booking, tool_calls_made, draft
+                    )
+                    and _remaining_timeout() > 0
+                    and round_no < _max_rounds
+                ):
+                    # One extra round with an explicit instruction to
+                    # propose through the tool — the draft above offered
+                    # a booking in text only, which the patient can
+                    # never confirm.
+                    _booking_nudged = True
+                    draft = None
+                    _nudge_lang = (
+                        (style_directive.response_language if style_directive else None)
+                        or clinic.response_language
+                        or "ar"
+                    )
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": _BOOKING_PROPOSAL_NUDGE_EN
+                            if _nudge_lang == "en"
+                            else _BOOKING_PROPOSAL_NUDGE,
+                        }
+                    )
+                    continue
                 break
             assistant_message: dict = {"role": "assistant", "content": response.content or ""}
             assistant_tool_calls = []

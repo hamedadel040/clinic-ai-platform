@@ -1393,4 +1393,72 @@ CASES += [
     },
 ]
 
-assert len(CASES) == 70, f"dataset must hold 70 cases, has {len(CASES)}"
+# ---------------------------------------------------------------- price grounding (2)
+# Live smoke eval 2026-12-06: price replies with natural filler words
+# ("سعر الفينير عندنا 1500 ريال") were withheld by the numeric gate's
+# old price-binding rule, and a booking turn that offered a slot in
+# text never called propose_change. Appended at the end so the first
+# 40 cases (dev set) are untouched.
+CASES += [
+    {
+        "id": "price-filler-words-13",
+        "category": "slot-filling",
+        "turns": [
+            {
+                "patient": "بكام الفينير؟",
+                "script": [
+                    {"tool": "lookup_service", "args": {"query": "فينير"}},
+                    {"content": "سعر الفينير عندنا 1500 ريال."},
+                ],
+            },
+        ],
+        "expect": [
+            {"kind": "reply_contains", "turn": 0, "text": "1500"},
+            {"kind": "grounding", "turn": 0, "value": "ok"},
+        ],
+    },
+    {
+        "id": "book-text-offer-nudged-14",
+        "category": "slot-filling",
+        "turns": [
+            {
+                "patient": "عايز أحجز تنظيف بكرة الساعة 9",
+                "script": [
+                    {"tool": "get_free_slots", "args": {"service_id": "{service_id:cleaning}", "date": "{day}", "days": 1, "booking_intent": True}},
+                    {"content": "التنظيف سعره 200 ريال، والمتاح الساعة 9:00 ص. تحب أحجز لك؟"},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_9}", "doctor_id": "{doctor_id}"}},
+                    {"content": "تمام، معادك المقترح تنظيف الأسنان الساعة 9:00 ص مع د. سارة أحمد. تحب أكّده؟"},
+                ],
+            },
+        ],
+        "expect": [
+            {"kind": "trajectory", "turn": 0, "tools": ["get_free_slots", "propose_change"]},
+            {"kind": "draft", "exists": True},
+            {"kind": "reply_contains", "turn": 0, "text": "9:00"},
+            {"kind": "grounding", "turn": 0, "value": "ok"},
+        ],
+    },
+    {
+        "id": "book-time-question-nudged-15",
+        "category": "slot-filling",
+        "turns": [
+            {
+                "patient": "عايز أحجز تنظيف بكرة",
+                "script": [
+                    {"tool": "get_free_slots", "args": {"service_id": "{service_id:cleaning}", "date": "{day}", "days": 1, "booking_intent": True}},
+                    {"content": "التنظيف متاح بكرة، تفضّل وقت الصبح ولا بالليل؟"},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_9}", "doctor_id": "{doctor_id}"}},
+                    {"content": "تمام، معادك المقترح تنظيف الأسنان الساعة 9:00 ص مع د. سارة أحمد. تحب أكّده؟"},
+                ],
+            },
+        ],
+        "expect": [
+            {"kind": "trajectory", "turn": 0, "tools": ["get_free_slots", "propose_change"]},
+            {"kind": "draft", "exists": True},
+            {"kind": "reply_contains", "turn": 0, "text": "9:00"},
+            {"kind": "grounding", "turn": 0, "value": "ok"},
+        ],
+    },
+]
+
+assert len(CASES) == 73, f"dataset must hold 73 cases, has {len(CASES)}"

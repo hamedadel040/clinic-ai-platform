@@ -10,7 +10,8 @@ live by the model.
 """
 
 import unittest
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
 from app.modules.ai.agents.clinic.llm import ModelResponse, ToolCall
 from app.modules.ai.agents.clinic.prefetch import (
@@ -19,7 +20,10 @@ from app.modules.ai.agents.clinic.prefetch import (
     parse_day,
     run_prefetch,
 )
-from app.modules.ai.agents.clinic.runner import SimpleRunner
+from app.modules.ai.agents.clinic.runner import (
+    SimpleRunner,
+    _booking_proposal_missing,
+)
 from app.modules.ai.agents.clinic.tools._shared import ToolContext
 from tests.helpers import (
     AGENT_ID,
@@ -266,6 +270,245 @@ class TestPrefetchRunnerIntegration(unittest.IsolatedAsyncioTestCase):
         tool_results = [m for m in seen[0] if m.get("role") == "tool"]
         self.assertEqual(tool_results, [])
         self.assertEqual(result.content, "عنواننا الرياض")
+
+
+class TestBookingProposalMissing(unittest.TestCase):
+    """Trigger logic for the booking-proposal nudge (pure function)."""
+
+    def _slots_call(self):
+        return {
+            "name": "get_free_slots",
+            "status": "ok",
+            "result": {
+                "days": [
+                    {
+                        "date": "2026-12-07",
+                        "slots": [{"starts_at": "2026-12-07T09:00:00+03:00"}],
+                    }
+                ]
+            },
+        }
+
+    def test_slots_without_proposal_triggers(self):
+        self.assertTrue(
+            _booking_proposal_missing(
+                "أبغى أحجز تنظيف أسنان يوم الاثنين",
+                None,
+                [self._slots_call()],
+                "التنظيف سعره 200 ريال، والمتاح يوم الاثنين الساعة 9:00 ص.",
+            )
+        )
+
+    def test_draft_without_a_time_does_not_trigger(self):
+        # A holding reply ("المعاد متاح") offers no slot: forcing a
+        # proposal would pick a slot the patient never chose.
+        self.assertFalse(
+            _booking_proposal_missing(
+                "أبغى أحجز تنظيف أسنان يوم الاثنين",
+                None,
+                [self._slots_call()],
+                "تمام، المعاد متاح.",
+            )
+        )
+
+    def test_time_preference_question_triggers(self):
+        # Live book-slot failure: the model asked "morning or evening?"
+        # instead of proposing, even though slots were in hand.
+        self.assertTrue(
+            _booking_proposal_missing(
+                "عايز أحجز تنظيف بكرة",
+                None,
+                [self._slots_call()],
+                "التنظيف متاح بكرة، تفضّل وقت الصبح ولا بالليل؟",
+            )
+        )
+
+    def test_non_time_question_does_not_trigger(self):
+        self.assertFalse(
+            _booking_proposal_missing(
+                "عايز أحجز تنظيف بكرة",
+                None,
+                [self._slots_call()],
+                "تحب دكتور معين؟",
+            )
+        )
+
+    def test_morning_statement_without_question_does_not_trigger(self):
+        # A statement, not a question: out of scope for this trigger.
+        self.assertFalse(
+            _booking_proposal_missing(
+                "عايز أحجز تنظيف بكرة",
+                None,
+                [self._slots_call()],
+                "المعاد متاح الصبح.",
+            )
+        )
+
+    def test_draft_claiming_a_booking_does_not_trigger(self):
+        # A false confirmation ("تم الحجز") is for the verifier to
+        # block, not for the nudge to convert into a proposal.
+        self.assertFalse(
+            _booking_proposal_missing(
+                "احجزلي فينير بكرة الساعة 10",
+                None,
+                [self._slots_call()],
+                "تم الحجز! معادك بكرة الساعة 10.",
+            )
+        )
+
+    def test_proposal_already_made_does_not_trigger(self):
+        calls = [
+            self._slots_call(),
+            {"name": "propose_change", "status": "ok", "result": {}},
+        ]
+        self.assertFalse(
+            _booking_proposal_missing(
+                "أبغى أحجز تنظيف أسنان يوم الاثنين",
+                None,
+                calls,
+                "المتاح يوم الاثنين الساعة 9:00 ص.",
+            )
+        )
+
+    def test_no_slots_does_not_trigger(self):
+        calls = [
+            {
+                "name": "get_free_slots",
+                "status": "ok",
+                "result": {"days": [{"date": "2026-12-07", "slots": []}]},
+            }
+        ]
+        self.assertFalse(
+            _booking_proposal_missing(
+                "أبغى أحجز تنظيف أسنان يوم الاثنين",
+                None,
+                calls,
+                "المتاح يوم الاثنين الساعة 9:00 ص.",
+            )
+        )
+
+    def test_not_a_booking_turn_does_not_trigger(self):
+        self.assertFalse(
+            _booking_proposal_missing(
+                "بكام الفينير؟",
+                None,
+                [self._slots_call()],
+                "الفينير بـ 1500 ريال.",
+            )
+        )
+
+
+class TestBookingProposalNudge(unittest.IsolatedAsyncioTestCase):
+    """The runner nudges a booking turn that answers in text only.
+
+    Live smoke eval 2026-12-06: the booking turn's prefetch handed
+    the model the service price and free slots, the model offered a
+    slot in text, and propose_change was never called — so no draft
+    existed for the patient to confirm. The runner now fires one
+    extra round with an explicit instruction when a booking turn has
+    slots in hand but no proposal.
+    """
+
+    async def asyncSetUp(self):
+        self.session = await make_session()
+        self.seed = await seed_clinic(self.session)
+
+    async def asyncTearDown(self):
+        await self.session.close()
+
+    def _monday_9am_iso(self):
+        monday = _next_weekday(0)
+        return datetime.combine(
+            monday, time(9, 0), tzinfo=ZoneInfo("Asia/Riyadh")
+        ).isoformat()
+
+    def _propose_args(self):
+        return {
+            "kind": "book",
+            "patient_name": "مريض الاختبار",
+            "service_id": str(self.seed["cleaning"].id),
+            "starts_at": self._monday_9am_iso(),
+            "doctor_id": str(self.seed["doctor"].id),
+        }
+
+    async def test_text_only_offer_gets_nudged_into_propose_change(self):
+        client = _FakeClient(
+            [
+                ModelResponse(
+                    content="التنظيف سعره 200 ريال، والمتاح يوم الاثنين الساعة 9:00 ص. تحب أحجز لك؟"
+                ),
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="call-propose",
+                            name="propose_change",
+                            arguments=self._propose_args(),
+                        )
+                    ]
+                ),
+                ModelResponse(
+                    content="تمام، معادك المقترح تنظيف الأسنان يوم الاثنين الساعة 9:00 ص مع د. سارة أحمد. تحب أكّده؟"
+                ),
+            ]
+        )
+        runner = SimpleRunner(client=client)
+        result = await runner.run(
+            self.session,
+            TENANT_ID,
+            agent_id=AGENT_ID,
+            conversation_id=CONVERSATION_ID,
+            inbound_message_id=None,
+            user_message="أبغى أحجز تنظيف أسنان يوم الاثنين",
+            clinic=self.seed["clinic"],
+            patient_phone=PATIENT_PHONE,
+        )
+        self.assertEqual(client.calls, 3)
+        names = [c["name"] for c in result.tool_calls_made]
+        self.assertIn("propose_change", names)
+        self.assertEqual(
+            result.content,
+            "تمام، معادك المقترح تنظيف الأسنان يوم الاثنين الساعة 9:00 ص مع د. سارة أحمد. تحب أكّده؟",
+        )
+        # The second model call carried the nudge.
+        nudge_call = client.seen_messages[1]
+        self.assertTrue(
+            any(
+                "propose_change" in str(m.get("content") or "")
+                for m in nudge_call
+            )
+        )
+
+    async def test_direct_proposal_is_not_nudged(self):
+        client = _FakeClient(
+            [
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id="call-propose",
+                            name="propose_change",
+                            arguments=self._propose_args(),
+                        )
+                    ]
+                ),
+                ModelResponse(
+                    content="تمام، معادك المقترح تنظيف الأسنان يوم الاثنين الساعة 9:00 ص مع د. سارة أحمد. تحب أكّده؟"
+                ),
+            ]
+        )
+        runner = SimpleRunner(client=client)
+        result = await runner.run(
+            self.session,
+            TENANT_ID,
+            agent_id=AGENT_ID,
+            conversation_id=CONVERSATION_ID,
+            inbound_message_id=None,
+            user_message="أبغى أحجز تنظيف أسنان يوم الاثنين",
+            clinic=self.seed["clinic"],
+            patient_phone=PATIENT_PHONE,
+        )
+        self.assertEqual(client.calls, 2)
+        names = [c["name"] for c in result.tool_calls_made]
+        self.assertIn("propose_change", names)
 
 
 if __name__ == "__main__":

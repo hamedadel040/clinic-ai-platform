@@ -268,9 +268,18 @@ def check_bound_grounding(
         _strip_clitic,
     )
 
+    # The model bolds names in replies ("**تنظيف الأسنان**") — markdown
+    # and punctuation clinging to a word must not stop it matching the
+    # looked-up service name (live re-eval 2026-12-06: the book-slot
+    # reply proposed correctly but was withheld because "**تنظيف" did
+    # not match "تنظيف"). Strip those characters before stemming, in
+    # both the service-name words and the reply-span words below.
+    _TOKEN_NOISE_RE = re.compile(r"[*_`#،,.!؟?;:()\[\]{}<>\"'«»\-–—/\\|]")
+
     def _words(text):
         out = set()
         for raw in _fold(text or "").split():
+            raw = _TOKEN_NOISE_RE.sub("", raw)
             stem = _strip_clitic(raw)
             if stem.startswith("ال") and len(stem) > 3:
                 stem = stem[2:]
@@ -278,18 +287,24 @@ def check_bound_grounding(
                 out.add(stem)
         return out
 
-    reply_words = _words(reply)
-    named_services = []
-    for g in groups:
-        for name in g["service_names"]:
-            if name and (_words(name) & reply_words):
-                named_services.append(name)
-    # Price binding: for a price numeral, the content words just before
-    # it name the service being priced. A group qualifies only when
-    # those words are (a subset of) its service name — so "الفينير بـ
-    # 500" cannot be grounded by a cleaning result that happens to
-    # contain 500. Generic price words ("السعر", "price") bind to no
-    # service and fall back to any fact, as before.
+    # Price binding: for a price numeral, the service the reply
+    # attributes it to is the service NAMED NEAREST to the numeral
+    # (latest service word before it) — and the numeral must match
+    # THAT service's facts. The old rule demanded EVERY word in a
+    # 3-word window be a service word, so natural phrasing
+    # ("سعر الفينير عندنا 1500 ريال", "التنظيف بياخد 30 دقيقة
+    # وسعره 200") was withheld even
+    # though the price came straight from the looked-up service (live
+    # smoke eval 2026-12-06: 1500/200 withheld, lookup_service had
+    # returned the exact price). Filler words are ignored; what
+    # matters is WHICH service the price is attributed to. A price
+    # attributed to the wrong service ("الفينير بـ 500" when 500 is
+    # cleaning's price) is still blocked, because the numeral must
+    # match the NAMED service's facts — and a price attributed to a
+    # service that was never looked up at all is still blocked too,
+    # because the numeral must match a fact of a service the reply
+    # actually names among the looked-up ones. Only a bare/generic
+    # price ("سعره 200 ريال") falls back to the flat check, as before.
     _GENERIC_PRICE_WORDS = {
         "سعر", "سعره", "سعرها", "تكلفه", "تكلفة", "cost", "price",
         "خدمه", "خدمة", "service", "جلسه", "جلسة", "session",
@@ -299,41 +314,72 @@ def check_bound_grounding(
         if not _is_price_context(reply, match.start(), match.end()):
             continue
         before = reply[: match.start()]
-        _ordered: list[str] = []
-        for _raw in _fold(before).split():
+        # The span is the whole text before the numeral (not
+        # sentence-bounded): a price in a later sentence still refers
+        # to the service under discussion, and latest-position wins,
+        # so a service named in the price's own sentence always beats
+        # an earlier one.
+        span = before
+        # Ordered content stems of the span, same normalisation as
+        # _words(); pure numerals are not service words.
+        _span_words: list[str] = []
+        for _raw in _fold(span).split():
+            _raw = _TOKEN_NOISE_RE.sub("", _raw)
             _stem = _strip_clitic(_raw)
             if _stem.startswith("ال") and len(_stem) > 3:
                 _stem = _stem[2:]
-            if len(_stem) >= 3 and _stem not in _ordered:
-                _ordered.append(_stem)
-        clause_words = _ordered[-3:]
-        content_words = [w for w in clause_words if w not in _GENERIC_PRICE_WORDS]
-        if not content_words:
-            continue
-        qualifying = []
+            if len(_stem) >= 3 and not _stem.isdigit():
+                _span_words.append(_stem)
+        # Nearest named service: the group whose service words occur
+        # latest in the span (ties share the position).
+        _nearest: list[tuple[dict, str]] = []
+        _best_pos = -1
         for g in groups:
             group_words = set()
             for name in g["service_names"]:
                 group_words |= _words(name)
             if not group_words:
                 continue
-            if set(content_words) <= group_words or (
-                set(content_words) & group_words
-                and all(w in group_words for w in content_words)
-            ):
-                qualifying.append(g)
-        if not qualifying:
-            return (
-                f"price numeral {numeral} not bound to any looked-up "
-                f"service (reply names {content_words})"
+            _pos = max(
+                (i for i, w in enumerate(_span_words) if w in group_words),
+                default=-1,
             )
+            if _pos < 0:
+                continue
+            _name = g["service_names"][0] if g["service_names"] else ""
+            if _pos > _best_pos:
+                _best_pos = _pos
+                _nearest = [(g, _name)]
+            elif _pos == _best_pos:
+                _nearest.append((g, _name))
+        if not _nearest:
+            # No looked-up service is named before this price. If the
+            # text still names SOMETHING specific (a service word we
+            # never looked up — "الفينير بـ 200" when only cleaning
+            # was looked up), the price is unattributed and must fail:
+            # the flat check alone would pass it, because the numeral
+            # happens to appear in another service's facts. Only a
+            # bare/generic price ("سعره 200 ريال") falls back to the
+            # flat check, as before.
+            _content = [
+                w for w in _span_words if w not in _GENERIC_PRICE_WORDS
+            ]
+            if _content:
+                return (
+                    f"price numeral {numeral} not bound to any looked-up "
+                    f"service (reply names {_content})"
+                )
+            continue
         ok = any(
             _numeral_matches_fact(numeral, fact)
-            for g in qualifying
+            for g, _name in _nearest
             for fact in g["facts"]
         )
         if not ok:
-            return f"price numeral {numeral} not bound to service {named_services[0] if named_services else content_words[0]!r}"
+            return (
+                f"price numeral {numeral} not bound to service "
+                f"{_nearest[0][1]!r}"
+            )
     # --- weekday consistency ---
     weekdays = _weekday_words_in(reply)
     if weekdays:
