@@ -139,7 +139,13 @@ async def seed_clinic(session: AsyncSession, *, tenant_id: uuid.UUID = TENANT_ID
 
 
 def next_weekday_at(hour: int = 10, minute: int = 0) -> datetime:
-    """A future datetime on a working day (Mon-Sat) in Asia/Riyadh."""
+    """A future datetime on a working day (Mon-Sat) in Asia/Riyadh.
+
+    Always at least 24h out: "tomorrow 10:00" is under 24h away once
+    the suite runs after 10:00 Riyadh (07:00 UTC), and then
+    reminder_24h is never scheduled (correct production behaviour) —
+    so tests asserting a 24h reminder would fail half the day.
+    """
     from zoneinfo import ZoneInfo
 
     tz = ZoneInfo("Asia/Riyadh")
@@ -147,4 +153,9 @@ def next_weekday_at(hour: int = 10, minute: int = 0) -> datetime:
     day = now + timedelta(days=1)
     while day.weekday() == 6:  # Friday is closed in the seed data
         day += timedelta(days=1)
-    return day.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    candidate = day.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    while candidate - now < timedelta(hours=24):
+        candidate += timedelta(days=1)
+        while candidate.weekday() == 6:  # Friday is closed in the seed data
+            candidate += timedelta(days=1)
+    return candidate
