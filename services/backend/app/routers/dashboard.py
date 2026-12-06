@@ -3694,7 +3694,10 @@ async def run_due_jobs_for_clinic(
         reminders_enabled,
         sweep_no_shows,
     )
-    from app.modules.ai.agents.clinic.tools._shared import as_utc_aware
+    from app.modules.ai.agents.clinic.tools._shared import (
+        as_utc_aware,
+        format_datetime_label,
+    )
 
     now = datetime.now(UTC)
     # P2-5: mark passed confirmed appointments no_show first, so the
@@ -3773,7 +3776,7 @@ async def run_due_jobs_for_clinic(
                     session, clinic, job,
                     f"فاضي عندنا ميعاد {starts[11:16] if len(starts) > 11 else starts} — تحب نحجزه لك؟",
                     template_name="waitlist_offer",
-                    template_vars={"time": starts[11:16] if len(starts) > 11 else starts},
+                    template_vars={"body_params": [starts[11:16] if len(starts) > 11 else starts]},
                 )
                 entry.status = "offered"
                 job.status = "done"
@@ -3791,6 +3794,17 @@ async def run_due_jobs_for_clinic(
                 job.last_error = "appointment_cancelled"
                 skipped += 1
                 continue
+            # The appointment's spoken date+time label, in the order the
+            # Meta templates declare it: booking_confirmation {{4}},
+            # no_show_followup {{3}}, appointment_reminder {{4}}.
+            # (Same rule as jobs._label: a missing start falls back to
+            # the patient's preferred time.)
+            label_starts = as_utc_aware(appt.starts_at)
+            label = (
+                format_datetime_label(label_starts)
+                if label_starts is not None
+                else (appt.preferred_time or "")
+            )
             if job.kind in ("booking_confirmation", "reminder_24h", "reminder_2h"):
                 # Late-delivery guard (P0-4): reminders/confirmations are
                 # only for appointments that are still confirmed, and
@@ -3822,16 +3836,24 @@ async def run_due_jobs_for_clinic(
                 continue
             if job.kind == "booking_confirmation":
                 # P1-11: language-aware text, reminder promise only
-                # when reminders are actually on (P1-10); approved
-                # Meta template name passed for the outside-window send.
+                # when reminders are actually on (P1-10). The approved
+                # Meta template name AND its body variables are passed
+                # so the outside-window send carries the parameters
+                # Meta requires ({{1}} clinic, {{2}} service,
+                # {{3}} doctor, {{4}} date+time label), in order.
                 body = build_booking_confirmation(
                     appt, clinic.name,
                     language=clinic.response_language or "ar",
                     reminders_on=reminders_enabled(clinic),
                 )
-                # In-window free text (no template): the patient
-                # booked over WhatsApp, so the window is open.
-                await _send_job_message(session, clinic, job, body)
+                await _send_job_message(
+                    session, clinic, job, body,
+                    template_name="booking_confirmation",
+                    template_vars={"body_params": [
+                        clinic.name, appt.service_name or "",
+                        appt.doctor_name or "الفريق", label,
+                    ]},
+                )
             elif job.kind in ("reminder_24h", "reminder_2h"):
                 hours = 24 if job.kind == "reminder_24h" else 2
                 body = build_reminder(
@@ -3840,8 +3862,10 @@ async def run_due_jobs_for_clinic(
                 )
                 await _send_job_message(
                     session, clinic, job, body, template_name="appointment_reminder",
-                    template_vars={"clinic": clinic.name, "hours": str(hours),
-                                   "time": (appt.starts_at.isoformat()[11:16] if appt.starts_at else "")},
+                    template_vars={"body_params": [
+                        clinic.name, appt.service_name or "",
+                        appt.doctor_name or "الفريق", label, str(hours),
+                    ]},
                 )
             elif job.kind == "no_show_followup":
                 await _send_job_message(
@@ -3850,6 +3874,10 @@ async def run_due_jobs_for_clinic(
                         appt, clinic.name,
                         language=clinic.response_language or "ar",
                     ),
+                    template_name="no_show_followup",
+                    template_vars={"body_params": [
+                        clinic.name, appt.service_name or "", label,
+                    ]},
                 )
             elif job.kind == "post_visit":
                 await _send_job_message(
@@ -3858,12 +3886,14 @@ async def run_due_jobs_for_clinic(
                         appt, clinic.name,
                         language=clinic.response_language or "ar",
                     ),
+                    template_name="post_visit",
+                    template_vars={"body_params": [clinic.name]},
                 )
             elif job.kind == "review_request":
                 await _send_job_message(
                     session, clinic, job, build_review_request(appt, clinic.name),
                     template_name="review_request",
-                    template_vars={"clinic": clinic.name, "link": clinic.review_link or ""},
+                    template_vars={"body_params": [clinic.name]},
                 )
             elif job.kind == "treatment_followup":
                 await _send_job_message(
@@ -3871,7 +3901,7 @@ async def run_due_jobs_for_clinic(
                     f"نتمنى تكون بخير بعد {appt.service_name or 'زيارتك'}. "
                     "لو محتاج نراجع خطة العلاج مع الدكتور، رد علينا.",
                     template_name="treatment_followup",
-                    template_vars={"service": appt.service_name or "زيارتك"},
+                    template_vars={"body_params": [appt.service_name or "زيارتك"]},
                 )
             job.status = "done"
             job.claimed_at = None

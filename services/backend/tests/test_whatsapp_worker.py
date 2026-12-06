@@ -683,8 +683,10 @@ class WorkerTestCase(unittest.IsolatedAsyncioTestCase):
 
         await self._seed_integration()
         conversation = await self._conversation()
-        # The patient booked over WhatsApp, so the window is open for
-        # the two free-text jobs (confirmation, no-show follow-up).
+        # The patient booked over WhatsApp, so the window is open — and
+        # with the template-vars fix all three jobs now send as
+        # templates (confirmation and no-show follow-up carry their
+        # template name and body variables too).
         await ConversationService.add_message(
             self.session, TENANT_ID, conversation_id=conversation.id,
             direction="inbound", sender_type="customer", body="عايز أحجز",
@@ -748,9 +750,20 @@ class WorkerTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mine["whatsapp"]["sent"], 3)
         self.assertEqual(len(self.fake.requests), 3)
         sent_types = sorted(req["json"]["type"] for req in self.fake.requests)
-        self.assertEqual(sent_types, ["template", "text", "text"])
+        self.assertEqual(sent_types, ["template", "template", "template"])
+        template_names = sorted(
+            req["json"]["template"]["name"]
+            for req in self.fake.requests
+            if req["json"]["type"] == "template"
+        )
+        self.assertEqual(
+            template_names,
+            ["appointment_reminder", "booking_confirmation", "no_show_followup"],
+        )
         template_req = next(
-            req for req in self.fake.requests if req["json"]["type"] == "template"
+            req for req in self.fake.requests
+            if req["json"]["type"] == "template"
+            and req["json"]["template"]["name"] == "appointment_reminder"
         )
         self.assertEqual(template_req["json"]["template"]["name"], "appointment_reminder")
         jobs = (
