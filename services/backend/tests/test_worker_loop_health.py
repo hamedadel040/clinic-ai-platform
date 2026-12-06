@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import os
 import signal
 import sys
@@ -44,6 +45,7 @@ PHONE = "+966500000001"
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = BACKEND_DIR.parent.parent
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "jobs-run.yml"
+WORKER_CONFIG = BACKEND_DIR / "railway-worker.json"
 
 _spec = importlib.util.spec_from_file_location(
     "run_worker_under_test", BACKEND_DIR / "scripts" / "run_worker.py"
@@ -419,6 +421,24 @@ class LoopHealthTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIn("secrets.JOBS_RUN_SECRET", text)
         self.assertIn("workflow_dispatch", text)
         self.assertIn("jobs-cron", text)  # documents the live scheduler
+
+    # -- worker-loop Railway service -----------------------------------
+
+    def test_worker_loop_railway_config(self):
+        # The long-running worker-loop service (Railway, same project
+        # as the backend) runs off this config file: root directory
+        # services/backend, config file railway-worker.json. It must
+        # start the loop — not uvicorn — and restart on failure, so a
+        # crashed loop comes back on its own instead of silently
+        # stopping the drain.
+        self.assertTrue(WORKER_CONFIG.is_file(), f"missing {WORKER_CONFIG}")
+        config = json.loads(WORKER_CONFIG.read_text())
+        self.assertEqual(config["build"]["builder"], "NIXPACKS")
+        self.assertEqual(
+            config["deploy"]["startCommand"],
+            "python scripts/run_worker.py --loop",
+        )
+        self.assertEqual(config["deploy"]["restartPolicyType"], "ON_FAILURE")
 
 
 if __name__ == "__main__":

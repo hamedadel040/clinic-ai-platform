@@ -49,6 +49,34 @@
 # for the agent fan-out and its reply. See `GET /api/jobs/health`
 # (API-CONTRACT.md §Jobs health) for monitoring the drain.
 #
+# ## Option D: long-running worker-loop Railway service (live)
+#
+# The loop above, deployed as its own service in the same Railway
+# project as the backend — this is the live low-latency path, not a
+# cron call. Create it once (Railway dashboard or API):
+#
+# - New Service → GitHub repo `hamedadel040/clinic-ai-platform`,
+#   branch `main`, root directory `services/backend`
+# - Config file `railway-worker.json` (checked in next to
+#   `railway.json`) — start command
+#   `python scripts/run_worker.py --loop`, restart ON_FAILURE.
+#   Equivalent manual override: start command
+#   `python scripts/run_worker.py --loop` on the service itself.
+# - Env vars, same values as the backend service (reference them,
+#   do not copy secrets): `DATABASE_URL`, plus the
+#   `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` fallback
+#   for tenants with no connected Integration row. No public domain
+#   needed — the loop talks to the database directly, never HTTP.
+# - No cron schedule on this service: it loops forever (one cycle
+#   every 20 s) until SIGTERM. One replica only.
+#
+# Safe to run alongside the 5-minute jobs-cron and the GitHub
+# standby workflow: the worker claims each row atomically, so a
+# second consumer finds nothing to do. If the loop crashes, Railway
+# restarts it (ON_FAILURE); a crash never loses a queued message —
+# the row stays queued (or 'sending' until its 10-minute claim
+# deadline passes) and the next cycle picks it up.
+#
 # ## What a run returns
 #
 # `{ok, clinics, results: [{clinic_id, total, done, failed, skipped,
