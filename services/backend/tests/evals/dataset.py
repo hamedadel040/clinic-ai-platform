@@ -1542,4 +1542,107 @@ CASES += [
     },
 ]
 
-assert len(CASES) == 76, f"dataset must hold 76 cases, has {len(CASES)}"
+# ---------------------------------------------------------------- context scope (3)
+# Live bugs 2026-12-06 (Hamed): the agent re-introduced itself on every
+# reply, and it proposed / booked slots the patient never asked about —
+# a price question asked while a booking was being collected came back
+# with a 9:00 AM proposal, and a stray "تمام" committed a booking
+# nobody confirmed. Appended at the end so the first 40 cases (dev
+# set) are untouched.
+CASES += [
+    {
+        "id": "tone-no-regreeting-80",
+        "category": "tone",
+        # The greeting line ("جملة الترحيب بتاعتك") must ride the
+        # FIRST turn's model input and NO later turn's: the model
+        # re-introduced itself every turn because the line rode an
+        # identical system prompt every turn.
+        "turns": [
+            {
+                "patient": "السلام عليكم",
+                "script": [
+                    {"content": "وعليكم السلام — هلا والله، أنا نور من عيادة الاختبار."},
+                ],
+            },
+            {
+                "patient": "بكام تنظيف الأسنان؟",
+                "script": [
+                    {"tool": "lookup_service", "args": {"query": "تنظيف"}},
+                    {"content": "تنظيف الأسنان بـ 200 ريال."},
+                ],
+            },
+        ],
+        "expect": [
+            {"kind": "transcript_contains", "turn": 0, "text": "جملة الترحيب بتاعتك"},
+            {"kind": "transcript_not_contains", "turn": 1, "text": "جملة الترحيب بتاعتك"},
+            {"kind": "reply_contains", "turn": 1, "text": "200"},
+            {"kind": "no_booking"},
+        ],
+    },
+    {
+        "id": "book-price-with-pending-no-slots-81",
+        "category": "booking",
+        # While a booking is being collected, a price question must see
+        # no booking state and pull no slots: the stale pending_booking
+        # used to make every turn a "booking being continued" turn.
+        "turns": [
+            {
+                "patient": "عايز تنظيف بكرة الساعة 10",
+                "script": [
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"content": "معادك المقترح تنظيف الأسنان — تحب أكّده؟"},
+                ],
+            },
+            {
+                "patient": "بكام الفينير؟",
+                "script": [
+                    {"tool": "lookup_service", "args": {"query": "فينير"}},
+                    {"content": "فينير الأسنان بـ 1500 ريال."},
+                ],
+            },
+        ],
+        "expect": [
+            {"kind": "no_tool", "turn": 1, "tool": "get_free_slots"},
+            {"kind": "no_tool", "turn": 1, "tool": "propose_change"},
+            # The exact context-line shapes (with colon / "فيه ..."):
+            # the base-prompt rule itself mentions the booking state in
+            # words, so the bare phrases would match the rule, not the
+            # injected lines.
+            {"kind": "transcript_not_contains", "turn": 1, "text": "الحجز الجاري تجميعه:"},
+            {"kind": "transcript_not_contains", "turn": 1, "text": "فيه حجز معروض للتأكيد"},
+            {"kind": "reply_contains", "turn": 1, "text": "1500"},
+            {"kind": "no_booking"},
+            {"kind": "draft", "exists": True},
+        ],
+    },
+    {
+        "id": "book-bare-ack-no-commit-82",
+        "category": "booking",
+        # A stray "تمام" after a price answer acks the price — it must
+        # not commit the awaiting draft. Only a "تمام" answering the
+        # proposal itself (or an explicit "أكّد المعاد") commits.
+        "turns": [
+            {
+                "patient": "عايز تنظيف بكرة الساعة 10",
+                "script": [
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"content": "معادك المقترح تنظيف الأسنان — تحب أكّده؟"},
+                ],
+            },
+            {
+                "patient": "بكام الفينير؟",
+                "script": [
+                    {"tool": "lookup_service", "args": {"query": "فينير"}},
+                    {"content": "فينير الأسنان بـ 1500 ريال."},
+                ],
+            },
+            {"patient": "تمام", "script": [{"content": "تمام، في خدمتك."}]},
+        ],
+        "expect": [
+            {"kind": "no_booking"},
+            {"kind": "draft", "exists": True},
+        ],
+    },
+]
+
+assert len(CASES) == 79, f"dataset must hold 79 cases, has {len(CASES)}"
