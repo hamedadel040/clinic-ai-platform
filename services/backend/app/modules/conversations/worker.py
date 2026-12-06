@@ -72,6 +72,16 @@ from app.modules.conversations.gateway.base import OutboundMessage, ProviderCred
 from app.modules.conversations.gateway.whatsapp import whatsapp_adapter
 from app.modules.conversations.models import Conversation, Message
 from app.modules.customers.models import Customer, CustomerIdentity
+# Side-effect import: registers the `tenants` and `users` tables on
+# Base.metadata. Every TenantMixin model FKs to tenants.id and several
+# conversation models (Conversation, Message, Assignment) FK to users.id;
+# the worker process never imports app/main.py — the only place that
+# registered all models — so without this the first flush in a drain
+# raises NoReferencedTableError ("could not find table 'tenants'") and
+# poisons the session (live bug 2026-12-06: worker-loop crashed every
+# cycle). Importing the module registers both tables; the names are
+# unused here.
+from app.modules.identity.models import Tenant, User  # noqa: F401
 from app.modules.platform.models import WebhookEvent
 
 logger = logging.getLogger(__name__)
