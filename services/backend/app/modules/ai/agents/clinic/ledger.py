@@ -42,6 +42,29 @@ _UUID_RE = re.compile(
 )
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 
+# Keys whose ISO values are metadata timestamps, not appointment/slot
+# dates. A knowledge item's ``updated_at`` is when the row was last
+# edited; treating it as a "tool date" made the weekday gate compare the
+# reply's weekday against the wrong day (live bug 2026-12-06, trace
+# d083f1f9: a Saturday updated_at withheld a Monday appointment's
+# cancel reply). Real date fields (starts_at, ends_at, new_starts_at,
+# date) are NOT in this set and keep counting as tool dates.
+_METADATA_DATE_KEYS = frozenset(
+    {
+        "updated_at",
+        "created_at",
+        "deleted_at",
+        "verified_at",
+        "published_at",
+        "archived_at",
+        "resolved_at",
+        "closed_at",
+        "accepted_at",
+        "effective_from",
+        "effective_to",
+    }
+)
+
 
 def _should_ignore_key(key: str) -> bool:
     k = key.lower()
@@ -136,9 +159,21 @@ def grouped_facts_from_tool_calls(tool_calls_made: list[dict]) -> list[dict]:
                         names_s.add(child.strip())
                     if lk == "doctor_name" and isinstance(child, str) and child.strip():
                         names_d.add(child.strip())
-                    if isinstance(child, str) and _ISO_DATE_RE.match(child.strip()):
+                    # Dates are appointment/slot dates only. A metadata
+                    # timestamp (updated_at, created_at, ...) is not a
+                    # date the reply can be about — see _METADATA_DATE_KEYS.
+                    if (
+                        isinstance(child, str)
+                        and _ISO_DATE_RE.match(child.strip())
+                        and lk not in _METADATA_DATE_KEYS
+                    ):
                         dates.add(child.strip()[:10])
-                    _walk(child)
+                    # Only recurse into containers. A string child was
+                    # already handled above; recursing into it would hit
+                    # the bare-string branch below and re-add it to
+                    # dates without the metadata-key check.
+                    if isinstance(child, (dict, list)):
+                        _walk(child)
             elif isinstance(v, list):
                 for c in v:
                     _walk(c)

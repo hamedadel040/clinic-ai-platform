@@ -92,6 +92,11 @@ async def run_case(session, case: dict) -> list[str]:
     # (Wednesday after 10:00 Riyadh, with Friday skipped), so -2 days
     # could land on a future working day; -3 days is always in the past.
     mapping["slot_past"] = (next_weekday_at(10, 0) - timedelta(days=3)).isoformat()
+    # Arabic weekday name of the slot_10 day (next working day at 10:00).
+    # Replies that name the appointment's weekday use this, so the case
+    # stays correct whatever day the eval runs on.
+    _AR_WEEKDAYS = ["الاثنين", "الثلاثاء", "الاربعاء", "الخميس", "الجمعة", "السبت", "الاحد"]
+    mapping["weekday_ar"] = _AR_WEEKDAYS[next_weekday_at(10, 0).weekday()]
 
     failures: list[str] = []
 

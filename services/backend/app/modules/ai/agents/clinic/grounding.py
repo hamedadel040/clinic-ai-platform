@@ -381,16 +381,33 @@ def check_bound_grounding(
                 f"{_nearest[0][1]!r}"
             )
     # --- weekday consistency ---
+    # A weekday named in the reply must agree with a date the tools
+    # returned. The check is per NAMED weekday, not per tool date: a
+    # result may legitimately carry several dates (slots for the next 3
+    # days), and a reply naming one of them is not wrong for not naming
+    # the others. The old "every tool date must be named" rule withheld
+    # correct replies whenever a result carried another date — e.g. a
+    # metadata updated_at on a different weekday (live bug 2026-12-06,
+    # trace d083f1f9), or a multi-day slot list. The protection is kept:
+    # naming a weekday no tool date has (e.g. Tuesday for a Monday
+    # appointment) still fails. With no tool dates at all the check is
+    # skipped, as before.
     weekdays = _weekday_words_in(reply)
     if weekdays:
         dates = [d for g in groups for d in g["dates"]]
+        date_weekdays: set[int] = set()
         for d in dates:
             try:
-                wd = _date.fromisoformat(d).weekday()
+                date_weekdays.add(_date.fromisoformat(d).weekday())
             except ValueError:
                 continue
-            if wd not in weekdays:
-                return f"weekday mismatch: reply names weekday(s) {sorted(weekdays)} but tool date {d} is weekday {wd}"
+        if date_weekdays:
+            for wd in sorted(weekdays):
+                if wd not in date_weekdays:
+                    return (
+                        f"weekday mismatch: reply names weekday(s) {sorted(weekdays)} "
+                        f"but no tool date is weekday {wd}"
+                    )
     # --- doctor name must come from a tool result ---
     for g in groups:
         pass
