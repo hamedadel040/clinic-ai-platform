@@ -284,10 +284,10 @@ pub fn desktop_update_patient_note(
     let row = apply_local_patient_patch(&conn, &id, &json!({ "notes": notes }))
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "patient not found locally".to_string())?;
-    // NOTE: there is no PATCH /api/patients/{id} on the server yet (see
-    // README "missing server endpoints"). The row is still enqueued so it
-    // syncs the moment the endpoint exists; until then the push marks it
-    // failed with the reason instead of retrying forever.
+    // PATCH /api/patients/{id} exists on the server (desktop-gaps
+    // branch); the row syncs the moment the endpoint is reachable.
+    // Until then the push marks it failed with the reason instead of
+    // retrying forever.
     outbox_enqueue(
         &conn,
         "update_patient",

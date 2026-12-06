@@ -1908,6 +1908,50 @@ async def create_patient(
     return {"id": str(row.id), "phone": row.phone, "name": row.name, "visits": 0}
 
 
+class PatientPatchRequest(BaseModel):
+    phone: str | None = Field(default=None, min_length=3, max_length=31)
+    name: str | None = None
+    notes: str | None = None
+
+
+@router.patch("/patients/{patient_id}")
+async def update_patient(
+    patient_id: str, body: PatientPatchRequest,
+    auth: DashboardAuth = Auth, session: AsyncSession = Depends(_get_session),
+):
+    """Desktop ``update_patient`` outbox replay (and dashboard edits):
+    apply the fields the caller actually sent — ``model_fields_set``
+    keeps an explicit ``null`` (clear the name/notes) distinct from an
+    absent field. A phone change must stay unique inside the tenant
+    (409, same as create). Any tenant member may edit — reception
+    updates notes at the front desk — but never another tenant's row
+    (404, same as ``GET /api/patients/{id}``). The response carries
+    ``updated_at`` so the desktop ``upsert_patient`` can adopt the row
+    and clear its pending flag."""
+    pid = _parse_uuid(patient_id)
+    row = (await session.execute(select(Patient).where(Patient.id == pid))).scalar_one_or_none() if pid else None
+    if row is None or (not auth.is_admin and row.tenant_id != auth.tenant_id):
+        raise HTTPException(status_code=404, detail="patient not found")
+    if "phone" in body.model_fields_set and body.phone is not None and body.phone != row.phone:
+        clash = (await session.execute(
+            select(Patient).where(Patient.tenant_id == row.tenant_id, Patient.phone == body.phone)
+        )).scalar_one_or_none()
+        if clash is not None:
+            raise HTTPException(status_code=409, detail="patient with this phone already exists",
+                                headers={"X-Existing-Id": str(clash.id)})
+    for key in ("phone", "name", "notes"):
+        if key in body.model_fields_set:
+            setattr(row, key, getattr(body, key))
+    await _audit(session, auth, action="patient.updated",
+                 resource_type="patient", resource_id=str(row.id))
+    await session.commit()
+    await session.refresh(row)
+    return {"id": str(row.id), "clinic_id": str(row.clinic_id) if row.clinic_id else None,
+            "phone": row.phone, "name": row.name, "visits": row.visits,
+            "last_visit": _s(row.last_visit), "notes": row.notes,
+            "created_at": _s(row.created_at), "updated_at": _s(row.updated_at)}
+
+
 # ---------------------------------------------------------------------- staff
 
 class StaffAssignRequest(BaseModel):

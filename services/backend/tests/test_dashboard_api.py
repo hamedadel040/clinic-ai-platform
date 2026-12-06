@@ -411,6 +411,52 @@ class TestDashboardApi(unittest.TestCase):
         listed = self.client.get("/api/patients?q=966500000010", headers=self._owner_a)
         self.assertEqual(len(listed.json()["patients"]), 1)
 
+    def test_patch_patient(self):
+        # Desktop outbox replay: an offline note edit pushes as
+        # PATCH /api/patients/{id} with just {"notes": ...}.
+        created = self.client.post("/api/patients", headers=self._owner_a,
+                                   json={"phone": "+966500000011", "name": "نورة"})
+        self.assertEqual(created.status_code, 201, created.text)
+        pid = created.json()["id"]
+        patched = self.client.patch(f"/api/patients/{pid}", headers=self._owner_a,
+                                    json={"notes": "تفضل المواعيد الصباحية"})
+        self.assertEqual(patched.status_code, 200, patched.text)
+        self.assertEqual(patched.json()["notes"], "تفضل المواعيد الصباحية")
+        self.assertEqual(patched.json()["name"], "نورة")
+        self.assertIn("updated_at", patched.json())
+        # Name + phone change; an explicit null clears the notes.
+        patched = self.client.patch(f"/api/patients/{pid}", headers=self._reception_a,
+                                    json={"name": "نورة أحمد", "phone": "+966500000012",
+                                          "notes": None})
+        self.assertEqual(patched.status_code, 200, patched.text)
+        self.assertEqual(patched.json()["name"], "نورة أحمد")
+        self.assertEqual(patched.json()["phone"], "+966500000012")
+        self.assertIsNone(patched.json()["notes"])
+        # Phone colliding with another patient in the same tenant → 409.
+        other = self.client.post("/api/patients", headers=self._owner_a,
+                                 json={"phone": "+966500000013", "name": "سارة"})
+        self.assertEqual(other.status_code, 201, other.text)
+        clash = self.client.patch(f"/api/patients/{pid}", headers=self._owner_a,
+                                  json={"phone": "+966500000013"})
+        self.assertEqual(clash.status_code, 409)
+        self.assertEqual(clash.headers.get("X-Existing-Id"), other.json()["id"])
+        # Same phone on the same row is a no-op, not a clash.
+        same = self.client.patch(f"/api/patients/{pid}", headers=self._owner_a,
+                                 json={"phone": "+966500000012"})
+        self.assertEqual(same.status_code, 200, same.text)
+        # Tenant isolation and unknown ids → 404; no token → 401.
+        self.assertEqual(self.client.patch(f"/api/patients/{pid}",
+                                           headers=self._owner_b,
+                                           json={"notes": "x"}).status_code, 404)
+        self.assertEqual(self.client.patch(f"/api/patients/{uuid.uuid4()}",
+                                           headers=self._owner_a,
+                                           json={"notes": "x"}).status_code, 404)
+        self.assertEqual(self.client.patch(f"/api/patients/{pid}",
+                                           json={"notes": "x"}).status_code, 401)
+        # Phone too short → 422.
+        self.assertEqual(self.client.patch(f"/api/patients/{pid}", headers=self._owner_a,
+                                           json={"phone": "12"}).status_code, 422)
+
     # ------------------------------------------------------------ appointments
     def test_appointments_and_status_role(self):
         starts = (datetime.now(UTC) + timedelta(days=2)).replace(

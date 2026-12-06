@@ -1,24 +1,36 @@
-# Desktop builds: Windows NSIS installer + macOS .dmg.
+# Desktop builds: plain Windows .exe + macOS .dmg.
 #
-# Windows is the first target (Hamed's users are on Windows); macOS second.
-# Tauri cannot cross-compile installers, so each OS builds on its own
-# runner. Linux packaging is NOT built here (it was verified locally on
-# the dev VM with `cargo tauri build`); add a linux job if a .deb is
-# ever wanted from CI.
+# Distribution decision (Hamed, 2026-12-06): drop the paid signing
+# certificates entirely and ship the app as a plain unsigned Windows
+# .exe — no Windows code-signing cert, no Apple Developer ID, no
+# notarization. The Windows job therefore builds with `--no-bundle`
+# and uploads the raw release binary (`clinic-agent-desktop.exe`),
+# not an NSIS installer. An unsigned .exe means Windows SmartScreen
+# warns on first run ("Run anyway") — accepted, known limitation.
+#
+# macOS is still built as an unsigned .dmg (same workflow, macos
+# job). Unsigned + not notarized means Gatekeeper blocks it by
+# default — known limitation, not worked around.
+#
+# Tauri cannot cross-compile: the .exe must be built on Windows, the
+# .dmg on macOS. Linux packaging is NOT built here (it was verified
+# locally on the dev VM with `cargo tauri build`); add a linux job if
+# a .deb is ever wanted from CI.
 #
 # What this does NOT do (deliberately — see apps/desktop/README.md):
-# - No code signing. Windows installers are unsigned (SmartScreen will
-#   warn) and the macOS .app is unsigned + not notarized until Hamed
-#   provides an Apple Developer ID. No keys or secrets are referenced.
+# - No code signing of any kind. No keys or secrets are referenced.
 # - No auto-update publishing. `createUpdaterArtifacts` is off in
-#   tauri.conf.json until a real update-signing keypair exists (with
-#   it on and no TAURI_SIGNING_PRIVATE_KEY, every build fails at the
-#   signing step). The macOS updater-artifacts upload below is kept
-#   with `if-no-files-found: warn` so it starts working the day the
-#   flag is flipped — it uploads nothing today.
+#   tauri.conf.json. The update-signing keypair is free and generated
+#   locally, but there is no update-server host to publish to yet, so
+#   no keypair was generated and the updater stays off; revisit when
+#   a host exists. (The placeholder `updates.clinicagent.example`
+#   endpoint and `REPLACE-ME-...` pubkey in tauri.conf.json are not
+#   real.) The macOS updater-artifacts upload below is kept with
+#   `if-no-files-found: warn` so it starts working the day the flag
+#   is flipped — it uploads nothing today.
 # - No MSI (WiX). WiX needs Windows-only tooling and an upgrade-code
-#   decision; NSIS is the Windows path. See the README "Packaging"
-#   section for how to add MSI later.
+#   decision; NSIS was the previous Windows path and is dropped with
+#   the plain-.exe decision. See the README "Packaging" section.
 name: desktop-build
 
 on:
@@ -37,7 +49,7 @@ on:
 
 jobs:
   windows:
-    name: Windows NSIS installer
+    name: Windows .exe (unsigned)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -52,11 +64,6 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
-      # Tauri's bundler downloads NSIS itself when missing; installing it
-      # explicitly makes the build independent of that download.
-      - name: Install NSIS
-        run: choco install nsis -y
-
       - name: Install dashboard dependencies
         working-directory: apps/dashboard
         run: npm ci
@@ -66,21 +73,23 @@ jobs:
         run: cargo test
 
       # Runs the dashboard build first (beforeBuildCommand in
-      # tauri.conf.json), then the NSIS installer. `--bundles nsis`
-      # keeps WiX/MSI out: WiX is not installed on the runner.
-      - name: Build Windows installer
+      # tauri.conf.json), then compiles the release binary.
+      # `--no-bundle` skips the NSIS installer: the distribution
+      # artifact is the plain unsigned .exe itself
+      # (target/release/clinic-agent-desktop.exe).
+      - name: Build Windows .exe
         working-directory: apps/desktop
-        run: npx --yes @tauri-apps/cli@^2 build --bundles nsis
+        run: npx --yes @tauri-apps/cli@^2 build --no-bundle
 
-      - name: Upload Windows installer
+      - name: Upload Windows .exe
         uses: actions/upload-artifact@v4
         with:
-          name: clinic-agent-windows-nsis
-          path: apps/desktop/src-tauri/target/release/bundle/nsis/
+          name: clinic-agent-windows-exe
+          path: apps/desktop/src-tauri/target/release/clinic-agent-desktop.exe
           if-no-files-found: error
 
   macos:
-    name: macOS .dmg
+    name: macOS .dmg (unsigned)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -104,7 +113,8 @@ jobs:
         run: cargo test
 
       # Runs the dashboard build first (beforeBuildCommand), then the
-      # .dmg. Unsigned + not notarized until signing is set up (README).
+      # .dmg. Unsigned + not notarized (Gatekeeper blocks it by
+      # default — known limitation, see README).
       - name: Build macOS .dmg
         working-directory: apps/desktop
         run: npx --yes @tauri-apps/cli@^2 build --bundles dmg
@@ -118,8 +128,9 @@ jobs:
 
       # Updater archives (.app.tar.gz) for the future update server.
       # Nothing is produced until createUpdaterArtifacts is flipped on
-      # in tauri.conf.json (needs a real signing key first); until
-      # then this step uploads nothing and only warns.
+      # in tauri.conf.json (needs a real signing keypair AND an update
+      # server host first); until then this step uploads nothing and
+      # only warns.
       - name: Upload macOS updater artifacts
         uses: actions/upload-artifact@v4
         with:
