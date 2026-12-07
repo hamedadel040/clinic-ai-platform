@@ -1,16 +1,19 @@
-"""Turn runner — the tool loop with one grounded regeneration.
+"""Turn runner — the tool loop.
 
 A small, explicit replacement for the platform's ``AgentRunner``: the
 turn coordinator (``turn.py``) owns intake/state/grounding, this runner
-owns the model conversation — system prompt, tool loop, and the one
-grounded regen (``CORRECTION_INSTRUCTION``) when its own draft fails
-the grounding check. The coordinator re-checks the final reply anyway;
-a reply that survives the regen does not get a second deterministic
-bounce there.
+owns the model conversation — system prompt and tool loop. The
+coordinator checks the final reply (grounding / numeric gate /
+verifier) and withholds a wrong draft with the fixed safe message
+instead of a second model call: the grounded regeneration that used
+to re-ask the model was deleted 2026-12-07 (regen root-cause fix —
+the six live regen triggers were all fixed at their root, so a
+history-grounded first draft passes and a genuinely wrong draft is
+caught by the coordinator's checks, never silently).
 
-Bounds: ``max_iterations`` tool rounds (default 3), one regen, and the
-caller's per-call timeout. The runner never invents a fact — every
-number the model may quote comes from a tool result it executed.
+Bounds: ``max_iterations`` tool rounds (default 3) and the caller's
+per-call timeout. The runner never invents a fact — every number the
+model may quote comes from a tool result it executed.
 
 The runner also owns the turn's time budget: it stops STARTING new
 model calls once ``timeout_seconds`` of wall clock has passed (the old
@@ -30,12 +33,6 @@ from dataclasses import dataclass, field
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.modules.ai.agents.clinic.grounding import (
-    check_grounding,
-    check_unsourced_numerals,
-    compact_regen_messages,
-)
-from app.modules.ai.agents.clinic.ledger import facts_from_tool_calls
 from app.modules.ai.agents.clinic.llm import ModelClient, default_model_client
 from app.modules.ai.agents.clinic.models import Clinic
 from app.modules.ai.agents.clinic.prefetch import (
@@ -48,13 +45,51 @@ from app.modules.ai.agents.clinic.tools import specs as tool_specs
 from app.modules.ai.agents.clinic.verify import latest_proposal, proposal_presented
 from app.modules.ai.agents.clinic.tools._shared import ToolContext
 from app.modules.ai.agents.clinic.trace import sanitize_transcript
-from app.core.errors import DomainError
 
 logger = logging.getLogger(__name__)
 
 #: Per-call timeout (P1-12): one model call gets at most ~15 s inside
 #: the hard 45 s turn wall — a slow call cannot eat the whole turn.
 PER_CALL_TIMEOUT_SECONDS = 15.0
+
+#: R7 diagnostics (2026-12-07): a rejected draft is stored as a bounded
+#: excerpt in the trace decisions, not the whole draft — a trace row
+#: must stay a readable record, not a dump. The coordinator (turn.py)
+#: records it when it withholds a draft.
+REJECTED_DRAFT_CHARS = 500
+
+#: Reason-string prefixes that carry a single offending value
+#: ("ungrounded numeral: 50" -> "50"). Plain substring matching, no
+#: regex — the agent path is regex-free by decision (see
+#: tests/test_no_regex_runner.py).
+_BLOCKED_VALUE_PREFIXES = (
+    "ungrounded numeral: ",
+    "unsourced numeral: ",
+    "ungrounded doctor name: ",
+)
+
+
+def parse_blocked_value(reason: str | None) -> str | None:
+    """The offending value inside a grounding/gate block reason, or None.
+
+    ``"grounding:ungrounded numeral: 50"`` -> ``"50"``;
+    ``"numeric_gate:price numeral 500 not bound to service 'x'"`` ->
+    ``"500"``; a weekday mismatch or a verifier reason with no single
+    value -> None. The full reason string is always stored alongside
+    (``blocked_reason``), so a None here loses nothing — it only means
+    "no single value to point at".
+    """
+    if not reason:
+        return None
+    for prefix in _BLOCKED_VALUE_PREFIXES:
+        if prefix in reason:
+            value = reason.split(prefix, 1)[1].strip()
+            return value or None
+    if "price numeral " in reason:
+        rest = reason.split("price numeral ", 1)[1]
+        value = rest.split(" ", 1)[0].strip()
+        return value or None
+    return None
 
 #: FAQ words (P1-12): a plain hours/price/location question with no
 #: booking words is answered in a single cheap call, not a 6-round loop.
@@ -80,7 +115,9 @@ _BOOKING_PROPOSAL_NUDGE = (
     "معلومة (أنهي خدمة؟ أنهو يوم؟ أنهو وقت؟) اسأل المريض بدل ما تعرض معاد. "
     "ولو المريض حدد الخدمة واليوم والمواعيد المتاحة ظاهرة في السياق، اعرض "
     "أول معاد متاح على طول من غير ما تسأل عن الصبح ولا بالليل — المريض "
-    "يقدر يغيره بعدين."
+    "يقدر يغيره بعدين. النكز ده للحجز الجديد بس: لو المريض بيسأل عن معاد "
+    "محجوز باسمه، متطبقش الكلام ده — جاوب على سؤاله الأول، ولو حابب اعرض "
+    "حجز جديد اسأله من غير وقت محدد."
 )
 _BOOKING_PROPOSAL_NUDGE_EN = (
     "Before you offer any appointment time in your reply, you must first "
@@ -91,7 +128,10 @@ _BOOKING_PROPOSAL_NUDGE_EN = (
     "of offering a time. If the patient already named the service and "
     "the day and free slots are visible in the context, offer the "
     "earliest free slot right away instead of asking morning or "
-    "evening — the patient can change it afterwards."
+    "evening — the patient can change it afterwards. This is for a NEW "
+    "booking only: if the patient is asking about an appointment under "
+    "their name, do not apply this — answer their question first, and "
+    "if you offer a new booking ask without a specific time."
 )
 
 
@@ -109,6 +149,91 @@ def _proposal_presentation_nudge(label: str, lang: str = "ar") -> str:
     return (
         f"المعاد المقترح من نتيجة propose_change هو: {label} — اعرض المعاد ده على المريض واسأله يأكد. "
         "متردش بتحية أو كلام عام من غير المعاد المقترح، ومتقولش إنك جهزت مسودة — انت بتكلم المريض نفسه مباشرة."
+    )
+
+
+#: One-round instruction that REPLACES the booking-proposal nudge in
+#: an answer-first turn (R3 situation (أ) + R4 split, live trace
+#: 5e5e7b3e): the patient asked about an appointment under their name
+#: and get_my_appointments proved there is none, but the draft offered
+#: a time anyway. The reply must ANSWER first ("no booking under your
+#: number") and may only offer a new booking as a question, without a
+#: specific time and without calling propose_change — the specific
+#: proposal waits for the next turn, once the patient says they want a
+#: new booking. The two nudges never fire together: this one wins over
+#: the proposal nudge, and the presentation nudge is suppressed in
+#: the same turn (see the loop below).
+_ANSWER_FIRST_NUDGE = (
+    "المريض كان بيسأل عن معاد محجوز باسمه، والأدوات أثبتت إنه مفيش معاد "
+    "محجوز باسمه — متعرضش أي وقت في الرد ده ومتناديش propose_change. "
+    "جاوب بس إنه مفيش معاد محجوز باسمه، واسأله لو عايز يحجز معاد جديد "
+    "من غير ما تقترح وقت محدد. الاقتراح المحدد بوقت ييجي في دور تاني "
+    "لو المريض وافق."
+)
+_ANSWER_FIRST_NUDGE_EN = (
+    "The patient was asking about an appointment under their name, and "
+    "the tools proved there is no appointment under their name — do not "
+    "offer any time in this reply and do not call propose_change. Just "
+    "answer that there is no appointment under their name, and ask if "
+    "they would like to book a new one, without proposing a specific "
+    "time. A specific timed proposal comes in a later turn, once the "
+    "patient agrees."
+)
+
+
+#: Words that mark a question about a booking the patient believes
+#: already exists — mirrors turn._asks_about_existing_booking (the
+#: runner cannot import turn: the coordinator imports the runner).
+#: Plain substring match, no regex.
+_EXISTING_BOOKING_WORDS = (
+    "موعدي",
+    "حجزي",
+    "معادي",
+    "مواعيدي",
+    "حجوزاتي",
+    "my appointment",
+    "my booking",
+)
+
+
+def _asks_about_existing_booking(user_message: str | None) -> bool:
+    """True when the patient asks about a booking they believe exists."""
+    folded = (user_message or "").lower()
+    if any(word in folded for word in _EXISTING_BOOKING_WORDS):
+        return True
+    return "أكد" in folded and ("موجود" in folded or "موجودة" in folded)
+
+
+def _no_upcoming_appointments(tool_calls_made: list | None) -> bool:
+    """True when ``get_my_appointments`` proved zero upcoming
+    appointments this turn (``total_upcoming == 0`` and an empty
+    ``upcoming`` list). The record shape is the same one
+    turn._no_booking_found_reply reads — a read-back of a tool fact.
+    """
+    for call in tool_calls_made or []:
+        if call.get("name") != "get_my_appointments":
+            continue
+        outcome = call.get("result") or {}
+        if outcome.get("total_upcoming") == 0 and not outcome.get("upcoming"):
+            return True
+    return False
+
+
+def _answer_first_turn(
+    user_message: str | None, tool_calls_made: list | None
+) -> bool:
+    """True for R3 situation (أ): the patient asked about an existing
+    booking and the tools proved there is none.
+
+    In this turn the reply has ONE job — answer the question ("no
+    booking under your number"). A new booking is a separate step, not
+    the same reply: it may only be offered as a question, without a
+    specific time and without a propose_change call (R4 split). Any
+    nudge that would push a time or a proposal into this reply must be
+    suppressed or redirected, never obeyed.
+    """
+    return _asks_about_existing_booking(user_message) and _no_upcoming_appointments(
+        tool_calls_made
     )
 
 
@@ -253,8 +378,8 @@ def _call_rate_limited(entry: dict) -> bool:
     A per-minute provider rate limit does not clear in seconds: a call
     that burned all 4 attempts on instant 429 rejections (live trace
     5e5e7b3e: 81/84/221/222 ms) proves the provider is throttling this
-    turn, so starting ANOTHER model call against it (a regen, a re-ask,
-    an ack) only burns more budget. A call that 429'd and then
+    turn, so starting ANOTHER model call against it (a re-ask, an ack)
+    only burns more budget. A call that 429'd and then
     succeeded is not exhaustion — it is not counted.
     """
     statuses = entry.get("retry_statuses") or []
@@ -303,12 +428,6 @@ class AgentRunResult:
     # the handover row — the caller only needs to KNOW, not re-record).
     # None when the model never escalated.
     handover_reason: str | None = None
-    # The one grounded regen failed (model error / timeout) — the
-    # returned draft is the round-1 draft, un-regenerated. The
-    # coordinator must know: a draft withheld for grounding after a
-    # failed regen is a model failure, not a pure grounding failure,
-    # and the patient is owed a handover ack, not silence.
-    regen_failed: bool = False
     # A model call this turn exhausted its retries on 429s — the
     # provider is throttling, so the coordinator must NOT spend
     # another model call on a technical ack (it would 429 too); the
@@ -318,9 +437,9 @@ class AgentRunResult:
     # Per-stage timings (seconds, wall clock) — latency instrumentation:
     # ``model_calls`` is one entry per ``client.complete()`` call
     # (round, kind, seconds, attempts, retry_wait_s, tokens), ``tools``
-    # is one entry per tool dispatch (name, seconds), ``regen_s`` /
-    # ``reask_s`` are the grounded-regen and empty-reply re-ask calls,
-    # ``prefetch_s`` is the deterministic pre-fetch before round 1.
+    # is one entry per tool dispatch (name, seconds), ``reask_s`` is
+    # the empty-reply re-ask call, ``prefetch_s`` is the deterministic
+    # pre-fetch before round 1.
     timings: dict = field(default_factory=dict)
     # The model's own reasoning/thinking for this run, verbatim, when
     # the provider returned it separately from the reply (one block per
@@ -637,8 +756,6 @@ class SimpleRunner:
         # Latency instrumentation (see AgentRunResult.timings).
         model_call_timings: list[dict] = []
         tool_call_timings: list[dict] = []
-        regen_s = 0.0
-        regen_failed = False
         reask_s = 0.0
         prefetch_s = 0.0
         round_no = 0
@@ -651,7 +768,6 @@ class SimpleRunner:
                 "model_total_s": round(sum(m["seconds"] for m in model_call_timings), 3),
                 "tools": tool_call_timings,
                 "tools_total_s": round(sum(t["seconds"] for t in tool_call_timings), 3),
-                "regen_s": regen_s,
                 "reask_s": reask_s,
                 "prefetch_s": prefetch_s,
                 "faq_routed": _faq,
@@ -664,6 +780,15 @@ class SimpleRunner:
         # booking-shaped call could double-apply a side effect — serve
         # the cached outcome instead.
         tool_cache: dict[str, dict] = {}
+
+        # Language of the model-visible tool results (R2): the joined
+        # price display ("200 ريال" vs "200 SAR") speaks the patient's
+        # language, like the rest of the turn.
+        _result_lang = (
+            (style_directive.response_language if style_directive else None)
+            or clinic.response_language
+            or "ar"
+        )
 
         # Deterministic pre-fetch (see prefetch.py): the lookups this
         # turn would need anyway — service search, and free slots for a
@@ -741,7 +866,7 @@ class SimpleRunner:
                     {
                         "role": "tool",
                         "tool_call_id": _call_id,
-                        "content": _tool_result_text(_outcome),
+                        "content": _tool_result_text(_outcome, _result_lang),
                     }
                 )
             messages.append(
@@ -803,7 +928,14 @@ class SimpleRunner:
                     # One extra round with an explicit instruction to
                     # propose through the tool — the draft above offered
                     # a booking in text only, which the patient can
-                    # never confirm.
+                    # never confirm. EXCEPT in an answer-first turn
+                    # (R3 (أ) + R4, live trace 5e5e7b3e): the patient
+                    # asked about an appointment under their name and
+                    # the tools proved there is none, so the draft's
+                    # offered time is for a booking that does not
+                    # exist — redirect to an answer ("no booking"),
+                    # never to a proposal. The two nudges never fire
+                    # together; the answer-first one wins.
                     _booking_nudged = True
                     draft = None
                     _nudge_lang = (
@@ -811,18 +943,29 @@ class SimpleRunner:
                         or clinic.response_language
                         or "ar"
                     )
+                    if _answer_first_turn(user_message, tool_calls_made):
+                        _nudge_text = (
+                            _ANSWER_FIRST_NUDGE_EN
+                            if _nudge_lang == "en"
+                            else _ANSWER_FIRST_NUDGE
+                        )
+                    else:
+                        _nudge_text = (
+                            _BOOKING_PROPOSAL_NUDGE_EN
+                            if _nudge_lang == "en"
+                            else _BOOKING_PROPOSAL_NUDGE
+                        )
                     messages.append(
                         {
                             "role": "user",
-                            "content": _BOOKING_PROPOSAL_NUDGE_EN
-                            if _nudge_lang == "en"
-                            else _BOOKING_PROPOSAL_NUDGE,
+                            "content": _nudge_text,
                         }
                     )
                     continue
                 if (
                     draft
                     and not _proposal_nudged
+                    and not _answer_first_turn(user_message, tool_calls_made)
                     and proposal_presented(draft, tool_calls_made) is False
                     and _remaining_timeout() > 0
                     and round_no < _max_rounds
@@ -830,7 +973,14 @@ class SimpleRunner:
                     # One extra round with the proposal quoted: the draft
                     # above ignored a proposal the tools just made, so
                     # the patient would get a greeting instead of the
-                    # time they asked to change.
+                    # time they asked to change. NOT in an answer-first
+                    # turn (R3 (أ) + R4): a proposal made against a
+                    # booking the tools proved does not exist must not
+                    # be forced into the reply that answers "no
+                    # booking" — that would mix a refusal and a
+                    # proposal in one reply. The answer stands; the
+                    # stale proposal dies unpresented (propose_change
+                    # books nothing on its own).
                     _proposal_nudged = True
                     draft = None
                     _proposal = latest_proposal(tool_calls_made)
@@ -991,7 +1141,7 @@ class SimpleRunner:
                     {
                         "role": "tool",
                         "tool_call_id": call.id,
-                        "content": _tool_result_text(outcome),
+                        "content": _tool_result_text(outcome, _result_lang),
                     }
                 )
             assistant_message["tool_calls"] = assistant_tool_calls
@@ -1044,89 +1194,12 @@ class SimpleRunner:
             tokens_out += int((response.usage or {}).get("completion_tokens") or 0)
             draft = response.content
 
-        if draft:
-            # The one grounded regen (the coordinator re-checks afterwards).
-            facts = facts_from_tool_calls(tool_calls_made)
-            # Numerals the patient stated (this turn + earlier turns) are
-            # grounded echoes, not invented facts — see grounding.py.
-            patient_messages = [user_message] + [
-                item.get("content") or ""
-                for item in (history or [])
-                if item.get("role") == "user" and item.get("content")
-            ]
-            if facts:
-                reason = check_grounding(draft, facts, patient_messages)
-            else:
-                reason = check_unsourced_numerals(draft, user_message)
-            if reason is not None and _remaining_timeout() > 0:
-                logger.info("clinic.grounding_regen reason=%s", reason)
-                _lang = (
-                    (style_directive.response_language if style_directive else None)
-                    or clinic.response_language
-                    or "ar"
-                )
-                _dialect = (
-                    (style_directive.dialect if style_directive else None)
-                    or clinic.dialect
-                    or "saudi"
-                )
-                # Compact regen (Bug 3, 2026-12-07): the old regen
-                # re-sent the FULL thread (~7-12k tokens) for a second
-                # model call — live trace 154c0ad6 paid 7.8 s for it —
-                # with a generic instruction that never said what was
-                # wrong. The regen only needs the failed draft, the
-                # grounding reason, the tool facts, and the patient's
-                # message: rebuild the input from just those (~0.4k
-                # tokens). The safety net is unchanged — the coordinator
-                # re-checks the regen draft afterwards.
-                _regen_messages = compact_regen_messages(
-                    draft=draft,
-                    reason=reason,
-                    facts=facts,
-                    user_message=user_message
-                    if isinstance(user_message, str)
-                    else "",
-                    language=_lang,
-                    dialect=_dialect,
-                )
-                # The regen gets the same per-call cap as the tool loop
-                # (P1-12): a slow call cannot eat the whole turn. A
-                # regen handed the full remaining budget hung for 37 s
-                # on a dead gateway and left no time for any reply.
-                # A regen failure must NOT lose the round-1 draft: the
-                # coordinator re-checks it anyway, and a draft withheld
-                # for grounding after a failed regen is a model failure
-                # the patient is owed an ack for — never silence.
-                try:
-                    regen = await self._complete(
-                        _regen_messages,
-                        None,
-                        min(_remaining_timeout(), PER_CALL_TIMEOUT_SECONDS),
-                        kind="grounding_regen",
-                        round_no=round_no + 1,
-                        timings_list=model_call_timings,
-                    )
-                except (DomainError, asyncio.TimeoutError, TimeoutError) as exc:
-                    logger.warning(
-                        "clinic.grounding_regen_failed error=%s", exc
-                    )
-                    regen_failed = True
-                    regen_s = model_call_timings[-1]["seconds"]
-                    # Keep the round-1 draft: the coordinator decides
-                    # its fate (grounding re-check, then a handover ack
-                    # when the regen failed). _complete already recorded
-                    # the failed call in model_call_timings.
-                else:
-                    regen_s = model_call_timings[-1]["seconds"]
-                    tokens_in += int((regen.usage or {}).get("prompt_tokens") or 0)
-                    tokens_out += int((regen.usage or {}).get("completion_tokens") or 0)
-                    draft = regen.content or draft
-                # The trace keeps the turn's thread: _complete pointed
-                # last_transcript at the compact regen input (what the
-                # last call was actually sent), which would drop the
-                # whole thread from the trace for exactly the turns
-                # that are hardest to debug (grounding failures).
-                self.last_transcript = sanitize_transcript(messages)
+        # No grounding regen here (deleted 2026-12-07, regen root-cause
+        # fix): the draft goes to the coordinator as-is. The
+        # coordinator's grounding / numeric-gate / verifier checks are
+        # the safety net — a history-grounded first draft passes, a
+        # genuinely wrong draft is withheld with the fixed safe
+        # message, never silently and never via a second model call.
 
         self.last_model_calls = list(model_call_timings)
         return AgentRunResult(
@@ -1138,7 +1211,6 @@ class SimpleRunner:
             tokens_out=tokens_out,
             run_id=run_id,
             handover_reason=handover_reason,
-            regen_failed=regen_failed,
             rate_limited=_turn_rate_limited(model_call_timings),
             timings=_build_timings(),
             reasoning=self.last_reasoning,
@@ -1165,10 +1237,91 @@ class SimpleRunner:
                 media.append({"image_id": key})
 
 
-def _tool_result_text(outcome: dict) -> str:
-    """Serialize a tool outcome for the model (errors stay visible, not fatal)."""
+#: Arabic currency words for the joined price display (R2) — the same
+#: words the grounding price check recognises (``grounding._PRICE_AFTER``).
+#: Unknown codes fall back to the code itself ("200 XYZ").
+_CURRENCY_WORD_AR = {
+    "SAR": "ريال",
+    "AED": "درهم",
+    "QAR": "ريال",
+    "KWD": "دينار",
+    "BHD": "دينار",
+    "OMR": "ريال",
+    "EGP": "جنيه",
+    "USD": "دولار",
+    "EUR": "يورو",
+    "GBP": "جنيه إسترليني",
+    "JOD": "دينار",
+}
+
+
+def _money_display(price, currency: str, language: str = "ar") -> str | None:
+    """One joined price+currency string for the model to copy (R2).
+
+    ``"200.00"`` + ``"SAR"`` becomes ``"200 ريال"`` (Arabic) or
+    ``"200 SAR"`` (English) — one value instead of two fields the
+    model must join itself (the split surfaced as both "200 ريال" and
+    "200.00 SAR" in live replies). Trailing ``.00`` is dropped so the
+    display reads the way the model already writes prices; the
+    machine-readable ``price`` / ``currency`` fields are untouched.
+    """
+    from decimal import Decimal, InvalidOperation
+
+    raw = str(price).strip() if price is not None else ""
+    code = (currency or "").strip()
+    if not raw or not code:
+        return None
+    try:
+        amount = format(Decimal(raw).normalize(), "f")
+    except (InvalidOperation, ValueError):
+        amount = raw
+    if (language or "ar") == "en":
+        return f"{amount} {code}"
+    return f"{amount} {_CURRENCY_WORD_AR.get(code.upper(), code)}"
+
+
+def _with_price_display(value, language: str = "ar"):
+    """Deep-copy a tool result, adding a joined ``price_display`` next
+    to every ``price`` + ``currency`` pair (R2).
+
+    Covers every tool that returns a price — ``lookup_service`` /
+    ``search_services`` / ``get_service_details`` (``services.py``) as
+    well as appointment views and proposals (``appointments.py``) —
+    without touching any of their result dicts: the raw result in
+    ``tool_calls_made`` (ledger, traces, state) keeps exactly the
+    machine-readable fields the code uses. A dict that already carries
+    a ``price_display`` keeps its own.
+    """
+    if isinstance(value, dict):
+        out = {k: _with_price_display(v, language) for k, v in value.items()}
+        if "price_display" not in out:
+            price = out.get("price")
+            currency = out.get("currency")
+            if price is not None and isinstance(currency, str) and currency.strip():
+                display = _money_display(price, currency, language)
+                if display is not None:
+                    out["price_display"] = display
+        return out
+    if isinstance(value, list):
+        return [_with_price_display(v, language) for v in value]
+    return value
+
+
+def _tool_result_text(outcome: dict, language: str = "ar") -> str:
+    """Serialize a tool outcome for the model (errors stay visible, not fatal).
+
+    The model-visible copy carries a joined ``price_display`` next to
+    every ``price`` + ``currency`` pair (R2): one value to copy
+    ("200 ريال"), instead of two fields it must join itself. The raw
+    result dict is never mutated — the ledger, traces and state keep
+    the machine-readable ``price`` / ``currency`` fields untouched.
+    """
     import json
 
     if outcome.get("status") == "ok":
-        return json.dumps(outcome.get("result"), ensure_ascii=False, default=str)
+        return json.dumps(
+            _with_price_display(outcome.get("result"), language),
+            ensure_ascii=False,
+            default=str,
+        )
     return json.dumps({"error": outcome.get("error")}, ensure_ascii=False)

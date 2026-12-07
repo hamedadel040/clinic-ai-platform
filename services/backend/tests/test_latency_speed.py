@@ -10,26 +10,26 @@ while tools are fast (89-625 ms) and the queue is ~1 s.
 What these tests guard — the two structural wins, both measurable
 without a live model:
 
-* the grounding regen is rebuilt compact: the old regen re-sent the
-  full thread (~7-12k tokens) with a generic instruction that never
-  said what was wrong. The new regen sends only the failed draft,
-  the grounding reason, the tool facts and the patient message
-  (typically under 1k chars).
+* the grounding regen is DELETED (2026-12-07, regen root-cause fix):
+  an ungrounded draft costs no second model call at all — the
+  coordinator withholds it with the fixed safe message. The old
+  compact regen rebuilt the input from just the failed draft, the
+  reason and the facts (~1k chars); deleting it removes the whole
+  second call, which live trace 154c0ad6 paid 7,836 ms for.
 * the booking-rules block (~2.1k chars of the ~7.9k-char system
   prompt) rides only on booking turns — the same topic scoping the
   turn already applies to booking state. A price question's model
   input stays under a char budget.
 
 The model itself is NOT switched (Hamed chose Haiku 5.5) and the
-grounding safety net is NOT removed: the regen draft is still
-re-checked by the coordinator, and these tests assert the recovery
-still works (ungrounded draft -> regen -> fixed draft passes).
+grounding safety net is NOT removed: the coordinator still checks
+every draft (grounding / numeric gate / verifier) and a wrong draft
+is withheld with the fixed safe message, never sent and never silent.
 """
 
 import json
 import unittest
 
-from app.modules.ai.agents.clinic.grounding import compact_regen_messages
 from app.modules.ai.agents.clinic.llm import ModelResponse, ToolCall
 from app.modules.ai.agents.clinic.prompts import (
     CLINIC_BASE_SYSTEM_PROMPT,
@@ -98,8 +98,10 @@ class TestBookingPromptScope(unittest.TestCase):
         # stops working (fails safe to the full prompt).
         self.assertIn(CLINIC_BOOKING_RULES, CLINIC_BASE_SYSTEM_PROMPT)
         # 2486 (pre-fix) + 341 (cat5-10: mixed-language + other-person
-        # rules) + 128 (cancel-confirmation rule) = 2955.
-        self.assertEqual(len(CLINIC_BOOKING_RULES), 2955)
+        # rules) + 128 (cancel-confirmation rule) = 2955; +1413 (R3/R4
+        # 2026-12-07: priority order (أ)-(د), one-job-per-reply rule,
+        # proposal length exception, no-requote price correction) = 4368.
+        self.assertEqual(len(CLINIC_BOOKING_RULES), 4368)
 
     def test_full_prompt_unchanged_when_booking_included(self):
         full = compose_system_prompt(clinic_name="عيادة الاختبار")
@@ -195,7 +197,17 @@ class TestPromptBudget(unittest.IsolatedAsyncioTestCase):
         self.assertLess(total, 20000)
 
 
-class TestCompactRegen(unittest.IsolatedAsyncioTestCase):
+class TestNoRegen(unittest.IsolatedAsyncioTestCase):
+    """The regen is deleted: an ungrounded draft costs no second call.
+
+    (Was ``TestCompactRegen`` — the compact regen input is gone with
+    the regen itself. What these tests pin now is the deletion: the
+    runner returns the round-1 draft, the coordinator withholds it,
+    and the patient gets the fixed safe message. The ``CapturingClient``
+    raises when its script is exhausted, so any second model call
+    fails the test instead of silently costing a call.)
+    """
+
     async def asyncSetUp(self):
         self.session = await make_session()
         self.seed = await seed_clinic(self.session)
@@ -203,29 +215,15 @@ class TestCompactRegen(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.session.close()
 
-    def test_compact_regen_messages_are_small_and_targeted(self):
-        messages = compact_regen_messages(
-            draft="تنظيف الأسنان بـ 9999 ريال.",
-            reason="ungrounded numeral: 9999",
-            facts=["تنظيف الأسنان", "200", "30"],
-            user_message="بكام تنظيف الأسنان؟",
+    async def test_ungrounded_draft_gets_no_second_call(self):
+        # End to end: round 1 drafts an ungrounded price (9999), and
+        # that is the last model call — no regen, no second input to
+        # build. The coordinator withholds the draft and the patient
+        # gets the fixed safe message, never the invented price.
+        from app.modules.ai.agents.clinic.handover_reply import (
+            safe_blocked_message,
         )
-        total = sum(_chars(m.get("content")) for m in messages)
-        self.assertLess(total, 1000)
-        text = "\n".join(str(m.get("content") or "") for m in messages)
-        # Targeted: the failed draft, the reason, and the true fact.
-        self.assertIn("9999", text)
-        self.assertIn("ungrounded numeral: 9999", text)
-        self.assertIn("200", text)
-        self.assertIn("بكام تنظيف الأسنان؟", text)
-        # NOT the full thread: no booking block, no medical section.
-        self.assertNotIn(BOOKING_MARKER, text)
-        self.assertNotIn("الحد الطبي", text)
 
-    async def test_regen_recovers_with_compact_input(self):
-        # End to end: round 1 drafts an ungrounded price (9999), the
-        # runner regens, and the fixed draft (200, a tool fact) is the
-        # reply — the safety net still works, on a compact input.
         client = CapturingClient(
             [
                 ModelResponse(
@@ -240,7 +238,6 @@ class TestCompactRegen(unittest.IsolatedAsyncioTestCase):
                     usage={"prompt_tokens": 100, "completion_tokens": 20},
                 ),
                 ModelResponse(content="تنظيف الأسنان بـ 9999 ريال"),
-                ModelResponse(content="تنظيف الأسنان بـ 200 ريال"),
             ]
         )
         runner = SimpleRunner(client=client)
@@ -259,22 +256,16 @@ class TestCompactRegen(unittest.IsolatedAsyncioTestCase):
             ),
             runner=runner,
         )
-        self.assertEqual(outcome.reply, "تنظيف الأسنان بـ 200 ريال")
-        self.assertIsNone(outcome.blocked_reason)
-        self.assertEqual(client.calls, 3)
-        regen_messages = client.seen_messages[2]
-        regen_chars = sum(_chars(m.get("content")) for m in regen_messages)
-        # The old regen re-sent the full thread (~15k+ chars here);
-        # the compact regen is under 1k.
-        self.assertLess(regen_chars, 1000)
-        regen_text = "\n".join(
-            str(m.get("content") or "") for m in regen_messages
+        self.assertEqual(outcome.reply, safe_blocked_message("ar"))
+        self.assertNotIn("9999", outcome.reply)
+        self.assertTrue(
+            (outcome.blocked_reason or "").startswith("grounding:")
         )
-        self.assertIn("9999", regen_text)
-        self.assertIn("ungrounded numeral: 9999", regen_text)
-        self.assertIn("200", regen_text)
-        self.assertNotIn(BOOKING_MARKER, regen_text)
-        # The trace keeps the turn's thread, not just the regen input.
+        self.assertEqual(client.calls, 2)
+        kinds = [c.get("kind") for c in runner.last_model_calls]
+        self.assertNotIn("grounding_regen", kinds)
+        self.assertNotIn("grounding_regen", outcome.trace["decisions"])
+        # The trace keeps the turn's thread, not just the last call.
         transcript = outcome.trace.get("transcript") or []
         thread_text = "\n".join(
             str(m.get("content") or "") for m in transcript

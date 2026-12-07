@@ -61,9 +61,10 @@ from app.modules.ai.agents.clinic.grounding import (
     check_grounding,
     check_numeric_gate,
     check_unsourced_numerals,
+    live_appointments_empty,
 )
 from app.modules.ai.agents.clinic.handover_reply import generate_handover_reply
-from app.modules.ai.agents.clinic.history import load_history
+from app.modules.ai.agents.clinic.history import load_history, split_history
 from app.modules.ai.agents.clinic.prefetch import is_booking_topic
 from app.modules.ai.agents.clinic.image_gate import (
     ImageKind,
@@ -84,7 +85,12 @@ from app.modules.ai.agents.clinic.models import (
     Patient,
 )
 from app.modules.ai.agents.clinic.prompts import StyleDirective
-from app.modules.ai.agents.clinic.runner import AgentRunResult, SimpleRunner
+from app.modules.ai.agents.clinic.runner import (
+    REJECTED_DRAFT_CHARS,
+    AgentRunResult,
+    SimpleRunner,
+    parse_blocked_value,
+)
 from app.modules.ai.agents.clinic.state import StaleStateError, apply_patch, load_state
 from app.modules.ai.agents.clinic.tools._shared import ToolContext
 from app.modules.ai.agents.clinic.trace import record_turn_trace
@@ -112,8 +118,8 @@ BUDGET_OVER_60S = "over_60s"
 BUDGET_UNKNOWN = "unknown"
 
 #: Grace for the technical handover ack beyond the turn deadline. A
-#: model call that fails slowly (a regen hung for 37 s on a dead
-#: gateway) burns the whole 45 s wall — and the ack is the patient's
+#: model call that fails slowly (live 2026-12-06: a call hung for 37 s
+#: on a dead gateway) burns the whole 45 s wall — and the ack is the
 #: only lifeline after a model error. Without a grace the ack's own
 #: deadline check breaks immediately and the patient hears nothing.
 #: 10 s keeps the worst case at 55 s — under the 60 s absolute
@@ -2167,12 +2173,27 @@ async def _run_clinic_turn_impl(
         _trace_ctx["decisions"]["deterministic_reply"] = (
             "cancel_confirmation_question"
         )
-    if result.regen_failed:
-        # The regen call died (model error / timeout) and the returned
-        # draft is the un-regenerated round-1 draft. Record it so the
-        # trace shows why a grounding withhold below is a model
-        # failure owed an ack, not a pure grounding failure.
-        _trace_ctx["decisions"]["regen"] = "failed"
+    # R7 diagnostics (2026-12-07): what the coordinator withheld, and
+    # why — recorded by _record_block below at every block site. The
+    # grounding-regen evidence that used to ride here
+    # (``decisions["grounding_regen"]``) is gone with the regen itself
+    # (deleted 2026-12-07): a blocked draft is now recorded once, at
+    # the coordinator, with the check, the offending value and the
+    # rejected draft — no second model call, no second record.
+
+    def _record_block(check: str, reason: str | None) -> None:
+        """R7: what the coordinator withheld, and why — the rejected
+        draft (bounded excerpt), which check blocked it, and the
+        offending value. The exact reason string is already recorded
+        as ``blocked_reason`` by _out(); this adds the draft and the
+        parsed value so the next investigation is observation, not
+        inference. Recording only: no check changes here."""
+        _trace_ctx["decisions"]["blocked_check"] = check
+        _trace_ctx["decisions"]["blocked_value"] = parse_blocked_value(reason)
+        if result.content:
+            _trace_ctx["decisions"]["rejected_draft"] = result.content[
+                :REJECTED_DRAFT_CHARS
+            ]
 
     if result.guardrail_decision != "allow":
         _trace_ctx["decisions"]["guardrail"] = (
@@ -2180,45 +2201,66 @@ async def _run_clinic_turn_impl(
         )
         reply = None
         blocked_reason = f"guardrail:{result.guardrail_reason}"
+        _record_block("guardrail", blocked_reason)
     elif result.content and draft_contains_medical_advice(result.content):
         # Draft-reply scan: the model diagnosed / prescribed / dosed
         # despite the prompt. Withhold it and hand over — the patient
         # must never receive medical advice from the agent.
         reply = None
         blocked_reason = "guardrail:medical_advice"
+        _record_block("guardrail", blocked_reason)
     elif result.content:
         _t0 = time.monotonic()
         facts = facts_from_tool_calls(result.tool_calls_made)
+        # History echoes (R1/R5 fix, 2026-12-07): the model is shown
+        # the whole thread, so every check below judges the draft
+        # against the same input — the patient's earlier turns AND the
+        # agent / staff's earlier replies. A price is never grounded
+        # by an echo; only a tool fact may state one.
+        patient_messages, assistant_messages = split_history(
+            history, current_message=user_message
+        )
         if not facts:
             # No tool produced a fact, so grounding has nothing to compare
             # against. A numeral is allowed only as an echo of the
-            # patient's own message (or 0, a legitimate "none"). Anything
-            # else is invented — a price, an hour, a duration — and the
-            # patient must not receive it. Withholding hands the turn to a
-            # human (silence beats an invented appointment time).
+            # patient's own messages (this turn + earlier turns), of
+            # the agent's own earlier replies in this thread (or 0, a
+            # legitimate "none"). Anything else is invented — a price,
+            # an hour, a duration — and the patient must not receive
+            # it. Withholding hands the turn to a human (silence beats
+            # an invented appointment time).
             grounding = "skipped_no_facts"
-            reason = check_unsourced_numerals(result.content, user_message)
+            reason = check_unsourced_numerals(
+                result.content, patient_messages, assistant_messages
+            )
             if reason is not None:
                 grounding = "failed"
                 reply = None
                 blocked_reason = f"grounding:{reason}"
+                _record_block("grounding", blocked_reason)
         else:
-            # No regeneration HERE: the runner already owns the one
-            # grounded regen. A reply that survived it does not need a
-            # second deterministic bounce; the deadline only reports lateness.
-            # Patient-echoed numerals (this turn + history) are grounded.
-            patient_messages = [user_message] + [
-                item.get("content") or ""
-                for item in (history or [])
-                if item.get("role") == "user" and item.get("content")
-            ]
-            reason = check_grounding(result.content, facts, patient_messages)
+            # No regeneration HERE (the regen was deleted 2026-12-07):
+            # the coordinator's checks are the only gate — a draft
+            # that fails here is withheld with the fixed safe message
+            # below, never re-asked. The deadline only reports
+            # lateness.
+            # Patient-echoed numerals (this turn + history) and
+            # assistant-history numerals are grounded. A live
+            # empty-appointments result switches the assistant echo off.
+            reason = check_grounding(
+                result.content,
+                facts,
+                patient_messages,
+                assistant_messages,
+                live_appointments_empty(result.tool_calls_made),
+            )
             if reason is None:
                 grounding = "ok"
             else:
                 grounding = "failed"
                 reply = None
                 blocked_reason = f"grounding:{reason}"
+                _record_block("grounding", blocked_reason)
         _timings["grounding_s"] = round(time.monotonic() - _t0, 3)
 
     # State patch: what THIS run actually SHOWED, append-only. A stale
@@ -2256,21 +2298,25 @@ async def _run_clinic_turn_impl(
     # Zero-LLM numeric gate (P1-7) BEFORE the LLM verifier: the most
     # dangerous failure (wrong price/time, cross-service price, wrong
     # weekday) is caught deterministically, without a model call.
+    # The history lists are rebuilt here (not reused from the
+    # grounding block above, which only runs when the draft has
+    # content): the gate must judge the draft against the same
+    # history echoes the grounding check used (R1/R5 fix).
     if reply is not None:
+        _gate_patient, _gate_assistant = split_history(
+            history, current_message=user_message
+        )
         _gate_reason = check_numeric_gate(
             reply,
             result.tool_calls_made,
-            [user_message]
-            + [
-                item.get("content") or ""
-                for item in (history or [])
-                if item.get("role") == "user" and item.get("content")
-            ],
+            _gate_patient,
+            _gate_assistant,
         )
         if _gate_reason is not None:
             reply = None
             blocked_reason = f"numeric_gate:{_gate_reason}"
             grounding = "failed"
+            _record_block("numeric_gate", blocked_reason)
 
     # Turn 6: verifier (item 7) — numerals trace to tool facts, a
     # confirmation claim needs a confirmed booking behind it, no
@@ -2279,6 +2325,16 @@ async def _run_clinic_turn_impl(
         from app.modules.ai.agents.clinic.verify import verify_reply
 
         _t0 = time.monotonic()
+        # R1/R5 fix: verify_reply's only echo channel is
+        # ``patient_messages`` (verify.py is not touched by this fix),
+        # so the assistant-history echoes are merged into that list
+        # here. The merge is safe: check_grounding's price rule still
+        # applies — an echoed price never grounds a price claim, only
+        # a tool fact does — and a draft that failed the guarded
+        # grounding / gate passes above never reaches the verifier.
+        _verifier_patient, _verifier_assistant = split_history(
+            history, current_message=user_message
+        )
         _verifier_reason = await verify_reply(
             session,
             tenant_id=params.tenant_id,
@@ -2286,14 +2342,7 @@ async def _run_clinic_turn_impl(
             patient_phone=params.patient_phone,
             reply=reply,
             tool_calls_made=result.tool_calls_made,
-            patient_messages=[
-                user_message
-            ]
-            + [
-                item.get("content") or ""
-                for item in (history or [])
-                if item.get("role") == "user" and item.get("content")
-            ],
+            patient_messages=_verifier_patient + _verifier_assistant,
             clinic_phones=[
                 str(p) for p in ((clinic.phones or []) if hasattr(clinic, "phones") else [])
             ]
@@ -2308,6 +2357,7 @@ async def _run_clinic_turn_impl(
             reply = None
             blocked_reason = f"verifier:{_verifier_reason}"
             grounding = "failed"
+            _record_block("verifier", blocked_reason)
 
     # A grounding failure withholds the draft reply — the caller must
     # hand the conversation over (the hook records a handover). The
@@ -2372,23 +2422,12 @@ async def _run_clinic_turn_impl(
     # P1-1: an empty reply is a technical failure — the patient gets
     # the fixed technical ack, not silence. The ack is fixed text
     # (decision 8.4): it needs no model call, so it is delivered even
-    # when the provider is rate-limiting this turn, and it never
-    # mentions any price, so it cannot validate a withheld number
-    # into being. EXCEPTION to the old silence rule: a draft withheld
-    # for grounding after the regen FAILED is a model failure, not a
-    # pure grounding failure — the draft was never given a chance to
-    # be regenerated, so the patient is owed the ack.
-    _needs_ack = reply is None and (
-        blocked_reason == "empty_reply"
-        or (
-            result.regen_failed
-            and blocked_reason is not None
-            and (
-                blocked_reason.startswith("grounding:")
-                or blocked_reason.startswith("verifier:")
-            )
-        )
-    )
+    # when the provider is rate-limiting this turn. (The regen used
+    # to be the other ack trigger — a draft withheld after a failed
+    # regen was a model failure owed an ack. The regen is deleted
+    # 2026-12-07, so a withheld draft now ends with the fixed safe
+    # message below instead, never silence.)
+    _needs_ack = reply is None and blocked_reason == "empty_reply"
     if _needs_ack:
         _ack, _calls, _tin, _tout, _fail = await _technical_ack(
             turn.text or ""
