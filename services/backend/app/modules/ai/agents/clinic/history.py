@@ -22,6 +22,17 @@ Rules:
   pretending the model heard or saw them.
 * Deleted / empty rows are skipped. System messages are skipped — they
   are not the patient's words.
+
+Grounding contract (R1/R5 fix, 2026-12-07): the model is shown this
+history verbatim, numbers and all, so the verifier must recognise the
+same numbers — a numeral the patient stated in an earlier turn, or
+the agent / staff stated earlier in this thread, is a history echo,
+not an invented fact (see ``grounding.check_grounding`` /
+``check_unsourced_numerals``). ``split_history`` hands the call sites
+both sides of the thread so every check — runner grounding,
+coordinator grounding, numeric gate, verifier — judges the draft
+against the same input the model saw. A price is never grounded by
+an echo; only a tool fact may state one.
 """
 
 from __future__ import annotations
@@ -98,3 +109,29 @@ async def load_history(
     while history and total > max_chars:
         total -= len(history.pop(0)["content"])
     return history[-limit:]
+
+
+def split_history(
+    history: list[dict] | None, *, current_message: str | None = None
+) -> tuple[list[str], list[str]]:
+    """Split a loaded history into (patient_messages, assistant_messages).
+
+    ``current_message`` (this turn's inbound text) goes first in the
+    patient list when given — the grounding checks treat the current
+    message and the earlier turns uniformly, but the current message
+    is the one the patient just wrote, so it leads. Each list is the
+    plain message contents in thread order; empty contents are skipped.
+    """
+    patient_messages: list[str] = []
+    assistant_messages: list[str] = []
+    if current_message:
+        patient_messages.append(current_message)
+    for item in history or []:
+        content = item.get("content") or ""
+        if not content:
+            continue
+        if item.get("role") == "user":
+            patient_messages.append(content)
+        elif item.get("role") == "assistant":
+            assistant_messages.append(content)
+    return patient_messages, assistant_messages

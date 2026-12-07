@@ -34,7 +34,9 @@ from app.modules.ai.agents.clinic.grounding import (
     check_grounding,
     check_unsourced_numerals,
     compact_regen_messages,
+    live_appointments_empty,
 )
+from app.modules.ai.agents.clinic.history import split_history
 from app.modules.ai.agents.clinic.ledger import facts_from_tool_calls
 from app.modules.ai.agents.clinic.llm import ModelClient, default_model_client
 from app.modules.ai.agents.clinic.models import Clinic
@@ -1047,17 +1049,28 @@ class SimpleRunner:
         if draft:
             # The one grounded regen (the coordinator re-checks afterwards).
             facts = facts_from_tool_calls(tool_calls_made)
-            # Numerals the patient stated (this turn + earlier turns) are
-            # grounded echoes, not invented facts — see grounding.py.
-            patient_messages = [user_message] + [
-                item.get("content") or ""
-                for item in (history or [])
-                if item.get("role") == "user" and item.get("content")
-            ]
+            # Numerals the patient stated (this turn + earlier turns)
+            # and numerals the agent / staff stated earlier in this
+            # thread are grounded echoes, not invented facts — see
+            # grounding.py. The model is shown the whole history, so
+            # the check must judge the draft against the same input
+            # (R1/R5 fix, 2026-12-07). A live empty-appointments
+            # result switches the assistant echo off.
+            patient_messages, assistant_messages = split_history(
+                history, current_message=user_message
+            )
             if facts:
-                reason = check_grounding(draft, facts, patient_messages)
+                reason = check_grounding(
+                    draft,
+                    facts,
+                    patient_messages,
+                    assistant_messages,
+                    live_appointments_empty(tool_calls_made),
+                )
             else:
-                reason = check_unsourced_numerals(draft, user_message)
+                reason = check_unsourced_numerals(
+                    draft, patient_messages, assistant_messages
+                )
             if reason is not None and _remaining_timeout() > 0:
                 logger.info("clinic.grounding_regen reason=%s", reason)
                 _lang = (
