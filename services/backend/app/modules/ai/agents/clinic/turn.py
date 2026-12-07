@@ -696,6 +696,49 @@ async def _draft_line(
     return " ".join(p for p in parts if p)
 
 
+def _proposed_cancel_view(tool_calls_made: list[dict] | None) -> dict | None:
+    """The appointment view of a cancellation proposed THIS turn, if any.
+
+    A propose_change(kind=cancel) that returned "proposed" stored a
+    cancel draft — the patient must be asked to confirm it, with the
+    appointment's date/time. Other outcomes (already_cancelled,
+    cannot_cancel, identity_unverified) create no draft and leave the
+    model reply alone.
+    """
+    for call in tool_calls_made or []:
+        if call.get("name") != "propose_change":
+            continue
+        args = call.get("arguments") or {}
+        if args.get("kind") != "cancel":
+            continue
+        if call.get("status") != "ok":
+            continue
+        result = call.get("result") or {}
+        if result.get("status") != "proposed":
+            continue
+        proposal = result.get("proposal")
+        if isinstance(proposal, dict):
+            return proposal
+    return None
+
+
+def _reply_states_cancel_time(reply: str | None, view: dict) -> bool:
+    """True when the model reply already states the appointment's time.
+
+    The deterministic cancel question replaces the model reply only
+    when the model did NOT name the time (live 4.6: the reply asked
+    without it). The check is the HH:MM of the proposed appointment's
+    start, plain substring — no regex. A reply that states the time
+    keeps the model's own words.
+    """
+    if not reply:
+        return False
+    starts_at = str(view.get("starts_at") or "")
+    if len(starts_at) < 16 or starts_at[10] != "T":
+        return False
+    return starts_at[11:16] in reply
+
+
 async def _pending_booking_line(
     session: AsyncSession, tenant_id: uuid.UUID, pending: dict | None, timezone: str | None
 ) -> str | None:
@@ -1518,7 +1561,9 @@ async def _run_clinic_turn_impl(
     # (see is_booking_topic below): a stale draft must not make the
     # agent volunteer a booking on a price question, and a bare ack
     # after a reply that never presented the draft must not commit it.
-    # A draft for a CANCELLATION treats "ألغي" as a confirmation.
+    # A draft for a CANCELLATION treats only an explicit confirmation
+    # ("أيوه الغيه" / a bare "الغيه") as a confirmation — a restated
+    # request ("الغي الحجز") re-asks the question, never commits.
     from app.modules.ai.agents.clinic import booking_flow
 
     _t0 = time.monotonic()
@@ -1698,6 +1743,35 @@ async def _run_clinic_turn_impl(
                 _trace_ctx["decisions"]["draft_commit"] = (
                     "skipped_new_booking_request"
                 )
+        if (
+            not _confirm
+            and draft.get("action") == "cancel"
+            and booking_flow.is_bare_cancel_request(turn.text)
+        ):
+            # The patient restated the cancellation request ("الغي
+            # الحجز") instead of confirming it. A bare request is
+            # NEVER a confirmation (Hamed's decision 2026-12-07) — it
+            # usually means the patient never saw the question (live
+            # scenario 6: the question was withheld by the weekday
+            # gate, and the repeat "الغي الحجز" then committed a
+            # cancellation the patient never saw asked). The draft
+            # stays awaiting and the patient gets the confirmation
+            # question again — deterministically, with the
+            # appointment's date/time, like confirmation_text. No
+            # model call: the question is a read-back of the draft.
+            _trace_ctx["decisions"]["draft_commit"] = (
+                "reasked_cancel_confirmation"
+            )
+            return _out(
+                reply=booking_flow.cancel_confirmation_question(
+                    view=draft,
+                    timezone=params.clinic_timezone or clinic.timezone,
+                    language=_reply_language,
+                ),
+                state_version=state_version,
+                grounding="verified_readback",
+                tool_calls_made=[],
+            )
         if _confirm:
             # False-premise guard (live bug 2026-12-07, trace 5e349851):
             # the patient may confirm while asserting a wrong price
@@ -2018,6 +2092,29 @@ async def _run_clinic_turn_impl(
     grounding = "skipped_no_facts"
     reply: str | None = result.content
     blocked_reason: str | None = None
+    _cancel_proposal = _proposed_cancel_view(result.tool_calls_made)
+    if _cancel_proposal is not None and not _reply_states_cancel_time(
+        reply, _cancel_proposal
+    ):
+        # Cancel-confirmation question (Hamed's decision 2026-12-07):
+        # when the agent proposes a cancellation, the patient MUST be
+        # asked first, and the question MUST state the appointment's
+        # date/time. The model does not reliably do either (live 4.6
+        # reply asked without the date/time; scenario 6's question was
+        # withheld and the repeat "الغي الحجز" was then read as the
+        # confirmation). The question is a deterministic read-back of
+        # the proposed appointment, like confirmation_text — a reply
+        # that already states the time keeps the model's own words.
+        # The deterministic reply still goes through grounding /
+        # numeric gate / verifier below.
+        reply = booking_flow.cancel_confirmation_question(
+            view=_cancel_proposal,
+            timezone=params.clinic_timezone or clinic.timezone,
+            language=_reply_language,
+        )
+        _trace_ctx["decisions"]["deterministic_reply"] = (
+            "cancel_confirmation_question"
+        )
     if result.regen_failed:
         # The regen call died (model error / timeout) and the returned
         # draft is the un-regenerated round-1 draft. Record it so the

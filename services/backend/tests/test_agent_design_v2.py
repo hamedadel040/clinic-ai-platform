@@ -359,10 +359,14 @@ class TestBookingFlow(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(booking_flow.is_draft_rejection(text), text)
 
     def test_cancel_draft_negated_cancel_never_commits(self):
-        # P0-1: on a cancel draft, "ألغي" confirms the cancellation —
-        # but "مش عايز ألغي" refuses it and must never commit it.
+        # P0-1: on a cancel draft, a bare imperative ("ألغي") confirms
+        # the cancellation — but "مش عايز ألغي" refuses it and must
+        # never commit it. A restated request ("إلغاء المعاد" /
+        # "الغي الحجز") is NOT a confirmation either (Hamed's
+        # decision 2026-12-07): the patient never said "yes".
         self.assertTrue(booking_flow.is_cancel_confirmation("ألغي"))
-        self.assertTrue(booking_flow.is_cancel_confirmation("إلغاء المعاد"))
+        self.assertFalse(booking_flow.is_cancel_confirmation("إلغاء المعاد"))
+        self.assertFalse(booking_flow.is_cancel_confirmation("الغي الحجز"))
         self.assertFalse(booking_flow.is_cancel_confirmation("مش عايز ألغي"))
         self.assertFalse(booking_flow.is_cancel_confirmation("لا، مش عايز ألغي"))
         # ...and the refusal is a draft rejection, so the draft is
