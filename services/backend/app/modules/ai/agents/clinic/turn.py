@@ -61,9 +61,10 @@ from app.modules.ai.agents.clinic.grounding import (
     check_grounding,
     check_numeric_gate,
     check_unsourced_numerals,
+    live_appointments_empty,
 )
 from app.modules.ai.agents.clinic.handover_reply import generate_handover_reply
-from app.modules.ai.agents.clinic.history import load_history
+from app.modules.ai.agents.clinic.history import load_history, split_history
 from app.modules.ai.agents.clinic.prefetch import is_booking_topic
 from app.modules.ai.agents.clinic.image_gate import (
     ImageKind,
@@ -2189,15 +2190,27 @@ async def _run_clinic_turn_impl(
     elif result.content:
         _t0 = time.monotonic()
         facts = facts_from_tool_calls(result.tool_calls_made)
+        # History echoes (R1/R5 fix, 2026-12-07): the model is shown
+        # the whole thread, so every check below judges the draft
+        # against the same input — the patient's earlier turns AND the
+        # agent / staff's earlier replies. A price is never grounded
+        # by an echo; only a tool fact may state one.
+        patient_messages, assistant_messages = split_history(
+            history, current_message=user_message
+        )
         if not facts:
             # No tool produced a fact, so grounding has nothing to compare
             # against. A numeral is allowed only as an echo of the
-            # patient's own message (or 0, a legitimate "none"). Anything
-            # else is invented — a price, an hour, a duration — and the
-            # patient must not receive it. Withholding hands the turn to a
-            # human (silence beats an invented appointment time).
+            # patient's own messages (this turn + earlier turns), of
+            # the agent's own earlier replies in this thread (or 0, a
+            # legitimate "none"). Anything else is invented — a price,
+            # an hour, a duration — and the patient must not receive
+            # it. Withholding hands the turn to a human (silence beats
+            # an invented appointment time).
             grounding = "skipped_no_facts"
-            reason = check_unsourced_numerals(result.content, user_message)
+            reason = check_unsourced_numerals(
+                result.content, patient_messages, assistant_messages
+            )
             if reason is not None:
                 grounding = "failed"
                 reply = None
@@ -2206,13 +2219,16 @@ async def _run_clinic_turn_impl(
             # No regeneration HERE: the runner already owns the one
             # grounded regen. A reply that survived it does not need a
             # second deterministic bounce; the deadline only reports lateness.
-            # Patient-echoed numerals (this turn + history) are grounded.
-            patient_messages = [user_message] + [
-                item.get("content") or ""
-                for item in (history or [])
-                if item.get("role") == "user" and item.get("content")
-            ]
-            reason = check_grounding(result.content, facts, patient_messages)
+            # Patient-echoed numerals (this turn + history) and
+            # assistant-history numerals are grounded. A live
+            # empty-appointments result switches the assistant echo off.
+            reason = check_grounding(
+                result.content,
+                facts,
+                patient_messages,
+                assistant_messages,
+                live_appointments_empty(result.tool_calls_made),
+            )
             if reason is None:
                 grounding = "ok"
             else:
@@ -2256,16 +2272,19 @@ async def _run_clinic_turn_impl(
     # Zero-LLM numeric gate (P1-7) BEFORE the LLM verifier: the most
     # dangerous failure (wrong price/time, cross-service price, wrong
     # weekday) is caught deterministically, without a model call.
+    # The history lists are rebuilt here (not reused from the
+    # grounding block above, which only runs when the draft has
+    # content): the gate must judge the draft against the same
+    # history echoes the grounding check used (R1/R5 fix).
     if reply is not None:
+        _gate_patient, _gate_assistant = split_history(
+            history, current_message=user_message
+        )
         _gate_reason = check_numeric_gate(
             reply,
             result.tool_calls_made,
-            [user_message]
-            + [
-                item.get("content") or ""
-                for item in (history or [])
-                if item.get("role") == "user" and item.get("content")
-            ],
+            _gate_patient,
+            _gate_assistant,
         )
         if _gate_reason is not None:
             reply = None
@@ -2279,6 +2298,16 @@ async def _run_clinic_turn_impl(
         from app.modules.ai.agents.clinic.verify import verify_reply
 
         _t0 = time.monotonic()
+        # R1/R5 fix: verify_reply's only echo channel is
+        # ``patient_messages`` (verify.py is not touched by this fix),
+        # so the assistant-history echoes are merged into that list
+        # here. The merge is safe: check_grounding's price rule still
+        # applies — an echoed price never grounds a price claim, only
+        # a tool fact does — and a draft that failed the guarded
+        # grounding / gate passes above never reaches the verifier.
+        _verifier_patient, _verifier_assistant = split_history(
+            history, current_message=user_message
+        )
         _verifier_reason = await verify_reply(
             session,
             tenant_id=params.tenant_id,
@@ -2286,14 +2315,7 @@ async def _run_clinic_turn_impl(
             patient_phone=params.patient_phone,
             reply=reply,
             tool_calls_made=result.tool_calls_made,
-            patient_messages=[
-                user_message
-            ]
-            + [
-                item.get("content") or ""
-                for item in (history or [])
-                if item.get("role") == "user" and item.get("content")
-            ],
+            patient_messages=_verifier_patient + _verifier_assistant,
             clinic_phones=[
                 str(p) for p in ((clinic.phones or []) if hasattr(clinic, "phones") else [])
             ]

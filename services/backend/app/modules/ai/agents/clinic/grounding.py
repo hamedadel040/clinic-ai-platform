@@ -10,10 +10,14 @@ Skip contract: the turn calls ``check_grounding`` ONLY when the run has
 tool results. The no-tool-results case is owned by
 ``check_unsourced_numerals``: the system prompt makes tools the ONLY
 source of a number a reply may state, so a numeral with no successful
-tool behind it (and not echoed from the patient's own message) is an
-unsourced claim, whatever it is about. The financial-claim guardrail
-alone cannot see "بنقفل الساعة 10" or "الحشو بـ 500 جنيه", because it
-only recognises price / money wording.
+tool behind it (and not echoed from the patient's own messages — this
+turn's or earlier turns' — or from the agent's own earlier replies in
+this thread) is an unsourced claim, whatever it is about. The
+financial-claim guardrail alone cannot see "بنقفل الساعة 10" or
+"الحشو بـ 500 جنيه", because it only recognises price / money wording.
+A price is never grounded by any echo: only a tool fact may state one
+(a correction that quotes the wrong price to refute it is the one
+exception, and it needs the true tool price present in the reply).
 """
 
 from __future__ import annotations
@@ -208,24 +212,75 @@ def _numeral_matches_fact(numeral: str, fact: str) -> bool:
     return False
 
 
-def _patient_numerals(patient_messages: str | list[str] | None) -> set:
-    """Numerals the patient themselves stated (current + earlier turns).
+def _echoed_numerals(messages: str | list[str] | None) -> set:
+    """Numerals stated in the given messages (current + earlier turns).
 
-    An echo is not a claim: "عايز أحجز الساعة 5" -> "تمام، الساعة 5" repeats
-    the patient's own number, and blocking it silences an innocent
-    confirmation. Same normalisation as ``check_unsourced_numerals``
-    (Arabic-Indic digits fold first), compared numerically.
+    An echo is not a claim: "عايز أحجز الساعة 5" -> "تمام، الساعة 5"
+    repeats a number already on the table in this conversation, and
+    blocking it silences an innocent confirmation. Same normalisation
+    as ``check_unsourced_numerals`` (Arabic-Indic digits fold first),
+    compared numerically.
     """
-    if isinstance(patient_messages, str):
-        patient_messages = [patient_messages]
+    if isinstance(messages, str):
+        messages = [messages]
     echoed: set = set()
-    for message in patient_messages or []:
+    for message in messages or []:
         for numeral in extract_numerals(message or ""):
             try:
                 echoed.add(Decimal(numeral))
             except InvalidOperation:
                 continue
     return echoed
+
+
+def _patient_numerals(patient_messages: str | list[str] | None) -> set:
+    """Numerals the patient themselves stated (current + earlier turns)."""
+    return _echoed_numerals(patient_messages)
+
+
+def _assistant_numerals(assistant_messages: str | list[str] | None) -> set:
+    """Numerals the agent / staff stated earlier in this thread.
+
+    The agent's own prior replies are part of what the model is
+    shown (``history.py`` hands the model the last 12 messages
+    verbatim), so a draft that repeats one of those numbers is
+    continuing the conversation, not inventing a fact. Which prior
+    numbers count is decided by the callers of ``check_grounding`` /
+    ``check_unsourced_numerals``: a price is never grounded this way
+    (see ``_is_price_context``), and when the current turn's live
+    ``get_my_appointments`` result shows zero upcoming appointments
+    the assistant echo is switched off entirely (see
+    ``live_appointments_empty``) — a prior assistant message once
+    falsely claimed a booking existed when none did (live trace
+    5e5e7b3e, history message 13), so history is trusted only while
+    no live result contradicts it.
+    """
+    return _echoed_numerals(assistant_messages)
+
+
+def live_appointments_empty(tool_calls_made: list[dict] | None) -> bool:
+    """True when this turn ran ``get_my_appointments`` and it returned
+    zero upcoming appointments.
+
+    Reads the raw tool result (``total_upcoming`` + ``upcoming``), not
+    the flattened fact strings — the ledger keeps only "0" from an
+    empty result, which is indistinguishable from any other zero.
+    The LAST ok ``get_my_appointments`` call wins: an earlier empty
+    result is stale once a later call returns appointments.
+    """
+    empty = False
+    seen = False
+    for call in tool_calls_made or []:
+        if call.get("name") != "get_my_appointments":
+            continue
+        if call.get("status") != "ok":
+            continue
+        result = call.get("result")
+        if not isinstance(result, dict):
+            continue
+        seen = True
+        empty = result.get("total_upcoming") == 0 and not result.get("upcoming")
+    return seen and empty
 
 
 #: Words that make a numeral a PRICE claim in the reply. A patient
@@ -344,7 +399,11 @@ def _is_correction_echo(
 
 
 def check_grounding(
-    reply: str, facts: list[str], patient_messages: str | list[str] | None = None
+    reply: str,
+    facts: list[str],
+    patient_messages: str | list[str] | None = None,
+    assistant_messages: str | list[str] | None = None,
+    live_appointments_empty: bool = False,
 ) -> str | None:
     """A failure reason when some numeral matches no fact, else None.
 
@@ -354,30 +413,49 @@ def check_grounding(
 
     Numerals the patient stated (this turn's message and earlier turns')
     are grounded too — echoing the patient's own hour/number is not
-    inventing a fact. A numeral that is neither a tool fact nor a patient
-    echo is ungrounded.
+    inventing a fact. So are numerals the agent / staff stated earlier
+    in this same thread (``assistant_messages``): the model is shown
+    those replies verbatim in its history, and repeating one of their
+    numbers — a confirmed appointment's 9:00, a previously proposed
+    10:00 — is continuing the conversation, not inventing a fact
+    (R1/R5 root-cause fix, 2026-12-07: the verifier used to see a
+    narrower input than the model). Two limits: a PRICE is never
+    grounded by any echo — only a tool fact may state a price — and
+    when ``live_appointments_empty`` is True (this turn's live
+    ``get_my_appointments`` returned zero upcoming appointments) the
+    assistant echo is switched off, so a stale or false prior claim
+    of a booking cannot be repeated into a fact. A numeral that is
+    neither a tool fact nor a history echo is ungrounded.
     """
     echoed = _patient_numerals(patient_messages)
+    assistant_echoed = (
+        set()
+        if live_appointments_empty
+        else _assistant_numerals(assistant_messages)
+    )
+    all_echoed = echoed | assistant_echoed
     for numeral, start, end in _scan_numerals(reply.translate(_ARABIC_INDIC)):
         try:
             value = Decimal(numeral)
         except InvalidOperation:
             return f"ungrounded numeral: {numeral}"
-        # A price claim is never grounded by a patient echo (see
-        # _PRICE_WORDS): only a tool fact may state a price. EXCEPTION:
-        # a correction quotes the patient's wrong number to refute it
-        # ("مش 50، سعره 200") — the quoted number is allowed when the
-        # reply also states the tool-grounded correct number.
-        if value in echoed and not _is_price_context(reply, start, end):
+        # An echo — patient or assistant-history — grounds a
+        # NON-price numeral. A price claim is never grounded by an
+        # echo (see _PRICE_WORDS): only a tool fact may state a price.
+        # EXCEPTION: a correction quotes the patient's wrong number
+        # to refute it ("مش 50، سعره 200") — the quoted number is
+        # allowed when the reply also states the tool-grounded
+        # correct number.
+        if value in all_echoed and not _is_price_context(reply, start, end):
             continue
-        if value in echoed and _is_price_context(reply, start, end):
+        if value in all_echoed and _is_price_context(reply, start, end):
             if _is_correction_echo(
                 reply=reply,
                 start=start,
                 end=end,
                 value=value,
                 facts=facts,
-                echoed=echoed,
+                echoed=all_echoed,
             ):
                 continue
         if not any(_numeral_matches_fact(numeral, fact) for fact in facts):
@@ -385,33 +463,54 @@ def check_grounding(
     return None
 
 
-def check_unsourced_numerals(reply: str, patient_message: str | None) -> str | None:
+def check_unsourced_numerals(
+    reply: str,
+    patient_message: str | list[str] | None = None,
+    assistant_messages: str | list[str] | None = None,
+    live_appointments_empty: bool = False,
+) -> str | None:
     """A failure reason when a run with NO tool facts still states a number.
 
     Called only when the run produced no usable facts (no tool ran, none
     succeeded, or the ones that did returned nothing). Then a numeral has
-    two legitimate sources: ``0`` ("none"), and the patient's own message.
-    "عايز أحجز الساعة 5" -> "تمام، الساعة 5" is an echo, not a claim, and
-    blocking it would silence an innocent confirmation. Anything else is
-    a figure the model produced from nowhere (a price, a closing hour, a
-    duration) and the patient must not receive it.
+    three legitimate sources: ``0`` ("none"), the patient's own messages
+    — this turn's AND earlier turns' (R1 fix, 2026-12-07: the old code
+    accepted an echo of the CURRENT message only, while the model is
+    shown 12 history messages — a patient who said "الساعة 11" last
+    turn and "أبي أحجز بكرة" now had the 11 bounced) — and the agent /
+    staff's own earlier replies in this thread (a confirmed
+    appointment's date/time the agent itself stated). Anything else is
+    a figure the model produced from nowhere (a price, a closing hour,
+    a duration) and the patient must not receive it.
+
+    A price is NEVER grounded by any echo here: with no tool facts at
+    all, a price is always unsourced — even when the patient or the
+    agent stated it earlier in the thread. When
+    ``live_appointments_empty`` is True the assistant echo is switched
+    off (see ``live_appointments_empty``).
 
     Same normalisation as ``check_grounding`` (Arabic-Indic digits and the
     Arabic decimal separator fold first), compared numerically, so "١٤"
     in the patient's message covers a reply that says "14".
     """
     echoed = _patient_numerals(patient_message)
+    assistant_echoed = (
+        set()
+        if live_appointments_empty
+        else _assistant_numerals(assistant_messages)
+    )
+    all_echoed = echoed | assistant_echoed
     folded_reply = reply.translate(_ARABIC_INDIC)
     for numeral, start, end in _scan_numerals(folded_reply):
         try:
             value = Decimal(numeral)
         except InvalidOperation:
             return f"unsourced numeral: {numeral}"
-        # A price claim is never grounded by a patient echo (see
-        # _PRICE_WORDS): with no tool facts at all, a price is always
-        # unsourced.
+        # An echo (patient or assistant-history) grounds a NON-price
+        # numeral. A price claim is never grounded by an echo: with no
+        # tool facts at all, a price is always unsourced.
         if value != 0 and (
-            value not in echoed or _is_price_context(reply, start, end)
+            value not in all_echoed or _is_price_context(reply, start, end)
         ):
             return f"unsourced numeral: {numeral}"
     return None
@@ -483,7 +582,10 @@ def _weekday_words_in(text: str) -> set[int]:
 
 
 def check_bound_grounding(
-    reply: str, tool_calls_made: list[dict], patient_messages=None
+    reply: str,
+    tool_calls_made: list[dict],
+    patient_messages=None,
+    assistant_messages=None,
 ) -> str | None:
     """Bound grounding: numerals bound to the claim they support (P1-3).
 
@@ -495,12 +597,25 @@ def check_bound_grounding(
       tool results (when the results carry one);
     * a doctor name in the reply must appear in a tool result.
     Returns a failure reason, or None.
+
+    ``assistant_messages`` are the agent / staff's earlier replies in
+    this thread; they ground non-price numerals exactly as in
+    ``check_grounding`` (R1/R5 fix). The live-appointments guard is
+    computed from the tool calls here: when this turn's
+    ``get_my_appointments`` returned zero upcoming appointments, the
+    assistant echo is off.
     """
     from app.modules.ai.agents.clinic.ledger import grouped_facts_from_tool_calls
     from datetime import date as _date
     groups = grouped_facts_from_tool_calls(tool_calls_made or [])
     all_facts = [f for g in groups for f in g["facts"]]
-    reason = check_grounding(reply, all_facts, patient_messages)
+    reason = check_grounding(
+        reply,
+        all_facts,
+        patient_messages,
+        assistant_messages,
+        live_appointments_empty(tool_calls_made),
+    )
     if reason is not None:
         return reason
     # --- price binding ---
@@ -562,7 +677,9 @@ def check_bound_grounding(
             continue
         # Correction carve-out (see check_grounding): a patient-echoed
         # price quoted to refute it ("مش 50، سعره 200") is not a price
-        # the reply attributes to any service, so it is not bound.
+        # the reply attributes to any service, so it is not bound. The
+        # echo set covers patient AND assistant-history echoes — an
+        # assistant-stated price quoted to correct it is the same act.
         try:
             _value = Decimal(numeral)
         except InvalidOperation:
@@ -573,7 +690,12 @@ def check_bound_grounding(
             end=end,
             value=_value,
             facts=all_facts,
-            echoed=_patient_numerals(patient_messages),
+            echoed=_patient_numerals(patient_messages)
+            | (
+                set()
+                if live_appointments_empty(tool_calls_made)
+                else _assistant_numerals(assistant_messages)
+            ),
         ):
             continue
         before = reply[:start]
@@ -732,16 +854,30 @@ def check_bound_grounding(
 
 
 def check_numeric_gate(
-    reply: str, tool_calls_made: list[dict], patient_messages=None
+    reply: str,
+    tool_calls_made: list[dict],
+    patient_messages=None,
+    assistant_messages=None,
 ) -> str | None:
     """Zero-LLM numeric gate (P1-7): deterministic, no model call.
 
     Every price/time/date numeral in the draft must appear verbatim
     (bound to its service/day/doctor) in the ledger; when there are no
-    tool facts at all, only a patient echo (or 0) is allowed. This runs
+    tool facts at all, only a history echo (patient or assistant, see
+    ``check_unsourced_numerals``) or 0 is allowed. This runs
     BEFORE the LLM verifier so the most dangerous failure — a wrong
     price or time — is caught without spending a model call.
+
+    ``patient_messages`` / ``assistant_messages`` are the thread's
+    history (this turn + earlier turns). The old no-facts branch
+    passed only ``patient_messages[0]`` — the current message — so a
+    draft echoing a number from an earlier turn was bounced by the
+    gate even after passing grounding (R5 asymmetry).
     """
     if not tool_calls_made:
-        return check_unsourced_numerals(reply, patient_messages[0] if patient_messages else None)
-    return check_bound_grounding(reply, tool_calls_made, patient_messages)
+        return check_unsourced_numerals(
+            reply, patient_messages, assistant_messages
+        )
+    return check_bound_grounding(
+        reply, tool_calls_made, patient_messages, assistant_messages
+    )
