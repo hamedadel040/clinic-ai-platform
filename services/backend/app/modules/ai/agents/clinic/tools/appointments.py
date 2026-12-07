@@ -18,7 +18,12 @@ facts, the model only repeats them:
   ``_slot_within_hours`` / ``_clinic_now`` / ``_parse_starts_at`` names
   below are thin wrappers over it, kept so existing callers keep working.
 * Dates/times reach the model as ready-phrased labels with Western
-  digits (``_slot_label``) — ISO dates are not quotable facts.
+  digits (``_slot_label``) — ISO dates are not quotable facts. The
+  ISO ``starts_at`` still rides beside the label: the model must echo
+  it back into booking args (``parse_starts_at`` is ISO-only), and
+  the ledger grounds its 24h time-of-day as a fact (R2, 2026-12-07),
+  so quoting "15:00" no longer fails grounding the way the label's
+  "3:00 م" never did.
 * Cancel/reschedule look the appointment up BY PHONE (the conversation's
   identity). The patient is never asked for an appointment number.
 * A booking REQUEST (no live slots) is never presented as a confirmed
