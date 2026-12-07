@@ -35,7 +35,6 @@ reply is a new draft that needs its own verification.
 
 from __future__ import annotations
 
-import re
 import uuid
 
 from sqlalchemy import select
@@ -50,12 +49,72 @@ from app.modules.ai.agents.clinic.tools._shared import as_utc_aware
 #: A phone-number-like run: 9+ digits (allowing spaces/dashes), but
 #: not a year (4 digits) or a price (short). Arabic-Indic digits count
 #: too — they are folded to Western digits before matching.
-_PHONE_RUN = re.compile(r"[0-9٠-٩][0-9٠-٩\s\-]{7,}[0-9٠-٩]")
+_PHONE_RUN_CHARS = " \t-"
 
-#: A UUID anywhere in a patient-facing reply is a leak (or a bug).
-_UUID_RE = re.compile(
-    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
-)
+
+def _phone_runs(folded: str) -> list[str]:
+    """Maximal runs of digits/spaces/dashes starting and ending with a digit.
+
+    Plain scanner replacing the old ``[0-9٠-٩][0-9٠-٩\\s\\-]{7,}[0-9٠-٩]``
+    regex. A run ends at the first char that is not a digit, a space, a
+    tab, or a dash; trailing spaces/dashes are trimmed so the run ends
+    with a digit, as the regex's final ``[0-9٠-٩]`` did.
+    """
+    runs: list[str] = []
+    i = 0
+    n = len(folded)
+    while i < n:
+        if "0" <= folded[i] <= "9":
+            start = i
+            while i < n and (
+                "0" <= folded[i] <= "9" or folded[i] in _PHONE_RUN_CHARS
+            ):
+                i += 1
+            end = i
+            while end > start and folded[end - 1] in _PHONE_RUN_CHARS:
+                end -= 1
+            runs.append(folded[start:end])
+        else:
+            i += 1
+    return runs
+
+
+#: Hex digits for the UUID scan.
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _is_uuid_at(text: str, i: int) -> bool:
+    """True when a UUID (8-4-4-4-12 hex, dash-separated) starts at ``i``.
+
+    Callers must guarantee ``i + 36 <= len(text)``.
+    """
+    for length in (8, 4, 4, 4, 12):
+        for j in range(length):
+            if text[i + j] not in _HEX_DIGITS:
+                return False
+        i += length
+        if length != 12:
+            if text[i] != "-":
+                return False
+            i += 1
+    return True
+
+
+def _contains_uuid(text: str) -> bool:
+    """True when the text contains a UUID anywhere.
+
+    Plain scan replacing the old UUID regex; like the regex it has no
+    word boundaries, so a UUID embedded in a longer hex string still
+    matches (the scan finds it starting at the second hex digit).
+    """
+    text = text or ""
+    n = len(text)
+    i = 0
+    while i + 36 <= n:
+        if _is_uuid_at(text, i):
+            return True
+        i += 1
+    return False
 
 #: Wording that claims a booking is confirmed.
 _CONFIRMATION_CLAIMS = (
@@ -220,20 +279,99 @@ def _folded_reply(reply: str | None) -> str:
     return _digits(_fold_arabic(reply or "")).casefold()
 
 
+#: Words that make an hour a time ("11 ص", "11 صباح" — but "11 صباحا"
+#: is NOT: the word after the hour must end there). Every candidate is
+#: tried and the char after it must not be a letter/digit, so a short
+#: word never steals a longer one's match.
+_AM_PM_WORDS = ("صباح", "مساء", "صبح", "مسا", "ص", "م", "am", "pm")
+
+
 def _time_shape_present(folded: str, hour: str) -> bool:
     """True when the folded reply quotes the hour as a time.
 
     Shapes the model actually writes: "الساعه 11", "11:00", "11 ص".
-    The lookahead keeps "11" from matching inside "110", and the
-    "الساعه" prefix keeps a date numeral (e.g. "11 ديسمبر") from
-    passing as the hour.
+    Plain string checks replacing the three old regexes. The
+    "not followed by a digit" guard keeps "11" from matching inside
+    "110", and the "الساعه" prefix keeps a date numeral (e.g.
+    "11 ديسمبر") from passing as the hour.
     """
-    patterns = (
-        rf"الساعه\s*{hour}(?![0-9])",
-        rf"{hour}\s*:\s*\d{{2}}",
-        rf"{hour}\s*(?:ص|م|صباح|مساء|صبح|مسا|am|pm)\b",
-    )
-    return any(re.search(p, folded) for p in patterns)
+    # (a) "الساعه" + optional spaces + hour, not followed by a digit.
+    start = 0
+    while True:
+        idx = folded.find("الساعه", start)
+        if idx < 0:
+            break
+        pos = idx + len("الساعه")
+        while pos < len(folded) and folded[pos].isspace():
+            pos += 1
+        if folded[pos : pos + len(hour)] == hour:
+            after = pos + len(hour)
+            if after >= len(folded) or not folded[after].isdigit():
+                return True
+        start = idx + 1
+    # (b) hour + optional spaces + ':' + optional spaces + 2 digits.
+    start = 0
+    while True:
+        idx = folded.find(hour, start)
+        if idx < 0:
+            break
+        pos = idx + len(hour)
+        while pos < len(folded) and folded[pos].isspace():
+            pos += 1
+        if pos < len(folded) and folded[pos] == ":":
+            pos += 1
+            while pos < len(folded) and folded[pos].isspace():
+                pos += 1
+            if (
+                pos + 1 < len(folded)
+                and folded[pos].isdigit()
+                and folded[pos + 1].isdigit()
+            ):
+                return True
+        start = idx + 1
+    # (c) hour + optional spaces + an am/pm word, word-bounded after it.
+    start = 0
+    while True:
+        idx = folded.find(hour, start)
+        if idx < 0:
+            break
+        pos = idx + len(hour)
+        while pos < len(folded) and folded[pos].isspace():
+            pos += 1
+        for word in _AM_PM_WORDS:
+            if folded[pos : pos + len(word)] == word:
+                after = pos + len(word)
+                if after >= len(folded) or not (
+                    folded[after].isalnum() or folded[after] == "_"
+                ):
+                    return True
+        start = idx + 1
+    return False
+
+
+def _hour_from_iso(iso: str) -> str | None:
+    """The hour of an ISO timestamp, as a plain int string ("9", not "09").
+
+    Replaces the old ``(\\d{1,2}):(\\d{2})`` pattern search: scan
+    for a ':' whose preceding digits are the hour and whose following
+    two digits are the minutes. A longer digit run before the colon
+    contributes its last two digits, as the regex's leftmost match did.
+    """
+    s = iso or ""
+    for ci, ch in enumerate(s):
+        if ch != ":":
+            continue
+        j = ci - 1
+        digits = ""
+        while j >= 0 and s[j].isdigit():
+            digits = s[j] + digits
+            j -= 1
+        if not digits:
+            continue
+        minutes = s[ci + 1 : ci + 3]
+        if len(minutes) == 2 and minutes.isdigit():
+            return str(int(digits[-2:]))
+    return None
 
 
 def latest_proposal(tool_calls_made: list | None) -> dict | None:
@@ -282,10 +420,7 @@ def proposal_presented(reply: str | None, tool_calls_made: list | None) -> bool 
     # The time the patient must be shown: the new slot for book /
     # reschedule, the existing slot for a cancellation proposal.
     iso = proposal.get("new_starts_at") or proposal.get("starts_at") or ""
-    hour = None
-    match = re.search(r"(\d{1,2}):(\d{2})", str(iso))
-    if match:
-        hour = str(int(match.group(1)))
+    hour = _hour_from_iso(str(iso))
     referenced = False
     if hour is not None and _time_shape_present(folded, hour):
         referenced = True
@@ -477,11 +612,11 @@ async def verify_reply(
     if draft_contains_medical_advice(reply):
         return "medical_advice"
     # 4. No PII leak.
-    if _UUID_RE.search(reply):
+    if _contains_uuid(reply):
         return "pii:uuid"
     own_phones = {_digits(p) for p in (clinic_phones or []) if p}
-    for match in _PHONE_RUN.finditer(_digits(reply)):
-        digits = re.sub(r"[\s\-]", "", match.group(0))
+    for run in _phone_runs(_digits(reply)):
+        digits = "".join(ch for ch in run if ch not in " \t-")
         if len(digits) < 9:
             continue
         # The clinic's own published phones are public facts, not a leak.

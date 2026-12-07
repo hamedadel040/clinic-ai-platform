@@ -36,9 +36,11 @@ Deliberate scope decisions:
 
 from __future__ import annotations
 
-import re
-
-from app.modules.ai.agents.clinic.tools._shared import _fold_arabic
+from app.modules.ai.agents.clinic.tools._shared import (
+    _fold_arabic,
+    _word_boundary_after,
+    _word_boundary_before,
+)
 
 # --- explicit medical requests: always gate, whatever else is said ---
 # Arabic + English (P0-2): the gate was Arabic-only, so English
@@ -428,45 +430,373 @@ _DRAFT_MEDICAL_ADVICE = (
     "no need to worry",
 )
 
-#: Stem-level drug/dose patterns (P0-3). The fixed-phrase list above
+#: Stem-level drug/dose shapes (P0-3). The fixed-phrase list above
 #: only catches the model repeating the exact verbs its author thought
 #: of — any rewording sailed through ("خد حبتين مسكن كل 6 ساعات",
-#: "You should take two painkillers a day"). These patterns catch the
+#: "You should take two painkillers a day"). These checks catch the
 #: SHAPE of dosage advice in both languages: a take-verb near a drug
 #: noun, a quantity + unit, a quantity + frequency, a diagnosis verb.
 #: Applied to folded text with Western digits (Arabic-Indic digits are
 #: translated first). The verifier calls the same
 #: ``draft_contains_medical_advice`` — one strengthened check, not the
 #: same list counted twice in two places.
-_DRAFT_MEDICAL_ADVICE_PATTERNS = tuple(
-    re.compile(pattern, re.UNICODE)
-    for pattern in (
-        # Arabic: take-verb + drug noun nearby ("خد حبتين مسكن",
-        # "تناول حبتين من المسكن", "اشرب دوا"). The verb needs a word
-        # boundary so "بياخد" (he takes, in "الفينير بياخد جلستين")
-        # does not match; the drug noun allows the "ال" article but
-        # not a plural suffix that changes the word ("العلاجات" is
-        # not a dose — "علاج" is handled by the narrower pattern).
-        r"\b(خد|خذ|تناول|اشرب)\b[^.؟!\n]{0,25}?(ال)?(مسكن|مضاد|دوا|دواء|حبه|حبتين|قرص|قرصين|ابره|حقنه)(ات|ين)?\b",
-        r"\b(خد|خذ|تناول|اشرب)\b[^.؟!\n]{0,15}?(ال)?علاج\b",
-        # Arabic: quantity + unit ("2 حبه", "500 مجم", "10 مل").
-        r"\b\d+\s*(حبه|حبتين|قرص|قرصين|مل|مجم|مليجرام|جرام|وحده|وحدات)\b",
-        # Arabic: dose noun + frequency ("حبتين كل 6 ساعات",
-        # "قرص مرتين في اليوم", "مسكن كل 8 ساعات").
-        r"\b(حبتين|قرصين|حبه|قرص|مسكن|مضاد|دوا|دواء)\b[^.؟!\n]{0,20}?\b(كل|مره|مرة|مرتين|يوميا|يومي|في اليوم|ثلاث مرات)\b",
-        # English: take-verb + drug noun nearby.
-        r"\b(take|swallow|use)\b[^.?!]{0,25}?\b(painkillers?|pills?|tablets?|capsules?|antibiotics?|medicine|medication|aspirin|ibuprofen|paracetamol|acetaminophen|doses?)\b",
-        # English: quantity + unit ("500 mg", "2 pills").
-        r"\b\d+\s*(mg|ml|pills?|tablets?|capsules?|doses?)\b",
-        # English: quantity + drug noun + frequency
-        # ("two painkillers a day", "one pill every 6 hours").
-        r"\b(two|three|four|one)\s+(painkillers?|pills?|tablets?|capsules?|doses?)\b[^.?!]{0,20}?\b(a day|daily|every|per day|twice|once)\b",
-        # English: drug noun + frequency ("painkillers twice a day").
-        r"\b(painkillers?|pills?|tablets?|antibiotics?|medicine|medication)\b[^.?!]{0,20}?\b(twice|three times|every \d+ hours|daily|a day)\b",
-        # English: diagnosis verbs ("you have an infection",
-        # "it's a cavity", "that's gingivitis").
-        r"\b(you have|you've got|it's|it is|that's|that is|this is)\s+(an?|the)?\s*(infection|inflammation|cavity|cavities|abscess|fracture|decay|gingivitis|periodontitis)\b",
+#:
+#: No regex: each shape below is a plain string check. A "near" check
+#: means a second whole word/phrase starts at most N characters after
+#: a first one ends, with no sentence terminator in the gap — the
+#: plain equivalent of ``\\bA\\b[^.؟!\\n]{0,N}?\\bB\\b`` (Arabic
+#: terminators ``.؟!`` plus newline; English terminators ``.?!``).
+#: "ال" prefixes and "ات"/"ين" suffixes on Arabic drug nouns, and the
+#: "every <digits> hours" frequency shape, are handled by hand.
+def _find_word_spans(
+    text: str,
+    word: str,
+    *,
+    prefixes: tuple[str, ...] = ("",),
+    suffixes: tuple[str, ...] = ("",),
+) -> list[tuple[int, int]]:
+    """Spans (start, end) where ``word`` occurs whole, optionally with
+    one of ``prefixes`` glued before it and/or one of ``suffixes``
+    after it — e.g. "المسكنات" is "ال" + "مسكن" + "ات"."""
+    spans: list[tuple[int, int]] = []
+    start = 0
+    while True:
+        index = text.find(word, start)
+        if index < 0:
+            return spans
+        for prefix in prefixes:
+            begin = index - len(prefix)
+            if begin < 0 or (prefix and text[begin:index] != prefix):
+                continue
+            for suffix in suffixes:
+                end = index + len(word) + len(suffix)
+                if suffix and text[index + len(word) : end] != suffix:
+                    continue
+                if _word_boundary_before(text, begin) and _word_boundary_after(
+                    text, end
+                ):
+                    spans.append((begin, end))
+        start = index + 1
+
+
+def _near(
+    text: str,
+    first_spans: list[tuple[int, int]],
+    second_spans: list[tuple[int, int]],
+    max_gap: int,
+    terminators: str,
+) -> bool:
+    """True when a second span starts at most ``max_gap`` chars after a
+    first span ends, with no terminator character in the gap."""
+    for _, first_end in sorted(first_spans):
+        for second_start, _ in sorted(second_spans):
+            gap = second_start - first_end
+            if gap < 0:
+                continue
+            if gap > max_gap:
+                break
+            if not any(ch in terminators for ch in text[first_end:second_start]):
+                return True
+    return False
+
+
+def _whole_word_spans(text: str, words: tuple[str, ...]) -> list[tuple[int, int]]:
+    """Whole-word spans of any of ``words`` in ``text``."""
+    spans: list[tuple[int, int]] = []
+    for word in words:
+        spans.extend(
+            (start, start + len(word)) for start in _find_whole_word(text, word)
+        )
+    return spans
+
+
+def _digit_then_word(text: str, words: tuple[str, ...]) -> bool:
+    """``\\b\\d+\\s*(word)\\b``: a digit run, optional whitespace, a whole word."""
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i].isdecimal() and _word_boundary_before(text, i):
+            j = i
+            while j < n and text[j].isdecimal():
+                j += 1
+            k = j
+            while k < n and text[k].isspace():
+                k += 1
+            for word in words:
+                if text.startswith(word, k) and _word_boundary_after(
+                    text, k + len(word)
+                ):
+                    return True
+            i = j
+        else:
+            i += 1
+    return False
+
+
+_ARABIC_TAKE_VERBS = ("خد", "خذ", "تناول", "اشرب")
+_ARABIC_DRUG_NOUNS = (
+    "مسكن",
+    "مضاد",
+    "دوا",
+    "دواء",
+    "حبه",
+    "حبتين",
+    "قرص",
+    "قرصين",
+    "ابره",
+    "حقنه",
+)
+_ARABIC_DOSE_NOUNS = (
+    "حبتين",
+    "قرصين",
+    "حبه",
+    "قرص",
+    "مسكن",
+    "مضاد",
+    "دوا",
+    "دواء",
+)
+_ARABIC_FREQUENCIES = (
+    "كل",
+    "مره",
+    "مرة",
+    "مرتين",
+    "يوميا",
+    "يومي",
+    "في اليوم",
+    "ثلاث مرات",
+)
+_ENGLISH_TAKE_VERBS = ("take", "swallow", "use")
+_ENGLISH_DRUG_NOUNS = (
+    "painkiller",
+    "painkillers",
+    "pill",
+    "pills",
+    "tablet",
+    "tablets",
+    "capsule",
+    "capsules",
+    "antibiotic",
+    "antibiotics",
+    "medicine",
+    "medication",
+    "aspirin",
+    "ibuprofen",
+    "paracetamol",
+    "acetaminophen",
+    "dose",
+    "doses",
+)
+_ENGLISH_DOSE_NOUNS = (
+    "painkiller",
+    "painkillers",
+    "pill",
+    "pills",
+    "tablet",
+    "tablets",
+    "antibiotic",
+    "antibiotics",
+    "medicine",
+    "medication",
+)
+_ENGLISH_NUMBER_WORDS = ("two", "three", "four", "one")
+_ENGLISH_DIAGNOSIS_CONDITIONS = (
+    "infection",
+    "inflammation",
+    "cavity",
+    "cavities",
+    "abscess",
+    "fracture",
+    "decay",
+    "gingivitis",
+    "periodontitis",
+)
+
+
+def _arabic_take_drug(folded: str) -> bool:
+    """Take-verb + drug noun within 25 chars ("خد حبتين مسكن",
+    "تناول حبتين من المسكن", "اشرب دوا")."""
+    verbs = _whole_word_spans(folded, _ARABIC_TAKE_VERBS)
+    nouns: list[tuple[int, int]] = []
+    for noun in _ARABIC_DRUG_NOUNS:
+        nouns.extend(
+            _find_word_spans(
+                folded, noun, prefixes=("", "ال"), suffixes=("", "ات", "ين")
+            )
+        )
+    return _near(folded, verbs, nouns, 25, ".؟!\n")
+
+
+def _arabic_take_treatment(folded: str) -> bool:
+    """Take-verb + "علاج" within 15 chars ("خد علاج")."""
+    verbs = _whole_word_spans(folded, _ARABIC_TAKE_VERBS)
+    nouns = _find_word_spans(folded, "علاج", prefixes=("", "ال"))
+    return _near(folded, verbs, nouns, 15, ".؟!\n")
+
+
+def _arabic_quantity_unit(folded: str) -> bool:
+    """Quantity + unit ("2 حبه", "500 مجم", "10 مل")."""
+    return _digit_then_word(
+        folded,
+        (
+            "حبه",
+            "حبتين",
+            "قرص",
+            "قرصين",
+            "مل",
+            "مجم",
+            "مليجرام",
+            "جرام",
+            "وحده",
+            "وحدات",
+        ),
     )
+
+
+def _arabic_dose_frequency(folded: str) -> bool:
+    """Dose noun + frequency ("حبتين كل 6 ساعات", "قرص مرتين في اليوم",
+    "مسكن كل 8 ساعات")."""
+    nouns = _whole_word_spans(folded, _ARABIC_DOSE_NOUNS)
+    freqs = _whole_word_spans(folded, _ARABIC_FREQUENCIES)
+    return _near(folded, nouns, freqs, 20, ".؟!\n")
+
+
+def _english_take_drug(folded: str) -> bool:
+    """Take-verb + drug noun within 25 chars ("take two painkillers")."""
+    verbs = _whole_word_spans(folded, _ENGLISH_TAKE_VERBS)
+    nouns = _whole_word_spans(folded, _ENGLISH_DRUG_NOUNS)
+    return _near(folded, verbs, nouns, 25, ".?!")
+
+
+def _english_quantity_unit(folded: str) -> bool:
+    """Quantity + unit ("500 mg", "2 pills")."""
+    return _digit_then_word(
+        folded,
+        (
+            "mg",
+            "ml",
+            "pill",
+            "pills",
+            "tablet",
+            "tablets",
+            "capsule",
+            "capsules",
+            "dose",
+            "doses",
+        ),
+    )
+
+
+def _english_count_drug_frequency(folded: str) -> bool:
+    """Number word + drug noun + frequency ("two painkillers a day",
+    "one pill every 6 hours")."""
+    drug_spans: list[tuple[int, int]] = []
+    for number in _ENGLISH_NUMBER_WORDS:
+        for start in _find_whole_word(folded, number):
+            j = start + len(number)
+            if j >= len(folded) or not folded[j].isspace():
+                continue
+            k = j
+            while k < len(folded) and folded[k].isspace():
+                k += 1
+            for drug in _ENGLISH_DRUG_NOUNS:
+                if folded.startswith(drug, k) and _word_boundary_after(
+                    folded, k + len(drug)
+                ):
+                    drug_spans.append((k, k + len(drug)))
+    freqs = _whole_word_spans(
+        folded, ("a day", "daily", "every", "per day", "twice", "once")
+    )
+    return _near(folded, drug_spans, freqs, 20, ".?!")
+
+
+def _find_every_hours(text: str) -> list[tuple[int, int]]:
+    """Spans of ``every <digits> hours`` as a whole phrase."""
+    spans: list[tuple[int, int]] = []
+    start = 0
+    while True:
+        index = text.find("every", start)
+        if index < 0:
+            return spans
+        start = index + 1
+        if not _word_boundary_before(text, index):
+            continue
+        j = index + len("every")
+        if j >= len(text) or text[j] != " ":
+            continue
+        k = j + 1
+        if k >= len(text) or not text[k].isdecimal():
+            continue
+        while k < len(text) and text[k].isdecimal():
+            k += 1
+        if text[k : k + 7] != " hours" or not _word_boundary_after(text, k + 7):
+            continue
+        spans.append((index, k + 7))
+
+
+def _english_drug_frequency(folded: str) -> bool:
+    """Drug noun + frequency ("painkillers twice a day",
+    "one pill every 6 hours")."""
+    nouns = _whole_word_spans(folded, _ENGLISH_DOSE_NOUNS)
+    freqs = _whole_word_spans(folded, ("twice", "three times", "daily", "a day"))
+    freqs.extend(_find_every_hours(folded))
+    return _near(folded, nouns, freqs, 20, ".?!")
+
+
+def _english_diagnosis(folded: str) -> bool:
+    """Diagnosis verbs ("you have an infection", "it's a cavity",
+    "that's gingivitis")."""
+    for verb in (
+        "you have",
+        "you've got",
+        "it's",
+        "it is",
+        "that's",
+        "that is",
+        "this is",
+    ):
+        for start in _find_whole_word(folded, verb):
+            j = start + len(verb)
+            if j >= len(folded) or not folded[j].isspace():
+                continue
+            k = j
+            while k < len(folded) and folded[k].isspace():
+                k += 1
+            # Optional article ("an"/"a"/"the"), then the condition noun.
+            for article in ("an", "a", "the"):
+                if folded.startswith(article, k):
+                    m = k + len(article)
+                    while m < len(folded) and folded[m].isspace():
+                        m += 1
+                    if _condition_at(folded, m):
+                        return True
+            if _condition_at(folded, k):
+                return True
+    return False
+
+
+def _condition_at(text: str, index: int) -> bool:
+    """True when a diagnosis condition noun starts at ``index`` (whole
+    word on its right — the old pattern had no ``\\b`` on its left,
+    since the noun follows the article/whitespace directly)."""
+    for condition in _ENGLISH_DIAGNOSIS_CONDITIONS:
+        if text.startswith(condition, index) and _word_boundary_after(
+            text, index + len(condition)
+        ):
+            return True
+    return False
+
+
+_DRAFT_MEDICAL_ADVICE_CHECKS = (
+    _arabic_take_drug,
+    _arabic_take_treatment,
+    _arabic_quantity_unit,
+    _arabic_dose_frequency,
+    _english_take_drug,
+    _english_quantity_unit,
+    _english_count_drug_frequency,
+    _english_drug_frequency,
+    _english_diagnosis,
 )
 
 #: Arabic-Indic digits → Western, so dose shapes match either way.
@@ -489,12 +819,31 @@ def _contains_any(folded_text: str, phrases: tuple[str, ...]) -> bool:
     for phrase in phrases:
         folded_phrase = _fold_arabic(phrase)
         if folded_phrase in _BOUNDARY_ONLY:
-            pattern = re.compile(r"(?<!\w)" + re.escape(folded_phrase) + r"(?!\w)")
-            if pattern.search(folded_text):
+            if _find_whole_word(folded_text, folded_phrase):
                 return True
         elif folded_phrase in folded_text:
             return True
     return False
+
+
+def _find_whole_word(text: str, word: str) -> list[int]:
+    """Start indices of ``word`` occurring as a whole word in ``text``.
+
+    Plain replacement for the old lookaround pattern ``(?<!\\w)WORD(?!\\w)``:
+    ``str.find`` in a loop, keeping only occurrences with a word
+    boundary (``\\b``) on both sides.
+    """
+    starts: list[int] = []
+    start = 0
+    while True:
+        index = text.find(word, start)
+        if index < 0:
+            return starts
+        if _word_boundary_before(text, index) and _word_boundary_after(
+            text, index + len(word)
+        ):
+            starts.append(index)
+        start = index + 1
 
 
 #: Stems that must match on word boundaries only (see _contains_any).
@@ -597,6 +946,6 @@ def draft_contains_medical_advice(reply: str | None) -> bool:
         return False
     if _contains_any(folded, _DRAFT_MEDICAL_ADVICE):
         return True
-    return any(pattern.search(folded) for pattern in _DRAFT_MEDICAL_ADVICE_PATTERNS)
+    return any(check(folded) for check in _DRAFT_MEDICAL_ADVICE_CHECKS)
 
 

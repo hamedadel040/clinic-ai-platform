@@ -27,7 +27,6 @@ replaces the old one.
 from __future__ import annotations
 
 import hashlib
-import re
 import uuid
 from datetime import datetime
 
@@ -202,11 +201,25 @@ def _tokens(text: str | None) -> list[str]:
     apostrophe is kept so "don't" stays one token. Punctuation and
     whitespace are the only separators — "هلا" is one token (≠ "لا"),
     "booking" is one token (≠ "ok").
+
+    Plain scanner replacing the old ``[\\w']+`` find-all: a token is
+    a maximal run of word characters (``str.isalnum()`` or ``_``, the
+    same set ``\\w`` matches) plus apostrophes.
     """
     from app.modules.ai.agents.clinic.tools._shared import _fold_arabic
 
     folded = _fold_arabic((text or "").strip().lower())
-    return re.findall(r"[\w']+", folded, flags=re.UNICODE)
+    tokens: list[str] = []
+    current: list[str] = []
+    for ch in folded:
+        if ch.isalnum() or ch == "_" or ch == "'":
+            current.append(ch)
+        elif current:
+            tokens.append("".join(current))
+            current = []
+    if current:
+        tokens.append("".join(current))
+    return tokens
 
 
 def _first_index(tokens: list[str], wanted: frozenset) -> int | None:

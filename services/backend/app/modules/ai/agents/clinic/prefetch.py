@@ -35,7 +35,6 @@ tool loop, which is the pre-existing behaviour.
 
 from __future__ import annotations
 
-import re
 import time
 import uuid
 from datetime import UTC, date, datetime, timedelta
@@ -49,6 +48,8 @@ from app.modules.ai.agents.clinic.tools._shared import (
     _fold_arabic,
     _strip_clitic,
     _word_arms,
+    _word_boundary_after,
+    _word_boundary_before,
 )
 from app.modules.ai.agents.clinic.tools._shared import ToolContext
 
@@ -76,18 +77,57 @@ _RELATIVE_DAY_WORDS: tuple[tuple[str, int], ...] = (
     ("today", 0),
 )
 
-_ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+def _find_iso_date(text: str) -> str | None:
+    """First YYYY-MM-DD shaped token in ``text``, or None.
 
-
-#: Punctuation stripped before word matching: a trailing "؟" would
-#: otherwise glue itself to the word ("الفينير؟" never equals
-#: "فينير"). Letters kept are Arabic letters, Latin letters, digits.
-_PUNCTUATION_RE = re.compile(r"[^0-9a-zA-Z\u0621-\u064A]+")
+    Plain replacement for the old ``\\b(\\d{4}-\\d{2}-\\d{2})\\b`` pattern:
+    4 digits, '-', 2 digits, '-', 2 digits, with a word boundary on
+    both ends. ``\\d`` is a Unicode decimal digit — ``str.isdecimal``
+    is the same set. Only the SHAPE is checked here; ``parse_day``
+    validates it as a real date.
+    """
+    n = len(text)
+    i = 0
+    while i + 10 <= n:
+        if text[i].isdecimal() and _word_boundary_before(text, i):
+            candidate = text[i : i + 10]
+            if (
+                candidate[4] == "-"
+                and candidate[7] == "-"
+                and candidate[1].isdecimal()
+                and candidate[2].isdecimal()
+                and candidate[3].isdecimal()
+                and candidate[5].isdecimal()
+                and candidate[6].isdecimal()
+                and candidate[8].isdecimal()
+                and candidate[9].isdecimal()
+                and _word_boundary_after(text, i + 10)
+            ):
+                return candidate
+        i += 1
+    return None
 
 
 def _words(text: str) -> list[str]:
-    """Words of a text, punctuation stripped, in order."""
-    return _PUNCTUATION_RE.sub(" ", text or "").split()
+    """Words of a text, punctuation stripped, in order.
+
+    Plain replacement for the old ``[^0-9a-zA-Z\\u0621-\\u064A]+``
+    substitution followed by ``split()``: a character is kept iff it is an ASCII
+    letter/digit or an Arabic letter in the range \\u0621-\\u064A;
+    anything else is a separator.
+    """
+    kept: list[str] = []
+    for ch in text or "":
+        if (
+            ("a" <= ch <= "z")
+            or ("A" <= ch <= "Z")
+            or ("0" <= ch <= "9")
+            or ("\u0621" <= ch <= "\u064a")
+        ):
+            kept.append(ch)
+        else:
+            kept.append(" ")
+    return "".join(kept).split()
 
 
 def _message_words(text: str) -> set[str]:
@@ -284,10 +324,10 @@ def parse_day(text: str, *, now: datetime | None = None) -> str | None:
         if word in folded:
             base = now or datetime.now(UTC)
             return (base + timedelta(days=offset)).date().isoformat()
-    match = _ISO_DATE_RE.search(text or "")
+    match = _find_iso_date(text or "")
     if match:
         try:
-            return date.fromisoformat(match.group(1)).isoformat()
+            return date.fromisoformat(match).isoformat()
         except ValueError:
             return None
     # P1-4 code-side weekday resolver: a weekday word resolves to its

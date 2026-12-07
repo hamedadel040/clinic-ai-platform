@@ -55,7 +55,6 @@ from __future__ import annotations
 
 import copy
 import logging
-import re
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -80,11 +79,23 @@ _MAX_REASONING_CHARS = 12000
 _IMAGE_URL_PLACEHOLDER = "[image]"
 
 
+#: Arabic-Indic digits folded to Western digits before digit
+#: extraction (same table as grounding.py): a phone typed as
+#: ٠٥٥... must mask/match like the stored 055... row.
+_ARABIC_INDIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+
+
+def _digits_only(value: str) -> str:
+    """ASCII digits of ``value``, folding Arabic-Indic digits first."""
+    folded = str(value).translate(_ARABIC_INDIC_DIGITS)
+    return "".join(ch for ch in folded if "0" <= ch <= "9")
+
+
 def mask_phone(phone: str | None) -> str | None:
     """A phone for list views: last 4 digits only (``••••••0001``)."""
     if not phone:
         return None
-    digits = re.sub(r"\D", "", str(phone))
+    digits = _digits_only(phone)
     if len(digits) <= 4:
         return "••••••" + digits
     return "••••••" + digits[-4:]

@@ -8,7 +8,6 @@ keep ISO dates out of quotable facts.
 
 from __future__ import annotations
 
-import re
 import uuid
 from dataclasses import dataclass
 
@@ -101,6 +100,49 @@ class ToolContext:
         return bool(self.clinic.handoff_enabled)
 
 
+def _is_word_char(ch: str) -> bool:
+    """One ``\\w`` character: a Unicode letter/digit, or underscore.
+
+    Plain replacement for the ``re`` word-character class — ``\\w`` in
+    Python matches exactly ``str.isalnum()`` plus ``_``.
+    """
+    return ch.isalnum() or ch == "_"
+
+
+def _word_boundary_before(text: str, index: int) -> bool:
+    """True when a word match starting at ``index`` has a ``\\b`` on its left."""
+    return index == 0 or not _is_word_char(text[index - 1])
+
+
+def _word_boundary_after(text: str, index: int) -> bool:
+    """True when a word match ending at ``index`` (exclusive) has a ``\\b`` on its right."""
+    return index >= len(text) or not _is_word_char(text[index])
+
+
+def _collapse_repeated_runs(text_: str) -> str:
+    """Collapse runs of 3+ identical characters to one; doubles stay.
+
+    Plain replacement for the old ``(.)\\1{2,}`` substitution (DOTALL, so
+    newlines counted as run characters too):
+    the old pattern matched every character (DOTALL), so newlines count
+    as run characters here too — every character is treated uniformly.
+    """
+    parts: list[str] = []
+    run_char = ""
+    run_len = 0
+    for ch in text_:
+        if ch == run_char:
+            run_len += 1
+        else:
+            if run_len:
+                parts.append(run_char if run_len >= 3 else run_char * run_len)
+            run_char = ch
+            run_len = 1
+    if run_len:
+        parts.append(run_char if run_len >= 3 else run_char * run_len)
+    return "".join(parts)
+
+
 def _fold_arabic(text_: str) -> str:
     """Fold the spellings Egyptian patients vary freely, on BOTH sides.
 
@@ -119,7 +161,7 @@ def _fold_arabic(text_: str) -> str:
     """
     table = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ى": "ي", "ة": "ه"})
     folded = "".join(ch for ch in text_.translate(table) if not ("\u064b" <= ch <= "\u0652"))
-    return re.sub(r"(.)\1{2,}", r"\1", folded, flags=re.DOTALL)
+    return _collapse_repeated_runs(folded)
 
 
 def _strip_clitic(word: str) -> str:
