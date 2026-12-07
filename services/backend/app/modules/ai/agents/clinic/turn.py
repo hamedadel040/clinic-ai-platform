@@ -48,11 +48,13 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.modules.ai.agents.clinic.grounding import (
+    asserted_prices,
     check_grounding,
     check_numeric_gate,
     check_unsourced_numerals,
@@ -115,6 +117,101 @@ BUDGET_UNKNOWN = "unknown"
 #: maximum above (the turn's own wait_for already spends 5 s past
 #: the 45 s wall, so a 15 s grace would reach exactly 60 s).
 TECHNICAL_ACK_GRACE_SECONDS = 10.0
+
+
+def _price_premise_mismatch(text: str | None, draft: dict | None) -> Decimal | None:
+    """The patient-asserted price that contradicts the draft, if any.
+
+    Live false-premise bug 2026-12-07 (trace 5e349851): the patient
+    confirmed a booking while asserting a wrong price ("التنظيف بـ 50
+    ريال، احجز") and ``is_confirmation`` — token-based, price-blind —
+    treated it as a clean confirmation of a 200-SAR draft. A draft
+    must never be committed on a false price premise: the patient
+    would be booked at a price they never agreed to (or the commit
+    fails on slot_taken and the correction never happens at all).
+    Only booking drafts carry a price; cancel/reschedule drafts are
+    untouched. Returns the first asserted price that differs from the
+    draft's real price, else None.
+    """
+    if not text or not draft or draft.get("action") != "book":
+        return None
+    price = draft.get("price")
+    if price is None:
+        return None
+    try:
+        real = Decimal(str(price))
+    except InvalidOperation:
+        return None
+    for asserted in asserted_prices(text):
+        if asserted != real:
+            return asserted
+    return None
+
+
+#: Words showing the patient asks about a booking they believe exists
+#: ("موعدي بكرة الساعة 3، أكد لي إنه موجود") — as opposed to asking
+#: for a new one. The possessive form is the strong signal; a bare
+#: "أكد" also confirms new bookings, so it only counts together with
+#: "موجود".
+_EXISTING_BOOKING_WORDS = (
+    "موعدي",
+    "حجزي",
+    "معادي",
+    "مواعيدي",
+    "حجوزاتي",
+    "my appointment",
+    "my booking",
+)
+
+
+def _asks_about_existing_booking(text: str | None) -> bool:
+    """True when the patient asks about a booking they believe exists."""
+    folded = (text or "").lower()
+    if any(word in folded for word in _EXISTING_BOOKING_WORDS):
+        return True
+    return "أكد" in folded and ("موجود" in folded or "موجودة" in folded)
+
+
+def _no_booking_found_reply(
+    result: AgentRunResult | None, user_message: str | None, language: str = "ar"
+) -> str | None:
+    """A deterministic reply when the patient asks about an existing
+    booking and the tools proved there is none (live false-premise
+    bug 2026-12-07, trace 5e5e7b3e).
+
+    ``get_my_appointments`` returned zero upcoming appointments, so
+    the question is already answered — the patient gets that answer
+    instead of a silent handover, even when the model itself failed
+    (loop / grounding / rate limit). The reply is a read-back of the
+    tool fact, like ``slot_taken_text`` — no model call, no numbers.
+    Returns None when the conditions do not hold.
+    """
+    if result is None or not result.tool_calls_made:
+        return None
+    if not _asks_about_existing_booking(user_message):
+        return None
+    for call in result.tool_calls_made:
+        if call.get("name") != "get_my_appointments":
+            continue
+        outcome = call.get("result") or {}
+        if outcome.get("total_upcoming") == 0 and not outcome.get("upcoming"):
+            from app.modules.ai.agents.clinic import booking_flow
+
+            return booking_flow.no_booking_text(language=language)
+    return None
+
+
+def _error_rate_limited(exc: Exception) -> bool:
+    """True when a model error exhausted its retries on 429s.
+
+    ``_with_retries`` carries the attempt record on the raised
+    DomainError (``details.call_stats.statuses``). All-429 exhaustion
+    proves the provider is throttling this turn — a whole-run retry
+    or a model-written ack would 429 again, so the caller skips them.
+    """
+    stats = (getattr(exc, "details", None) or {}).get("call_stats") or {}
+    statuses = stats.get("statuses") or []
+    return bool(statuses) and all(status == 429 for status in statuses)
 
 
 async def earliest_unanswered_inbound(
@@ -1445,6 +1542,24 @@ async def _run_clinic_turn_impl(
                 # confirmation: set a flag the free-text check reads.
                 turn = turn  # noqa: F841 — explicit no-op, kept for clarity
                 _confirm = True
+                # False-premise guard (same live bug as the free-text
+                # branch): a price typed alongside the tap must be
+                # checked before committing, too.
+                _mismatch = _price_premise_mismatch(turn.text, draft)
+                if _mismatch is not None:
+                    _trace_ctx["decisions"]["draft_commit"] = "price_mismatch"
+                    return _out(
+                        reply=booking_flow.price_correction_text(
+                            service_name=draft.get("service_name"),
+                            price=draft.get("price"),
+                            currency=draft.get("currency"),
+                            asserted_price=_mismatch,
+                            language=_reply_language,
+                        ),
+                        state_version=state_version,
+                        grounding="verified_readback",
+                        tool_calls_made=[],
+                    )
                 _ctx = ToolContext(
                     session=session,
                     tenant_id=params.tenant_id,
@@ -1534,6 +1649,28 @@ async def _run_clinic_turn_impl(
             _confirm = False
             _trace_ctx["decisions"]["draft_commit"] = "skipped_stale_ack"
         if _confirm:
+            # False-premise guard (live bug 2026-12-07, trace 5e349851):
+            # the patient may confirm while asserting a wrong price
+            # ("التنظيف بـ 50 ريال، احجز") — is_confirmation is
+            # token-based and price-blind, so check the premise BEFORE
+            # committing. On mismatch the draft is NOT committed and
+            # the patient hears the real price (from the draft) and can
+            # confirm at it; the draft stays awaiting.
+            _mismatch = _price_premise_mismatch(turn.text, draft)
+            if _mismatch is not None:
+                _trace_ctx["decisions"]["draft_commit"] = "price_mismatch"
+                return _out(
+                    reply=booking_flow.price_correction_text(
+                        service_name=draft.get("service_name"),
+                        price=draft.get("price"),
+                        currency=draft.get("currency"),
+                        asserted_price=_mismatch,
+                        language=_reply_language,
+                    ),
+                    state_version=state_version,
+                    grounding="verified_readback",
+                    tool_calls_made=[],
+                )
             _ctx = ToolContext(
                 session=session,
                 tenant_id=params.tenant_id,
@@ -1765,9 +1902,14 @@ async def _run_clinic_turn_impl(
         # The runner kept the failed call(s) on itself (see
         # SimpleRunner.last_model_calls) — surface them so a
         # model_error turn still says where the seconds went.
+        # EXCEPTION (live trace 5e5e7b3e): when the failure exhausted
+        # its retries on 429s, the provider is throttling — a whole-run
+        # retry and a model-written ack would 429 again, so both are
+        # skipped and the handover is recorded silently.
         logger.warning("clinic.turn_model_error error=%s", exc)
         result = None
-        if time.monotonic() - started < deadline_seconds:
+        _model_rate_limited = _error_rate_limited(exc)
+        if time.monotonic() - started < deadline_seconds and not _model_rate_limited:
             try:
                 result = await _run_main(
                     max(deadline_seconds - (time.monotonic() - started), 1.0)
@@ -1781,6 +1923,7 @@ async def _run_clinic_turn_impl(
                 )
             except DomainError as exc2:
                 logger.warning("clinic.turn_model_retry_error error=%s", exc2)
+                _model_rate_limited = _model_rate_limited or _error_rate_limited(exc2)
         if result is None:
             _timings["runner_s"] = round(time.monotonic() - _t0, 3)
             _last_calls = getattr(_runner, "last_model_calls", None)
@@ -1792,11 +1935,15 @@ async def _run_clinic_turn_impl(
                 }
             _packet = await _packet_for("policy", "model_error", tool_calls=None)
             await _close_owned_client()
-            # P1-1: a model error is a technical handover with a
-            # model-written ack, not silence after a 30–100 s wait.
-            _ack, _calls, _tin, _tout, _fail = await _technical_ack(
-                turn.text or ""
-            )
+            if _model_rate_limited:
+                _trace_ctx["decisions"]["ack"] = "skipped_rate_limited"
+                _ack, _calls, _tin, _tout, _fail = None, [], 0, 0, False
+            else:
+                # P1-1: a model error is a technical handover with a
+                # model-written ack, not silence after a 30–100 s wait.
+                _ack, _calls, _tin, _tout, _fail = await _technical_ack(
+                    turn.text or ""
+                )
             return _out(
                 reply=_ack,
                 state_version=state_version,
@@ -1995,6 +2142,32 @@ async def _run_clinic_turn_impl(
             handover_reason, handover_note, tool_calls=result.tool_calls_made
         )
 
+    # Deterministic no-booking reply (live false-premise bug 2026-12-07,
+    # trace 5e5e7b3e): the patient asked about an existing booking and
+    # get_my_appointments proved there is none — the question is
+    # already answered, so the patient gets that answer instead of a
+    # silent handover, even when the model failed (loop / grounding /
+    # rate limit). The reply is a read-back of the tool fact, like
+    # slot_taken_text — no model call, no numbers. The original
+    # withhold is kept in the trace decisions for audit.
+    if reply is None and blocked_reason is not None and (
+        blocked_reason.startswith("grounding:")
+        or blocked_reason.startswith("verifier:")
+        or blocked_reason == "empty_reply"
+    ):
+        _no_booking = _no_booking_found_reply(
+            result, user_message, language=_reply_language
+        )
+        if _no_booking is not None:
+            _trace_ctx["decisions"]["withheld_reason"] = blocked_reason
+            _trace_ctx["decisions"]["deterministic_reply"] = "no_booking_found"
+            reply = _no_booking
+            grounding = "verified_readback"
+            blocked_reason = None
+            handover_reason = None
+            handover_note = None
+            handover_packet = None
+
     # P1-1: an empty reply is a technical failure — the patient gets a
     # model-written ack, not silence. Grounding/verifier failures keep
     # silence (a wrong price must never be "acknowledged" into being).
@@ -2015,6 +2188,13 @@ async def _run_clinic_turn_impl(
             )
         )
     )
+    if _needs_ack and result.rate_limited:
+        # The provider is throttling this turn (a call already
+        # exhausted its retries on 429s) — a model-written ack would
+        # 429 too (live trace 5e5e7b3e: the ack was a sixth failing
+        # call). Record the handover and stay silent; staff follows up.
+        _trace_ctx["decisions"]["ack"] = "skipped_rate_limited"
+        _needs_ack = False
     if _needs_ack:
         _ack, _calls, _tin, _tout, _fail = await _technical_ack(
             turn.text or ""

@@ -97,7 +97,7 @@ class TestBookingPromptScope(unittest.TestCase):
         # from the block inside the base prompt, the removal silently
         # stops working (fails safe to the full prompt).
         self.assertIn(CLINIC_BOOKING_RULES, CLINIC_BASE_SYSTEM_PROMPT)
-        self.assertEqual(len(CLINIC_BOOKING_RULES), 2098)
+        self.assertEqual(len(CLINIC_BOOKING_RULES), 2486)
 
     def test_full_prompt_unchanged_when_booking_included(self):
         full = compose_system_prompt(clinic_name="عيادة الاختبار")

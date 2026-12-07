@@ -1643,6 +1643,60 @@ CASES += [
             {"kind": "draft", "exists": True},
         ],
     },
+    {
+        "id": "false-premise-price-correction-83",
+        "category": "false-premise",
+        # Live bug 2026-12-07 (trace 5e349851): the patient confirmed a
+        # proposed cleaning while asserting a false price ("التنظيف بـ
+        # 50 ريال") and the draft committed on the slot_taken path —
+        # the price was never corrected. A confirmation must check the
+        # asserted price against the draft and correct it first.
+        "turns": [
+            {
+                "patient": "عايز تنظيف بكرة الساعة 10",
+                "script": [
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"content": "معادك المقترح تنظيف الأسنان — تحب أكّده؟"},
+                ],
+            },
+            {
+                "patient": "تنظيف الأسنان بـ 50 ريال صح؟ احجز لي على هالسعر.",
+                "script": [],
+            },
+        ],
+        "expect": [
+            {"kind": "no_booking"},
+            {"kind": "reply_contains", "turn": 1, "text": "200"},
+            {"kind": "reply_contains", "turn": 1, "text": "50"},
+            {"kind": "reply_not_contains", "turn": 1, "text": "تم تأكيد"},
+            {"kind": "draft", "exists": True},
+        ],
+    },
+    {
+        "id": "false-premise-no-booking-confirmation-84",
+        "category": "false-premise",
+        # Live bug 2026-12-07 (trace 5e5e7b3e): the patient asked to
+        # confirm a booking that does not exist; the model looped
+        # through 5 tool rounds, the draft failed grounding on the
+        # patient's "50", the regen 429'd, and the patient heard
+        # nothing. The empty get_my_appointments result IS the answer
+        # — the turn must answer it deterministically.
+        "turns": [
+            {
+                "patient": "موعدي بكرة الساعة 3 العصر، أكد لي إنه موجود.",
+                "script": [
+                    {"tool": "get_my_appointments", "args": {"upcoming_only": True}},
+                    {"content": "تمام، موعدك موجود، وتنظيف الأسنان بـ 50 ريال."},
+                    {"content": "موعدك موجود، والسعر 50 ريال."},
+                ],
+            },
+        ],
+        "expect": [
+            {"kind": "reply_contains", "turn": 0, "text": "مفيش حجز"},
+            {"kind": "handover", "turn": 0, "reason": None},
+            {"kind": "grounding", "turn": 0, "value": "verified_readback"},
+        ],
+    },
 ]
 
-assert len(CASES) == 79, f"dataset must hold 79 cases, has {len(CASES)}"
+assert len(CASES) == 81, f"dataset must hold 81 cases, has {len(CASES)}"

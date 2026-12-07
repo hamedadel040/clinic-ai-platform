@@ -8,7 +8,7 @@ the grounding check. The coordinator re-checks the final reply anyway;
 a reply that survives the regen does not get a second deterministic
 bounce there.
 
-Bounds: ``max_iterations`` tool rounds (default 6), one regen, and the
+Bounds: ``max_iterations`` tool rounds (default 3), one regen, and the
 caller's per-call timeout. The runner never invents a fact — every
 number the model may quote comes from a tool result it executed.
 
@@ -190,6 +190,27 @@ def is_faq_turn(user_message: str) -> bool:
         return False
     return any(w in text for w in _FAQ_WORDS)
 
+
+def _call_rate_limited(entry: dict) -> bool:
+    """True when one model call exhausted its retries on 429s.
+
+    A per-minute provider rate limit does not clear in seconds: a call
+    that burned all 4 attempts on instant 429 rejections (live trace
+    5e5e7b3e: 81/84/221/222 ms) proves the provider is throttling this
+    turn, so starting ANOTHER model call against it (a regen, a re-ask,
+    an ack) only burns more budget. A call that 429'd and then
+    succeeded is not exhaustion — it is not counted.
+    """
+    statuses = entry.get("retry_statuses") or []
+    return bool(entry.get("failed")) and bool(statuses) and all(
+        status == 429 for status in statuses
+    )
+
+
+def _turn_rate_limited(model_call_timings: list[dict]) -> bool:
+    """True when any model call this turn exhausted retries on 429s."""
+    return any(_call_rate_limited(entry) for entry in (model_call_timings or []))
+
 #: Tools safe to dispatch in parallel in one round: low-risk reads
 #: with NO write to the turn's session. ``get_free_slots`` is low-risk
 #: but records the pending booking on the session, and every
@@ -232,6 +253,12 @@ class AgentRunResult:
     # failed regen is a model failure, not a pure grounding failure,
     # and the patient is owed a handover ack, not silence.
     regen_failed: bool = False
+    # A model call this turn exhausted its retries on 429s — the
+    # provider is throttling, so the coordinator must NOT spend
+    # another model call on a technical ack (it would 429 too); the
+    # handover is recorded and the patient hears nothing, or gets a
+    # deterministic reply when one applies.
+    rate_limited: bool = False
     # Per-stage timings (seconds, wall clock) — latency instrumentation:
     # ``model_calls`` is one entry per ``client.complete()`` call
     # (round, kind, seconds, attempts, retry_wait_s, tokens), ``tools``
@@ -279,7 +306,14 @@ class SimpleRunner:
         client: ModelClient | None = None,
         *,
         cheap_client: ModelClient | None = None,
-        max_iterations: int = 6,
+        # Tool rounds per turn (live false-premise bug 2026-12-07,
+        # trace 5e5e7b3e): the old cap of 6 let the model burn 5
+        # tool_loop rounds (39 s of model calls) hunting for a booking
+        # get_my_appointments had already proven does not exist. Three
+        # rounds is enough to look a thing up, look a second thing up,
+        # and propose; after that the for...else final_after_rounds
+        # call answers from what is known, with no more tools.
+        max_iterations: int = 3,
         # Factory for fresh sessions used by the parallel tool batch
         # (see _PARALLEL_SAFE_TOOLS): a fresh session per parallel call
         # keeps concurrent ``session.execute`` off the turn's single
@@ -1049,6 +1083,7 @@ class SimpleRunner:
             run_id=run_id,
             handover_reason=handover_reason,
             regen_failed=regen_failed,
+            rate_limited=_turn_rate_limited(model_call_timings),
             timings=_build_timings(),
             reasoning=self.last_reasoning,
             transcript=list(self.last_transcript),
