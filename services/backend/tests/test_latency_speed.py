@@ -98,8 +98,10 @@ class TestBookingPromptScope(unittest.TestCase):
         # stops working (fails safe to the full prompt).
         self.assertIn(CLINIC_BOOKING_RULES, CLINIC_BASE_SYSTEM_PROMPT)
         # 2486 (pre-fix) + 341 (cat5-10: mixed-language + other-person
-        # rules) + 128 (cancel-confirmation rule) = 2955.
-        self.assertEqual(len(CLINIC_BOOKING_RULES), 2955)
+        # rules) + 128 (cancel-confirmation rule) = 2955; +1413 (R3/R4
+        # 2026-12-07: priority order (أ)-(د), one-job-per-reply rule,
+        # proposal length exception, no-requote price correction) = 4368.
+        self.assertEqual(len(CLINIC_BOOKING_RULES), 4368)
 
     def test_full_prompt_unchanged_when_booking_included(self):
         full = compose_system_prompt(clinic_name="عيادة الاختبار")

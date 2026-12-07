@@ -32,6 +32,7 @@ from tests.helpers import (
     PATIENT_PHONE,
     TENANT_ID,
     make_session,
+    next_weekday_at,
     seed_clinic,
 )
 
@@ -426,26 +427,43 @@ class TestBookingProposalNudge(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.session.close()
 
-    def _monday_9am_iso(self):
-        monday = _next_weekday(0)
-        return datetime.combine(
-            monday, time(9, 0), tzinfo=ZoneInfo("Asia/Riyadh")
-        ).isoformat()
+    def _slot_9am_iso(self):
+        # The next working day at 09:00 (never today: the prefetch
+        # weekday resolver skips slots when the named weekday IS today,
+        # so a hardcoded "Monday" makes this test fail every Monday).
+        return next_weekday_at(9, 0).isoformat()
+
+    @staticmethod
+    def _slot_day_name() -> str:
+        names = (
+            "الاثنين",
+            "الثلاثاء",
+            "الأربعاء",
+            "الخميس",
+            "الجمعة",
+            "السبت",
+            "الأحد",
+        )
+        return names[next_weekday_at(9, 0).weekday()]
 
     def _propose_args(self):
         return {
             "kind": "book",
             "patient_name": "مريض الاختبار",
             "service_id": str(self.seed["cleaning"].id),
-            "starts_at": self._monday_9am_iso(),
+            "starts_at": self._slot_9am_iso(),
             "doctor_id": str(self.seed["doctor"].id),
         }
 
     async def test_text_only_offer_gets_nudged_into_propose_change(self):
+        day = self._slot_day_name()
         client = _FakeClient(
             [
                 ModelResponse(
-                    content="التنظيف سعره 200 ريال، والمتاح يوم الاثنين الساعة 9:00 ص. تحب أحجز لك؟"
+                    content=(
+                        "التنظيف سعره 200 ريال، والمتاح يوم "
+                        f"{day} الساعة 9:00 ص. تحب أحجز لك؟"
+                    )
                 ),
                 ModelResponse(
                     tool_calls=[
@@ -457,7 +475,10 @@ class TestBookingProposalNudge(unittest.IsolatedAsyncioTestCase):
                     ]
                 ),
                 ModelResponse(
-                    content="تمام، معادك المقترح تنظيف الأسنان يوم الاثنين الساعة 9:00 ص مع د. سارة أحمد. تحب أكّده؟"
+                    content=(
+                        "تمام، معادك المقترح تنظيف الأسنان يوم "
+                        f"{day} الساعة 9:00 ص مع د. سارة أحمد. تحب أكّده؟"
+                    )
                 ),
             ]
         )
@@ -468,7 +489,7 @@ class TestBookingProposalNudge(unittest.IsolatedAsyncioTestCase):
             agent_id=AGENT_ID,
             conversation_id=CONVERSATION_ID,
             inbound_message_id=None,
-            user_message="أبغى أحجز تنظيف أسنان يوم الاثنين",
+            user_message=f"أبغى أحجز تنظيف أسنان يوم {day}",
             clinic=self.seed["clinic"],
             patient_phone=PATIENT_PHONE,
         )
@@ -477,7 +498,8 @@ class TestBookingProposalNudge(unittest.IsolatedAsyncioTestCase):
         self.assertIn("propose_change", names)
         self.assertEqual(
             result.content,
-            "تمام، معادك المقترح تنظيف الأسنان يوم الاثنين الساعة 9:00 ص مع د. سارة أحمد. تحب أكّده؟",
+            "تمام، معادك المقترح تنظيف الأسنان يوم "
+            f"{day} الساعة 9:00 ص مع د. سارة أحمد. تحب أكّده؟",
         )
         # The second model call carried the nudge.
         nudge_call = client.seen_messages[1]
@@ -489,6 +511,7 @@ class TestBookingProposalNudge(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_direct_proposal_is_not_nudged(self):
+        day = self._slot_day_name()
         client = _FakeClient(
             [
                 ModelResponse(
@@ -501,7 +524,10 @@ class TestBookingProposalNudge(unittest.IsolatedAsyncioTestCase):
                     ]
                 ),
                 ModelResponse(
-                    content="تمام، معادك المقترح تنظيف الأسنان يوم الاثنين الساعة 9:00 ص مع د. سارة أحمد. تحب أكّده؟"
+                    content=(
+                        "تمام، معادك المقترح تنظيف الأسنان يوم "
+                        f"{day} الساعة 9:00 ص مع د. سارة أحمد. تحب أكّده؟"
+                    )
                 ),
             ]
         )
@@ -512,7 +538,7 @@ class TestBookingProposalNudge(unittest.IsolatedAsyncioTestCase):
             agent_id=AGENT_ID,
             conversation_id=CONVERSATION_ID,
             inbound_message_id=None,
-            user_message="أبغى أحجز تنظيف أسنان يوم الاثنين",
+            user_message=f"أبغى أحجز تنظيف أسنان يوم {day}",
             clinic=self.seed["clinic"],
             patient_phone=PATIENT_PHONE,
         )
