@@ -16,6 +16,7 @@ the model what its reply must and must not contain.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -226,22 +227,34 @@ async def generate_handover_reply(
             break
         remaining = deadline_seconds - (time.monotonic() - started)
         try:
-            result = await runner.run(
-                session,
-                params.tenant_id,
-                agent_id=params.agent_id,
-                conversation_id=params.conversation_id,
-                inbound_message_id=params.inbound_message_id,
-                user_message=user_message,
-                clinic=clinic,
-                patient_phone=params.patient_phone,
-                patient_name=params.patient_name,
-                context_lines=rules,
-                style_directive=params.style_directive,
-                timeout_seconds=max(remaining, 1.0),
+            # Hard bound: the runner only stops STARTING new calls at
+            # the deadline — it cannot interrupt a call already in
+            # flight. A hung client would otherwise outlast the ack
+            # budget entirely (a permanently hanging client must still
+            # end the turn). Cancel the ack run at the remaining budget.
+            result = await asyncio.wait_for(
+                runner.run(
+                    session,
+                    params.tenant_id,
+                    agent_id=params.agent_id,
+                    conversation_id=params.conversation_id,
+                    inbound_message_id=params.inbound_message_id,
+                    user_message=user_message,
+                    clinic=clinic,
+                    patient_phone=params.patient_phone,
+                    patient_name=params.patient_name,
+                    context_lines=rules,
+                    style_directive=params.style_directive,
+                    timeout_seconds=max(remaining, 1.0),
+                ),
+                timeout=max(remaining, 1.0),
             )
         except ModelNotConfigured:
             return None, [], 0, 0, "model_not_configured"
+        except (asyncio.TimeoutError, TimeoutError):
+            logger.warning("clinic.handover_reply_timeout")
+            failure = "model_error"
+            continue
         except DomainError as exc:
             logger.warning("clinic.handover_reply_model_error error=%s", exc)
             failure = "model_error"
