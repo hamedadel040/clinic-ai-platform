@@ -118,8 +118,8 @@ BUDGET_OVER_60S = "over_60s"
 BUDGET_UNKNOWN = "unknown"
 
 #: Grace for the technical handover ack beyond the turn deadline. A
-#: model call that fails slowly (a regen hung for 37 s on a dead
-#: gateway) burns the whole 45 s wall — and the ack is the patient's
+#: model call that fails slowly (live 2026-12-06: a call hung for 37 s
+#: on a dead gateway) burns the whole 45 s wall — and the ack is the
 #: only lifeline after a model error. Without a grace the ack's own
 #: deadline check breaks immediately and the patient hears nothing.
 #: 10 s keeps the worst case at 55 s — under the 60 s absolute
@@ -2173,21 +2173,13 @@ async def _run_clinic_turn_impl(
         _trace_ctx["decisions"]["deterministic_reply"] = (
             "cancel_confirmation_question"
         )
-    if result.regen_failed:
-        # The regen call died (model error / timeout) and the returned
-        # draft is the un-regenerated round-1 draft. Record it so the
-        # trace shows why a grounding withhold below is a model
-        # failure owed an ack, not a pure grounding failure.
-        _trace_ctx["decisions"]["regen"] = "failed"
-
-    # R7 diagnostics (2026-12-07): the runner's regen-trigger evidence
-    # (exact block reason, check, offending value, rejected draft,
-    # regen input) — recorded even when the regen succeeded and the
-    # final reply passes, so a regen turn is diagnosable afterwards.
-    # No new DB column: decisions is already JSONB.
-    _regen_evidence = getattr(result, "grounding_regen", None)
-    if _regen_evidence is not None:
-        _trace_ctx["decisions"]["grounding_regen"] = _regen_evidence
+    # R7 diagnostics (2026-12-07): what the coordinator withheld, and
+    # why — recorded by _record_block below at every block site. The
+    # grounding-regen evidence that used to ride here
+    # (``decisions["grounding_regen"]``) is gone with the regen itself
+    # (deleted 2026-12-07): a blocked draft is now recorded once, at
+    # the coordinator, with the check, the offending value and the
+    # rejected draft — no second model call, no second record.
 
     def _record_block(check: str, reason: str | None) -> None:
         """R7: what the coordinator withheld, and why — the rejected
@@ -2247,9 +2239,11 @@ async def _run_clinic_turn_impl(
                 blocked_reason = f"grounding:{reason}"
                 _record_block("grounding", blocked_reason)
         else:
-            # No regeneration HERE: the runner already owns the one
-            # grounded regen. A reply that survived it does not need a
-            # second deterministic bounce; the deadline only reports lateness.
+            # No regeneration HERE (the regen was deleted 2026-12-07):
+            # the coordinator's checks are the only gate — a draft
+            # that fails here is withheld with the fixed safe message
+            # below, never re-asked. The deadline only reports
+            # lateness.
             # Patient-echoed numerals (this turn + history) and
             # assistant-history numerals are grounded. A live
             # empty-appointments result switches the assistant echo off.
@@ -2428,23 +2422,12 @@ async def _run_clinic_turn_impl(
     # P1-1: an empty reply is a technical failure — the patient gets
     # the fixed technical ack, not silence. The ack is fixed text
     # (decision 8.4): it needs no model call, so it is delivered even
-    # when the provider is rate-limiting this turn, and it never
-    # mentions any price, so it cannot validate a withheld number
-    # into being. EXCEPTION to the old silence rule: a draft withheld
-    # for grounding after the regen FAILED is a model failure, not a
-    # pure grounding failure — the draft was never given a chance to
-    # be regenerated, so the patient is owed the ack.
-    _needs_ack = reply is None and (
-        blocked_reason == "empty_reply"
-        or (
-            result.regen_failed
-            and blocked_reason is not None
-            and (
-                blocked_reason.startswith("grounding:")
-                or blocked_reason.startswith("verifier:")
-            )
-        )
-    )
+    # when the provider is rate-limiting this turn. (The regen used
+    # to be the other ack trigger — a draft withheld after a failed
+    # regen was a model failure owed an ack. The regen is deleted
+    # 2026-12-07, so a withheld draft now ends with the fixed safe
+    # message below instead, never silence.)
+    _needs_ack = reply is None and blocked_reason == "empty_reply"
     if _needs_ack:
         _ack, _calls, _tin, _tout, _fail = await _technical_ack(
             turn.text or ""

@@ -1,16 +1,19 @@
-"""Turn runner — the tool loop with one grounded regeneration.
+"""Turn runner — the tool loop.
 
 A small, explicit replacement for the platform's ``AgentRunner``: the
 turn coordinator (``turn.py``) owns intake/state/grounding, this runner
-owns the model conversation — system prompt, tool loop, and the one
-grounded regen (``CORRECTION_INSTRUCTION``) when its own draft fails
-the grounding check. The coordinator re-checks the final reply anyway;
-a reply that survives the regen does not get a second deterministic
-bounce there.
+owns the model conversation — system prompt and tool loop. The
+coordinator checks the final reply (grounding / numeric gate /
+verifier) and withholds a wrong draft with the fixed safe message
+instead of a second model call: the grounded regeneration that used
+to re-ask the model was deleted 2026-12-07 (regen root-cause fix —
+the six live regen triggers were all fixed at their root, so a
+history-grounded first draft passes and a genuinely wrong draft is
+caught by the coordinator's checks, never silently).
 
-Bounds: ``max_iterations`` tool rounds (default 3), one regen, and the
-caller's per-call timeout. The runner never invents a fact — every
-number the model may quote comes from a tool result it executed.
+Bounds: ``max_iterations`` tool rounds (default 3) and the caller's
+per-call timeout. The runner never invents a fact — every number the
+model may quote comes from a tool result it executed.
 
 The runner also owns the turn's time budget: it stops STARTING new
 model calls once ``timeout_seconds`` of wall clock has passed (the old
@@ -30,14 +33,6 @@ from dataclasses import dataclass, field
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.modules.ai.agents.clinic.grounding import (
-    check_grounding,
-    check_unsourced_numerals,
-    compact_regen_messages,
-    live_appointments_empty,
-)
-from app.modules.ai.agents.clinic.history import split_history
-from app.modules.ai.agents.clinic.ledger import facts_from_tool_calls
 from app.modules.ai.agents.clinic.llm import ModelClient, default_model_client
 from app.modules.ai.agents.clinic.models import Clinic
 from app.modules.ai.agents.clinic.prefetch import (
@@ -50,7 +45,6 @@ from app.modules.ai.agents.clinic.tools import specs as tool_specs
 from app.modules.ai.agents.clinic.verify import latest_proposal, proposal_presented
 from app.modules.ai.agents.clinic.tools._shared import ToolContext
 from app.modules.ai.agents.clinic.trace import sanitize_transcript
-from app.core.errors import DomainError
 
 logger = logging.getLogger(__name__)
 
@@ -60,8 +54,8 @@ PER_CALL_TIMEOUT_SECONDS = 15.0
 
 #: R7 diagnostics (2026-12-07): a rejected draft is stored as a bounded
 #: excerpt in the trace decisions, not the whole draft — a trace row
-#: must stay a readable record, not a dump. The full draft already
-#: rides in the regen input stored alongside it.
+#: must stay a readable record, not a dump. The coordinator (turn.py)
+#: records it when it withholds a draft.
 REJECTED_DRAFT_CHARS = 500
 
 #: Reason-string prefixes that carry a single offending value
@@ -384,8 +378,8 @@ def _call_rate_limited(entry: dict) -> bool:
     A per-minute provider rate limit does not clear in seconds: a call
     that burned all 4 attempts on instant 429 rejections (live trace
     5e5e7b3e: 81/84/221/222 ms) proves the provider is throttling this
-    turn, so starting ANOTHER model call against it (a regen, a re-ask,
-    an ack) only burns more budget. A call that 429'd and then
+    turn, so starting ANOTHER model call against it (a re-ask, an ack)
+    only burns more budget. A call that 429'd and then
     succeeded is not exhaustion — it is not counted.
     """
     statuses = entry.get("retry_statuses") or []
@@ -434,12 +428,6 @@ class AgentRunResult:
     # the handover row — the caller only needs to KNOW, not re-record).
     # None when the model never escalated.
     handover_reason: str | None = None
-    # The one grounded regen failed (model error / timeout) — the
-    # returned draft is the round-1 draft, un-regenerated. The
-    # coordinator must know: a draft withheld for grounding after a
-    # failed regen is a model failure, not a pure grounding failure,
-    # and the patient is owed a handover ack, not silence.
-    regen_failed: bool = False
     # A model call this turn exhausted its retries on 429s — the
     # provider is throttling, so the coordinator must NOT spend
     # another model call on a technical ack (it would 429 too); the
@@ -449,9 +437,9 @@ class AgentRunResult:
     # Per-stage timings (seconds, wall clock) — latency instrumentation:
     # ``model_calls`` is one entry per ``client.complete()`` call
     # (round, kind, seconds, attempts, retry_wait_s, tokens), ``tools``
-    # is one entry per tool dispatch (name, seconds), ``regen_s`` /
-    # ``reask_s`` are the grounded-regen and empty-reply re-ask calls,
-    # ``prefetch_s`` is the deterministic pre-fetch before round 1.
+    # is one entry per tool dispatch (name, seconds), ``reask_s`` is
+    # the empty-reply re-ask call, ``prefetch_s`` is the deterministic
+    # pre-fetch before round 1.
     timings: dict = field(default_factory=dict)
     # The model's own reasoning/thinking for this run, verbatim, when
     # the provider returned it separately from the reply (one block per
@@ -465,18 +453,6 @@ class AgentRunResult:
     # grows by the assistant + tool messages, so this lags by at most
     # one round when the run stops on the deadline mid-loop.
     transcript: list = field(default_factory=list)
-    # R7 diagnostics (2026-12-07): the evidence behind a grounding-regen
-    # trigger — the exact block reason, which check fired, the offending
-    # value, the rejected round-1 draft (bounded excerpt), and the
-    # compact regen input itself. Before R7 none of this was stored
-    # anywhere: the transcript restore below discards the regen input,
-    # and decisions recorded only "grounding: ok/failed" — so in 3 of
-    # the 6 live regen turns (2026-12-07) the offending value was
-    # unknowable from the data. None when no regen fired. Recorded
-    # into the trace decisions by the coordinator (turn.py); the
-    # transcript restore is unchanged. No new DB column: decisions is
-    # already JSONB.
-    grounding_regen: dict | None = None
 
 
 def _join_reasoning(parts: list[dict]) -> str | None:
@@ -780,8 +756,6 @@ class SimpleRunner:
         # Latency instrumentation (see AgentRunResult.timings).
         model_call_timings: list[dict] = []
         tool_call_timings: list[dict] = []
-        regen_s = 0.0
-        regen_failed = False
         reask_s = 0.0
         prefetch_s = 0.0
         round_no = 0
@@ -794,7 +768,6 @@ class SimpleRunner:
                 "model_total_s": round(sum(m["seconds"] for m in model_call_timings), 3),
                 "tools": tool_call_timings,
                 "tools_total_s": round(sum(t["seconds"] for t in tool_call_timings), 3),
-                "regen_s": regen_s,
                 "reask_s": reask_s,
                 "prefetch_s": prefetch_s,
                 "faq_routed": _faq,
@@ -1221,124 +1194,12 @@ class SimpleRunner:
             tokens_out += int((response.usage or {}).get("completion_tokens") or 0)
             draft = response.content
 
-        # R7 diagnostics: the regen-trigger evidence, built below when
-        # a regen fires (None when the draft passes grounding).
-        _regen_evidence: dict | None = None
-
-        if draft:
-            # The one grounded regen (the coordinator re-checks afterwards).
-            facts = facts_from_tool_calls(tool_calls_made)
-            # Numerals the patient stated (this turn + earlier turns)
-            # and numerals the agent / staff stated earlier in this
-            # thread are grounded echoes, not invented facts — see
-            # grounding.py. The model is shown the whole history, so
-            # the check must judge the draft against the same input
-            # (R1/R5 fix, 2026-12-07). A live empty-appointments
-            # result switches the assistant echo off.
-            patient_messages, assistant_messages = split_history(
-                history, current_message=user_message
-            )
-            if facts:
-                reason = check_grounding(
-                    draft,
-                    facts,
-                    patient_messages,
-                    assistant_messages,
-                    live_appointments_empty(tool_calls_made),
-                )
-            else:
-                reason = check_unsourced_numerals(
-                    draft, patient_messages, assistant_messages
-                )
-            if reason is not None and _remaining_timeout() > 0:
-                logger.info("clinic.grounding_regen reason=%s", reason)
-                _lang = (
-                    (style_directive.response_language if style_directive else None)
-                    or clinic.response_language
-                    or "ar"
-                )
-                _dialect = (
-                    (style_directive.dialect if style_directive else None)
-                    or clinic.dialect
-                    or "saudi"
-                )
-                # Compact regen (Bug 3, 2026-12-07): the old regen
-                # re-sent the FULL thread (~7-12k tokens) for a second
-                # model call — live trace 154c0ad6 paid 7.8 s for it —
-                # with a generic instruction that never said what was
-                # wrong. The regen only needs the failed draft, the
-                # grounding reason, the tool facts, and the patient's
-                # message: rebuild the input from just those (~0.4k
-                # tokens). The safety net is unchanged — the coordinator
-                # re-checks the regen draft afterwards.
-                _regen_messages = compact_regen_messages(
-                    draft=draft,
-                    reason=reason,
-                    facts=facts,
-                    user_message=user_message
-                    if isinstance(user_message, str)
-                    else "",
-                    language=_lang,
-                    dialect=_dialect,
-                )
-                # R7 diagnostics (2026-12-07): record the evidence
-                # BEFORE the regen call, while the round-1 draft and
-                # the compact input still exist. The transcript
-                # restore below discards the regen input, and without
-                # this the trace would keep no record that a regen
-                # fired at all when it succeeds — the exact gap that
-                # made 3 of the 6 live regen turns undiagnosable.
-                # Recording only: no grounding logic changes here.
-                _regen_evidence = {
-                    "check": "grounding" if facts else "unsourced_numerals",
-                    "blocked_reason": f"grounding:{reason}",
-                    "offending_value": parse_blocked_value(reason),
-                    "rejected_draft": draft[:REJECTED_DRAFT_CHARS],
-                    "regen_input": sanitize_transcript(_regen_messages),
-                    "regen_failed": False,
-                }
-                # The regen gets the same per-call cap as the tool loop
-                # (P1-12): a slow call cannot eat the whole turn. A
-                # regen handed the full remaining budget hung for 37 s
-                # on a dead gateway and left no time for any reply.
-                # A regen failure must NOT lose the round-1 draft: the
-                # coordinator re-checks it anyway, and a draft withheld
-                # for grounding after a failed regen is a model failure
-                # the patient is owed an ack for — never silence.
-                try:
-                    regen = await self._complete(
-                        _regen_messages,
-                        None,
-                        min(_remaining_timeout(), PER_CALL_TIMEOUT_SECONDS),
-                        kind="grounding_regen",
-                        round_no=round_no + 1,
-                        timings_list=model_call_timings,
-                    )
-                except (DomainError, asyncio.TimeoutError, TimeoutError) as exc:
-                    logger.warning(
-                        "clinic.grounding_regen_failed error=%s", exc
-                    )
-                    regen_failed = True
-                    regen_s = model_call_timings[-1]["seconds"]
-                    # R7: the failure is part of the evidence — the
-                    # coordinator records it in the trace decisions.
-                    if _regen_evidence is not None:
-                        _regen_evidence["regen_failed"] = True
-                    # Keep the round-1 draft: the coordinator decides
-                    # its fate (grounding re-check, then a handover ack
-                    # when the regen failed). _complete already recorded
-                    # the failed call in model_call_timings.
-                else:
-                    regen_s = model_call_timings[-1]["seconds"]
-                    tokens_in += int((regen.usage or {}).get("prompt_tokens") or 0)
-                    tokens_out += int((regen.usage or {}).get("completion_tokens") or 0)
-                    draft = regen.content or draft
-                # The trace keeps the turn's thread: _complete pointed
-                # last_transcript at the compact regen input (what the
-                # last call was actually sent), which would drop the
-                # whole thread from the trace for exactly the turns
-                # that are hardest to debug (grounding failures).
-                self.last_transcript = sanitize_transcript(messages)
+        # No grounding regen here (deleted 2026-12-07, regen root-cause
+        # fix): the draft goes to the coordinator as-is. The
+        # coordinator's grounding / numeric-gate / verifier checks are
+        # the safety net — a history-grounded first draft passes, a
+        # genuinely wrong draft is withheld with the fixed safe
+        # message, never silently and never via a second model call.
 
         self.last_model_calls = list(model_call_timings)
         return AgentRunResult(
@@ -1350,12 +1211,10 @@ class SimpleRunner:
             tokens_out=tokens_out,
             run_id=run_id,
             handover_reason=handover_reason,
-            regen_failed=regen_failed,
             rate_limited=_turn_rate_limited(model_call_timings),
             timings=_build_timings(),
             reasoning=self.last_reasoning,
             transcript=list(self.last_transcript),
-            grounding_regen=_regen_evidence,
         )
 
     @staticmethod

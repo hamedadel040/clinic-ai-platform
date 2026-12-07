@@ -34,9 +34,16 @@ Expected red/green — read this before triaging a failure here:
   passed explicitly at merge time — the full-turn tests are the
   contract that survives either shape.
 
-R7 tests (``TestRegenDiagnosticsR7``) and the phase-2 guard tests
-(``TestPhase2Guard``) are GREEN on base main: they pin the new
-recording and the safety net that must survive deleting the regen.
+R7 tests (``TestRegenDiagnosticsR7``) pin the recording that must
+survive deleting the regen: a blocked draft is recorded once, at the
+coordinator (``blocked_check`` / ``blocked_value`` /
+``rejected_draft`` in the trace decisions), and NO grounding-regen
+round exists anywhere in the turn — no ``grounding_regen`` decision,
+no model call of kind ``grounding_regen``. The regen itself was
+deleted 2026-12-07 (regen root-cause fix); the two tests that used
+to assert the regen evidence are rewritten here to assert its
+absence, and the phase-2 guard tests (``TestPhase2Guard``) are the
+safety net that must survive deleting the regen.
 
 Nothing here hits the network or the live LLM: the model is a
 scripted fake client, the runner is ``SimpleRunner`` / ``FakeRunner``,
@@ -46,7 +53,6 @@ and the database is the in-memory SQLite session from
 
 import unittest
 
-from app.core.errors import DomainError
 from app.modules.ai.agents.clinic.grounding import (
     check_grounding,
     check_numeric_gate,
@@ -339,64 +345,42 @@ class TestRegenTriggerCases(unittest.TestCase):
         self.assertIn("200", reason)
 
 
-#: The technical handover rules marker (see handover_reply.py and
-#: test_regen_failure_reply.py): the ack call carries these rules as
-#: context_lines, so the fake client can tell an ack call from a
-#: normal turn call.
-_TECHNICAL_RULES_MARKER = "مشكلة تقنية مؤقتة"
+class _UngroundedDraftClient:
+    """Model client that drafts an ungrounded price once and never
+    re-asks: the regen is deleted, so there is no second call.
 
-#: A valid technical ack: a technical-issue marker + a team marker,
-#: no numerals, no medical advice (see verify.handover_reply_ok).
-ACK_TEXT = "حصلت مشكلة تقنية، وحولت رسالتك لفريق العمل وسيتابعون معك."
-
-
-class _RegenDraftClient:
-    """Model client for the R7 runner tests.
-
-    Call 1 (round 1) drafts an ungrounded price (999 — no service's
-    price, never a patient echo). Call 2 is the grounding-regen: it
-    either returns a clean draft quoting only tool facts, or raises
-    the transport failure when ``regen_error`` is set. Any later call
-    carrying the technical handover rules is the ack call.
+    Round 1 drafts an ungrounded price (999 — no service's price,
+    never a patient echo). Any later call would be a regen — the
+    test fails if one happens (``AssertionError``), so a regression
+    that reintroduces a second model call fails loudly instead of
+    silently costing a call.
     """
 
     model = "test/fake-model-1"
 
-    def __init__(self, regen_content, regen_error=None):
+    def __init__(self):
         self.calls = 0
-        self.regen_content = regen_content
-        self.regen_error = regen_error
-
-    @staticmethod
-    def _is_ack_call(messages) -> bool:
-        for item in messages or []:
-            content = item.get("content") or ""
-            if isinstance(content, str) and _TECHNICAL_RULES_MARKER in content:
-                return True
-        return False
 
     async def complete(self, messages, tools=None, *, timeout=45.0):
         self.calls += 1
-        if self._is_ack_call(messages):
-            return ModelResponse(
-                content=ACK_TEXT,
-                usage={"prompt_tokens": 50, "completion_tokens": 20},
+        if self.calls > 1:
+            raise AssertionError(
+                "second model call — the deleted regen is back"
             )
-        if self.calls == 1:
-            return ModelResponse(
-                content="تنظيف الأسنان بـ 999 ريال",
-                usage={"prompt_tokens": 100, "completion_tokens": 15},
-            )
-        if self.regen_error is not None:
-            raise self.regen_error
         return ModelResponse(
-            content=self.regen_content,
+            content="تنظيف الأسنان بـ 999 ريال",
             usage={"prompt_tokens": 100, "completion_tokens": 15},
         )
 
 
 class TestRegenDiagnosticsR7(unittest.IsolatedAsyncioTestCase):
-    """R7: the regen trigger evidence is stored in the trace decisions."""
+    """R7, post-deletion: the block is recorded WITHOUT any regen.
+
+    The regen is deleted (2026-12-07): a wrong first draft is
+    withheld by the coordinator, recorded once (check, offending
+    value, rejected draft), and the patient gets the fixed safe
+    message — with no second model call at all.
+    """
 
     async def asyncSetUp(self):
         self.session = await make_session()
@@ -405,62 +389,45 @@ class TestRegenDiagnosticsR7(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.session.close()
 
-    async def test_successful_regen_records_evidence(self):
-        # The live gap: when the regen SUCCEEDED and the final reply
-        # passed, the trace kept no record that a regen fired at all
-        # — no reason, no rejected draft, no regen input. Now the
-        # evidence rides in ``decisions["grounding_regen"]``.
-        runner = SimpleRunner(
-            client=_RegenDraftClient(
-                "التنظيف عندنا بـ 200 ريال ومدته 30 دقيقة"
-            )
-        )
+    async def test_no_regen_round_for_blocked_draft(self):
+        # The deletion regression test: a blocked draft must not
+        # cost a second model call. One call, no grounding_regen
+        # round anywhere — not in the trace decisions, not in the
+        # model-call timings.
+        client = _UngroundedDraftClient()
+        runner = SimpleRunner(client=client)
         outcome = await run_clinic_turn(self.session, _input(), runner=runner)
-        self.assertEqual(
-            outcome.reply, "التنظيف عندنا بـ 200 ريال ومدته 30 دقيقة"
+        self.assertEqual(client.calls, 1)
+        self.assertNotIn(
+            "grounding_regen", outcome.trace["decisions"]
         )
-        evidence = outcome.trace["decisions"].get("grounding_regen")
-        self.assertIsNotNone(evidence)
-        self.assertEqual(evidence["check"], "grounding")
-        self.assertEqual(
-            evidence["blocked_reason"], "grounding:ungrounded numeral: 999"
-        )
-        self.assertEqual(evidence["offending_value"], "999")
-        self.assertEqual(
-            evidence["rejected_draft"], "تنظيف الأسنان بـ 999 ريال"
-        )
-        self.assertFalse(evidence["regen_failed"])
-        # The compact regen input itself, preserved instead of being
-        # discarded by the transcript restore (runner.py R7).
-        regen_input = evidence["regen_input"]
-        self.assertEqual(len(regen_input), 2)
-        self.assertEqual(regen_input[0]["role"], "system")
-        self.assertEqual(regen_input[1]["role"], "user")
-        self.assertIn("999", regen_input[1]["content"])
-        self.assertIn("سبب المخالفة", regen_input[1]["content"])
+        kinds = [
+            c.get("kind")
+            for c in (outcome.timings.get("runner") or {}).get(
+                "model_calls", []
+            )
+        ]
+        self.assertNotIn("grounding_regen", kinds)
+        self.assertNotIn("regen_s", outcome.timings.get("runner") or {})
+        # And the patient still hears something: the fixed safe
+        # message, never the invented number, never silence.
+        self.assertEqual(outcome.reply, safe_blocked_message("ar"))
+        self.assertNotIn("999", outcome.reply)
+        self.assertTrue(outcome.blocked_reason.startswith("grounding:"))
 
-    async def test_failed_regen_records_evidence(self):
-        # Same evidence when the regen call itself dies: the rejected
-        # draft and the reason are still stored, and the patient still
-        # gets the fixed ack instead of silence.
-        runner = SimpleRunner(
-            client=_RegenDraftClient(
-                None,
-                regen_error=DomainError("model call failed: transport failure"),
-            )
-        )
+    async def test_blocked_draft_evidence_recorded_without_regen(self):
+        # R7's recording survives the deletion — it moved to the
+        # coordinator (_record_block): which check blocked the draft,
+        # the offending value, and the rejected draft itself.
+        runner = SimpleRunner(client=_UngroundedDraftClient())
         outcome = await run_clinic_turn(self.session, _input(), runner=runner)
-        evidence = outcome.trace["decisions"].get("grounding_regen")
-        self.assertIsNotNone(evidence)
-        self.assertTrue(evidence["regen_failed"])
-        self.assertEqual(evidence["offending_value"], "999")
+        decisions = outcome.trace["decisions"]
+        self.assertEqual(decisions["blocked_check"], "grounding")
+        self.assertEqual(decisions["blocked_value"], "999")
         self.assertEqual(
-            evidence["rejected_draft"], "تنظيف الأسنان بـ 999 ريال"
+            decisions["rejected_draft"], "تنظيف الأسنان بـ 999 ريال"
         )
         self.assertTrue(outcome.blocked_reason.startswith("grounding:"))
-        self.assertIsNotNone(outcome.reply)
-        self.assertIn("مشكلة", outcome.reply)
-        self.assertNotIn("999", outcome.reply)
 
     async def test_coordinator_block_records_rejected_draft(self):
         # A draft the COORDINATOR withholds (here the no-facts path:

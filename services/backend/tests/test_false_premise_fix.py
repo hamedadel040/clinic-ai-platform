@@ -300,9 +300,9 @@ class TestToolLoopCap(unittest.IsolatedAsyncioTestCase):
         self.assertIn("final_after_rounds", kinds)
 
 
-def _regen_429_failure() -> DomainError:
-    """A regen that exhausted its retries on instant 429s (live trace
-    5e5e7b3e: attempts at 81/84/221/222 ms, 7 s of retry sleep)."""
+def _first_call_429_failure() -> DomainError:
+    """A model call that exhausted its retries on instant 429s (live
+    trace 5e5e7b3e: attempts at 81/84/221/222 ms, 7 s of retry sleep)."""
     return DomainError(
         "model call failed: HTTP 429",
         details={
@@ -319,38 +319,21 @@ def _regen_429_failure() -> DomainError:
     )
 
 
-_TECHNICAL_RULES_MARKER = "مشكلة تقنية مؤقتة"
-ACK_TEXT = "حصلت مشكلة تقنية، وحولت رسالتك لفريق العمل وسيتابعون معك."
-
-
-class Regen429Client:
-    """Round 1 drafts an ungrounded price; the regen 429-exhausts;
-    an ack call gets a valid ack (so main's ack attempt is visible)."""
+class FirstCall429Client:
+    """The FIRST model call 429-exhausts. Post-deletion there is no
+    regen to 429: the turn's model-error path must still deliver the
+    fixed technical ack (decision 8.4 — fixed text, no model call)
+    instead of silence, and must not retry against the throttling
+    provider. Any later call raises, so a retry fails the test."""
 
     model = "test/fake-model-1"
 
     def __init__(self):
         self.calls = 0
 
-    @staticmethod
-    def _is_ack_call(messages) -> bool:
-        for item in messages or []:
-            content = item.get("content") or ""
-            if isinstance(content, str) and _TECHNICAL_RULES_MARKER in content:
-                return True
-        return False
-
     async def complete(self, messages, tools=None, *, timeout=45.0):
         self.calls += 1
-        if self._is_ack_call(messages):
-            return ModelResponse(content=ACK_TEXT, usage=_usage())
-        if self.calls == 1:
-            return ModelResponse(
-                content="تنظيف الأسنان بـ 999 ريال", usage=_usage()
-            )
-        if self.calls == 2:
-            raise _regen_429_failure()
-        raise _regen_429_failure()
+        raise _first_call_429_failure()
 
 
 class TestRateLimitedAckSkip(unittest.IsolatedAsyncioTestCase):
@@ -361,16 +344,18 @@ class TestRateLimitedAckSkip(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.session.close()
 
-    async def test_rate_limited_regen_failure_still_gets_fixed_ack(self):
-        # Live bug (trace 5e5e7b3e): the regen 429'd, the coordinator
-        # owed an ack, and the ack was a sixth model call against the
-        # same throttling provider — so the ack was skipped and the
-        # patient heard nothing. Decision 8.4: the ack is fixed text
-        # and needs no model call, so it is delivered even while the
-        # provider throttles (2 model calls total, both failed).
+    async def test_rate_limited_first_call_still_gets_fixed_ack(self):
+        # Live bug (trace 5e5e7b3e), post-deletion shape: the regen
+        # used to be the call that 429'd, and the coordinator owed an
+        # ack — which was itself a model call against the same
+        # throttling provider, so the ack was skipped and the patient
+        # heard nothing. The regen is deleted, so a 429 now hits the
+        # first call instead — and decision 8.4 still holds: the ack
+        # is fixed text and needs no model call, so it is delivered
+        # even while the provider throttles (1 model call total).
         from app.modules.ai.agents.clinic.handover_reply import HANDOVER_ACK_TEXT
 
-        client = Regen429Client()
+        client = FirstCall429Client()
         runner = SimpleRunner(client=client)
         outcome = await run_clinic_turn(
             self.session,
@@ -378,21 +363,18 @@ class TestRateLimitedAckSkip(unittest.IsolatedAsyncioTestCase):
             runner=runner,
             deadline_seconds=30.0,
         )
-        self.assertEqual(client.calls, 2)
+        self.assertEqual(client.calls, 1)
         self.assertTrue(
             outcome.reply.startswith(HANDOVER_ACK_TEXT["technical"]["ar"]),
             outcome.reply,
         )
         self.assertEqual(outcome.handover_reason, "policy")
-        self.assertTrue(
-            (outcome.blocked_reason or "").startswith("grounding:"),
-            outcome.blocked_reason,
-        )
+        self.assertEqual(outcome.blocked_reason, "model_error")
         calls = outcome.timings["runner"]["model_calls"]
         regen_calls = [c for c in calls if c["kind"] == "grounding_regen"]
-        self.assertEqual(len(regen_calls), 1)
-        self.assertTrue(regen_calls[0]["failed"])
-        self.assertEqual(regen_calls[0]["retry_statuses"], [429, 429, 429, 429])
+        self.assertEqual(regen_calls, [])
+        self.assertTrue(calls[0]["failed"])
+        self.assertEqual(calls[0]["retry_statuses"], [429, 429, 429, 429])
 
 
 class NoBookingClient:

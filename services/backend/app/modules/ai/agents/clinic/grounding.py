@@ -99,86 +99,13 @@ CORRECTION_INSTRUCTION = (
     "الأسلوب واللهجة — لو المريض بيكتب بالعربي رد بالعربي، ولو بيكتب "
     "بالإنجليزي رد بالإنجليزي."
 )
-
-
-def correction_instruction(language: str = "ar", dialect: str = "saudi") -> str:
-    """Dialect/language-aware regen instruction (P2-5).
-
-    The old constant is always Egyptian-flavoured Arabic; a Saudi or
-    English patient got a regen prompt in the wrong register. The
-    instruction is prompt text to the model, never patient text.
-    """
-    if (language or "ar") == "en":
-        return (
-            "Your previous draft contained numbers no tool result supports. "
-            "Rewrite the reply using ONLY the numbers the tools returned — "
-            "prices, durations, dates and times exactly, no invention or "
-            "rounding — in the patient's language."
-        )
-    dialect_note = {
-        "emirati": "وردّ باللهجة الإماراتية.",
-        "gulf": "وردّ باللهجة الخليجية.",
-        "saudi": "وردّ باللهجة السعودية.",
-    }.get(dialect or "saudi", "وردّ بنفس لهجة المريض.")
-    return (
-        "مسودتك السابقة فيها أرقام مفيش نتيجة أداة بتدعمها. أعد كتابة الرد "
-        "باستخدام الأرقام اللي الأدوات رجّعتها بس — الأسعار والمدد والتواريخ "
-        "والأوقات بالظبط، من غير تأليف أو تقريب. " + dialect_note
-    )
-
-
-def compact_regen_messages(
-    *,
-    draft: str,
-    reason: str,
-    facts: list[str],
-    user_message: str,
-    language: str = "ar",
-    dialect: str = "saudi",
-) -> list[dict]:
-    """The grounding-regen input, rebuilt compact (Bug 3, 2026-12-07).
-
-    The old regen appended a generic correction line to the FULL thread
-    (system prompt + history + prefetch + tool rounds, ~7-12k tokens)
-    and re-sent all of it for a second model call — live trace
-    154c0ad6 paid 7,836 ms for that call alone. Worse, the generic
-    instruction never said WHAT was wrong: the model had to re-derive
-    the offending numeral from the whole thread.
-
-    The regen only needs four things: the failed draft, the grounding
-    failure reason, the tool facts that may be quoted, and the
-    patient's message (for tone). This rebuilds the input from just
-    those — typically under 1k chars (~0.4k tokens), a ~95% cut — with
-    the same dialect/language-aware correction instruction. The safety
-    net is unchanged: the regen draft is re-checked by the coordinator
-    afterwards, and a failed regen keeps the round-1 draft for the
-    coordinator to withhold. Facts are capped so a huge tool result
-    cannot blow the budget back up; the cap keeps the facts most
-    likely to matter (they are short scalar strings — see
-    ``ledger.facts_from_tool_calls``).
-    """
-    facts_text = "\n".join(f"- {fact}" for fact in (facts or []))
-    if len(facts_text) > 1500:
-        facts_text = facts_text[:1500] + "\n…"
-    return [
-        {
-            "role": "system",
-            "content": (
-                "أنت موظف استقبال عيادة. "
-                + correction_instruction(language, dialect)
-            ),
-        },
-        {
-            "role": "user",
-            "content": (
-                f"رسالة المريض:\n{user_message}\n\n"
-                f"مسودتك المخالفة:\n{draft}\n\n"
-                f"سبب المخالفة: {reason}\n\n"
-                "الحقائق من الأدوات (الأرقام المسموح تستخدمها بس):\n"
-                f"{facts_text or '- لا توجد حقائق رقمية — لا تذكر أي رقم.'}"
-            ),
-        },
-    ]
+# NOTE: the patient agent's grounding regen — and with it the
+# dialect/language-aware ``correction_instruction()`` and
+# ``compact_regen_messages()`` helpers — was deleted 2026-12-07
+# (regen root-cause fix). The constant above stays: the Clinic
+# Assistant runner (assistant/runner.py) still runs its own regen
+# and appends this instruction to it. Do not delete the constant
+# without updating the assistant runner.
 
 
 def extract_numerals(text: str) -> list[str]:
