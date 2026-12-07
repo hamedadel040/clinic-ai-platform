@@ -56,6 +56,45 @@ logger = logging.getLogger(__name__)
 #: the hard 45 s turn wall — a slow call cannot eat the whole turn.
 PER_CALL_TIMEOUT_SECONDS = 15.0
 
+#: R7 diagnostics (2026-12-07): a rejected draft is stored as a bounded
+#: excerpt in the trace decisions, not the whole draft — a trace row
+#: must stay a readable record, not a dump. The full draft already
+#: rides in the regen input stored alongside it.
+REJECTED_DRAFT_CHARS = 500
+
+#: Reason-string prefixes that carry a single offending value
+#: ("ungrounded numeral: 50" -> "50"). Plain substring matching, no
+#: regex — the agent path is regex-free by decision (see
+#: tests/test_no_regex_runner.py).
+_BLOCKED_VALUE_PREFIXES = (
+    "ungrounded numeral: ",
+    "unsourced numeral: ",
+    "ungrounded doctor name: ",
+)
+
+
+def parse_blocked_value(reason: str | None) -> str | None:
+    """The offending value inside a grounding/gate block reason, or None.
+
+    ``"grounding:ungrounded numeral: 50"`` -> ``"50"``;
+    ``"numeric_gate:price numeral 500 not bound to service 'x'"`` ->
+    ``"500"``; a weekday mismatch or a verifier reason with no single
+    value -> None. The full reason string is always stored alongside
+    (``blocked_reason``), so a None here loses nothing — it only means
+    "no single value to point at".
+    """
+    if not reason:
+        return None
+    for prefix in _BLOCKED_VALUE_PREFIXES:
+        if prefix in reason:
+            value = reason.split(prefix, 1)[1].strip()
+            return value or None
+    if "price numeral " in reason:
+        rest = reason.split("price numeral ", 1)[1]
+        value = rest.split(" ", 1)[0].strip()
+        return value or None
+    return None
+
 #: FAQ words (P1-12): a plain hours/price/location question with no
 #: booking words is answered in a single cheap call, not a 6-round loop.
 _FAQ_WORDS = (
@@ -334,6 +373,18 @@ class AgentRunResult:
     # grows by the assistant + tool messages, so this lags by at most
     # one round when the run stops on the deadline mid-loop.
     transcript: list = field(default_factory=list)
+    # R7 diagnostics (2026-12-07): the evidence behind a grounding-regen
+    # trigger — the exact block reason, which check fired, the offending
+    # value, the rejected round-1 draft (bounded excerpt), and the
+    # compact regen input itself. Before R7 none of this was stored
+    # anywhere: the transcript restore below discards the regen input,
+    # and decisions recorded only "grounding: ok/failed" — so in 3 of
+    # the 6 live regen turns (2026-12-07) the offending value was
+    # unknowable from the data. None when no regen fired. Recorded
+    # into the trace decisions by the coordinator (turn.py); the
+    # transcript restore is unchanged. No new DB column: decisions is
+    # already JSONB.
+    grounding_regen: dict | None = None
 
 
 def _join_reasoning(parts: list[dict]) -> str | None:
@@ -1044,6 +1095,10 @@ class SimpleRunner:
             tokens_out += int((response.usage or {}).get("completion_tokens") or 0)
             draft = response.content
 
+        # R7 diagnostics: the regen-trigger evidence, built below when
+        # a regen fires (None when the draft passes grounding).
+        _regen_evidence: dict | None = None
+
         if draft:
             # The one grounded regen (the coordinator re-checks afterwards).
             facts = facts_from_tool_calls(tool_calls_made)
@@ -1089,6 +1144,22 @@ class SimpleRunner:
                     language=_lang,
                     dialect=_dialect,
                 )
+                # R7 diagnostics (2026-12-07): record the evidence
+                # BEFORE the regen call, while the round-1 draft and
+                # the compact input still exist. The transcript
+                # restore below discards the regen input, and without
+                # this the trace would keep no record that a regen
+                # fired at all when it succeeds — the exact gap that
+                # made 3 of the 6 live regen turns undiagnosable.
+                # Recording only: no grounding logic changes here.
+                _regen_evidence = {
+                    "check": "grounding" if facts else "unsourced_numerals",
+                    "blocked_reason": f"grounding:{reason}",
+                    "offending_value": parse_blocked_value(reason),
+                    "rejected_draft": draft[:REJECTED_DRAFT_CHARS],
+                    "regen_input": sanitize_transcript(_regen_messages),
+                    "regen_failed": False,
+                }
                 # The regen gets the same per-call cap as the tool loop
                 # (P1-12): a slow call cannot eat the whole turn. A
                 # regen handed the full remaining budget hung for 37 s
@@ -1112,6 +1183,10 @@ class SimpleRunner:
                     )
                     regen_failed = True
                     regen_s = model_call_timings[-1]["seconds"]
+                    # R7: the failure is part of the evidence — the
+                    # coordinator records it in the trace decisions.
+                    if _regen_evidence is not None:
+                        _regen_evidence["regen_failed"] = True
                     # Keep the round-1 draft: the coordinator decides
                     # its fate (grounding re-check, then a handover ack
                     # when the regen failed). _complete already recorded
@@ -1143,6 +1218,7 @@ class SimpleRunner:
             timings=_build_timings(),
             reasoning=self.last_reasoning,
             transcript=list(self.last_transcript),
+            grounding_regen=_regen_evidence,
         )
 
     @staticmethod

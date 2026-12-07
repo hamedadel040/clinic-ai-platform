@@ -84,7 +84,12 @@ from app.modules.ai.agents.clinic.models import (
     Patient,
 )
 from app.modules.ai.agents.clinic.prompts import StyleDirective
-from app.modules.ai.agents.clinic.runner import AgentRunResult, SimpleRunner
+from app.modules.ai.agents.clinic.runner import (
+    REJECTED_DRAFT_CHARS,
+    AgentRunResult,
+    SimpleRunner,
+    parse_blocked_value,
+)
 from app.modules.ai.agents.clinic.state import StaleStateError, apply_patch, load_state
 from app.modules.ai.agents.clinic.tools._shared import ToolContext
 from app.modules.ai.agents.clinic.trace import record_turn_trace
@@ -2174,18 +2179,43 @@ async def _run_clinic_turn_impl(
         # failure owed an ack, not a pure grounding failure.
         _trace_ctx["decisions"]["regen"] = "failed"
 
+    # R7 diagnostics (2026-12-07): the runner's regen-trigger evidence
+    # (exact block reason, check, offending value, rejected draft,
+    # regen input) — recorded even when the regen succeeded and the
+    # final reply passes, so a regen turn is diagnosable afterwards.
+    # No new DB column: decisions is already JSONB.
+    _regen_evidence = getattr(result, "grounding_regen", None)
+    if _regen_evidence is not None:
+        _trace_ctx["decisions"]["grounding_regen"] = _regen_evidence
+
+    def _record_block(check: str, reason: str | None) -> None:
+        """R7: what the coordinator withheld, and why — the rejected
+        draft (bounded excerpt), which check blocked it, and the
+        offending value. The exact reason string is already recorded
+        as ``blocked_reason`` by _out(); this adds the draft and the
+        parsed value so the next investigation is observation, not
+        inference. Recording only: no check changes here."""
+        _trace_ctx["decisions"]["blocked_check"] = check
+        _trace_ctx["decisions"]["blocked_value"] = parse_blocked_value(reason)
+        if result.content:
+            _trace_ctx["decisions"]["rejected_draft"] = result.content[
+                :REJECTED_DRAFT_CHARS
+            ]
+
     if result.guardrail_decision != "allow":
         _trace_ctx["decisions"]["guardrail"] = (
             f"{result.guardrail_decision}:{result.guardrail_reason}"
         )
         reply = None
         blocked_reason = f"guardrail:{result.guardrail_reason}"
+        _record_block("guardrail", blocked_reason)
     elif result.content and draft_contains_medical_advice(result.content):
         # Draft-reply scan: the model diagnosed / prescribed / dosed
         # despite the prompt. Withhold it and hand over — the patient
         # must never receive medical advice from the agent.
         reply = None
         blocked_reason = "guardrail:medical_advice"
+        _record_block("guardrail", blocked_reason)
     elif result.content:
         _t0 = time.monotonic()
         facts = facts_from_tool_calls(result.tool_calls_made)
@@ -2202,6 +2232,7 @@ async def _run_clinic_turn_impl(
                 grounding = "failed"
                 reply = None
                 blocked_reason = f"grounding:{reason}"
+                _record_block("grounding", blocked_reason)
         else:
             # No regeneration HERE: the runner already owns the one
             # grounded regen. A reply that survived it does not need a
@@ -2219,6 +2250,7 @@ async def _run_clinic_turn_impl(
                 grounding = "failed"
                 reply = None
                 blocked_reason = f"grounding:{reason}"
+                _record_block("grounding", blocked_reason)
         _timings["grounding_s"] = round(time.monotonic() - _t0, 3)
 
     # State patch: what THIS run actually SHOWED, append-only. A stale
@@ -2271,6 +2303,7 @@ async def _run_clinic_turn_impl(
             reply = None
             blocked_reason = f"numeric_gate:{_gate_reason}"
             grounding = "failed"
+            _record_block("numeric_gate", blocked_reason)
 
     # Turn 6: verifier (item 7) — numerals trace to tool facts, a
     # confirmation claim needs a confirmed booking behind it, no
@@ -2308,6 +2341,7 @@ async def _run_clinic_turn_impl(
             reply = None
             blocked_reason = f"verifier:{_verifier_reason}"
             grounding = "failed"
+            _record_block("verifier", blocked_reason)
 
     # A grounding failure withholds the draft reply — the caller must
     # hand the conversation over (the hook records a handover). The
