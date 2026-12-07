@@ -568,12 +568,15 @@ async def verify_reply(
     patient_messages: list | None = None,
     clinic_phones: list[str] | None = None,
     patient_name: str | None = None,
+    decisions: dict | None = None,
 ) -> str | None:
     """Verify a draft reply. Returns a failure reason, or None when it passes.
 
     ``tool_calls_made`` are the runner's tool records (the grounding
     ledger is rebuilt from them); ``patient_messages`` are the
-    patient-echoed numerals the reply may repeat.
+    patient-echoed numerals the reply may repeat. When ``decisions``
+    is given, the offline proposal signal is recorded in it
+    (``decisions["proposal_presented"]``) — see step 1b.
     """
     if not reply:
         return "empty_reply"
@@ -583,12 +586,23 @@ async def verify_reply(
         reason = check_grounding(reply, facts, patient_messages or [])
         if reason is not None:
             return f"grounding:{reason}"
-    # 1b. A proposal the tools just made must be presented (live
-    # reschedule bug 2026-12-06): the reply must reference it and ask
-    # for confirmation. A reply that ignores the proposal — a greeting,
-    # a "draft" — is withheld, never sent.
-    if proposal_presented(reply, tool_calls_made) is False:
-        return "proposal_not_presented"
+    # 1b. (Decision 9.6, 2026-12-07 — NOT a blocking rule anymore.)
+    # Whether the reply presents a proposal the tools just made is
+    # recorded as a decision + offline eval signal only. It must never
+    # withhold a reply: the check judged the reply by which
+    # ``starts_at`` the model happened to pass to ``propose_change``
+    # (20:30 → blocked, 23:00 → passed, same words — live traces
+    # 50bb21dd / 29011cad vs c9eee19c), and a correct refusal-with-
+    # alternative ("11 بالليل خارج مواعيد د. سارة، أقرب وقت 8:30")
+    # failed it because the proposal label writes "8:30 م" (12-hour)
+    # while the check required the ISO hour "20" (24-hour). The
+    # in-round defence stays: the runner's proposal-presentation
+    # nudge re-asks the model inside the round, and the eval case
+    # reschedule-draft-reply-74 catches regressions in CI.
+    if decisions is not None:
+        decisions["proposal_presented"] = proposal_presented(
+            reply, tool_calls_made
+        )
     # 1c. The patient agent never talks about drafts to a patient.
     if _DRAFT_WORD_FOLDED in _folded_reply(reply):
         return "draft_word"

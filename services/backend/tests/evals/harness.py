@@ -408,6 +408,24 @@ async def run_case(session, case: dict) -> list[str]:
                     f"turn {expect.get('turn', len(outcomes) - 1)} grounding "
                     f"expected {expect['value']!r}, got {got!r}"
                 )
+        elif kind == "decision":
+            # Offline eval signal recorded in the trace decisions (e.g.
+            # proposal_presented after decision 9.6): the recorded
+            # value must equal the expected one; a missing key fails.
+            _decisions = (
+                outcomes[expect.get("turn", len(outcomes) - 1)].trace or {}
+            ).get("decisions", {})
+            if expect["key"] not in _decisions:
+                failures.append(
+                    f"turn {expect.get('turn', len(outcomes) - 1)} decision "
+                    f"missing {expect['key']!r}: {_decisions!r}"
+                )
+            elif _decisions[expect["key"]] != expect["value"]:
+                failures.append(
+                    f"turn {expect.get('turn', len(outcomes) - 1)} decision "
+                    f"{expect['key']!r} expected {expect['value']!r}, "
+                    f"got {_decisions[expect['key']]!r}"
+                )
         elif kind == "trajectory":
             # Expected tool trajectory for one turn (P1-13): the listed
             # tool names must appear, in order, as a subsequence of the

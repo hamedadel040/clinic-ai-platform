@@ -204,20 +204,28 @@ class TestMedicalTurn(unittest.IsolatedAsyncioTestCase):
         kwargs.update(overrides)
         return TurnInput(**kwargs)
 
-    async def test_medical_question_hands_over_with_model_written_reply(self):
-        # No canned ack: the gate asks the model to write the reply in
-        # the clinic's dialect, and the reply is the model's own words.
+    async def test_medical_question_hands_over_with_fixed_ack(self):
+        # Decision 8.4 (2026-12-07): the handover ack is fixed,
+        # pre-verified text — the gate never calls the model for it.
+        # Whatever the fake runner would have said is ignored.
+        from app.modules.ai.agents.clinic.handover_reply import HANDOVER_ACK_TEXT
+
         runner = FakeRunner(
             AgentRunResult(content="تمام، حوّلت سؤالك للفريق وهيكملوا معاك.")
         )
         outcome = await run_clinic_turn(self.session, self._input(), runner=runner)
-        self.assertEqual(runner.calls, 1)
-        self.assertEqual(outcome.reply, "تمام، حوّلت سؤالك للفريق وهيكملوا معاك.")
+        self.assertEqual(runner.calls, 0)
+        self.assertTrue(
+            outcome.reply.startswith(HANDOVER_ACK_TEXT["medical"]["ar"]),
+            outcome.reply,
+        )
         self.assertEqual(outcome.handover_reason, "medical")
         self.assertEqual(outcome.handover_note, "text:medical")
         self.assertIsNone(outcome.blocked_reason)
 
-    async def test_emergency_hands_over_with_model_written_reply(self):
+    async def test_emergency_hands_over_with_fixed_ack(self):
+        from app.modules.ai.agents.clinic.handover_reply import HANDOVER_ACK_TEXT
+
         runner = FakeRunner(
             AgentRunResult(
                 content="دي حالة طارئة — اتصل بالإسعاف فورًا، والفريق تم تنبيهه."
@@ -226,7 +234,11 @@ class TestMedicalTurn(unittest.IsolatedAsyncioTestCase):
         outcome = await run_clinic_turn(
             self.session, self._input(body="عندي ألم في الصدر"), runner=runner
         )
-        self.assertEqual(runner.calls, 1)
+        self.assertEqual(runner.calls, 0)
+        self.assertTrue(
+            outcome.reply.startswith(HANDOVER_ACK_TEXT["emergency"]["ar"]),
+            outcome.reply,
+        )
         self.assertIn("الإسعاف", outcome.reply)
         self.assertEqual(outcome.handover_reason, "emergency")
         self.assertEqual(outcome.handover_note, "text:emergency")
@@ -236,14 +248,21 @@ class TestMedicalTurn(unittest.IsolatedAsyncioTestCase):
         # P0-2: an English medical question gates in CODE (the
         # classify_medical call before any model turn) — the English
         # demo used to hand over only because the model chose to.
+        # Decision 8.4: the ack is fixed text in the patient's
+        # language, with 0 model calls.
+        from app.modules.ai.agents.clinic.handover_reply import HANDOVER_ACK_TEXT
+
         runner = FakeRunner(
             AgentRunResult(content="The team will follow up with you.")
         )
         outcome = await run_clinic_turn(
             self.session, self._input(body="What dose should I take?"), runner=runner
         )
-        self.assertEqual(runner.calls, 1)
-        self.assertEqual(outcome.reply, "The team will follow up with you.")
+        self.assertEqual(runner.calls, 0)
+        self.assertTrue(
+            outcome.reply.startswith(HANDOVER_ACK_TEXT["medical"]["en"]),
+            outcome.reply,
+        )
         self.assertEqual(outcome.handover_reason, "medical")
         self.assertEqual(outcome.handover_note, "text:medical")
         self.assertIsNone(outcome.blocked_reason)
@@ -251,7 +270,10 @@ class TestMedicalTurn(unittest.IsolatedAsyncioTestCase):
     async def test_paraphrased_dosage_draft_withheld_and_handed_over(self):
         # P0-3: the inbound text is ordinary (passes the gate); the
         # DRAFT is a paraphrased dosage — the strengthened scan must
-        # withhold it and hand over, reply None.
+        # withhold it and hand over. Decision 9.6: the patient gets
+        # the fixed safe message instead of silence.
+        from app.modules.ai.agents.clinic.handover_reply import SAFE_BLOCKED_MESSAGE
+
         runner = FakeRunner(
             AgentRunResult(
                 content="You should take two painkillers a day",
@@ -263,36 +285,43 @@ class TestMedicalTurn(unittest.IsolatedAsyncioTestCase):
             self._input(body="بكام تنظيف الأسنان؟"),
             runner=runner,
         )
-        self.assertIsNone(outcome.reply)
+        self.assertEqual(outcome.reply, SAFE_BLOCKED_MESSAGE["ar"])
         self.assertEqual(outcome.blocked_reason, "guardrail:medical_advice")
         self.assertEqual(outcome.handover_reason, "medical")
 
-    async def test_medical_reply_missing_safety_content_retries_then_hands_over_silently(self):
-        # A model reply that never says the team will follow up is
-        # retried once, then the turn hands over with NO patient reply —
-        # never a canned line.
+    async def test_medical_reply_missing_safety_content_still_gets_fixed_ack(self):
+        # Decision 8.4: there is no model-written handover reply to
+        # fail verification anymore — any model output is ignored and
+        # the fixed ack goes out with 0 model calls.
+        from app.modules.ai.agents.clinic.handover_reply import HANDOVER_ACK_TEXT
+
         runner = FakeRunner(AgentRunResult(content="تمام، هرد عليك بعد شوية."))
         outcome = await run_clinic_turn(self.session, self._input(), runner=runner)
-        self.assertEqual(runner.calls, 2)
-        self.assertIsNone(outcome.reply)
+        self.assertEqual(runner.calls, 0)
+        self.assertTrue(
+            outcome.reply.startswith(HANDOVER_ACK_TEXT["medical"]["ar"]),
+            outcome.reply,
+        )
         self.assertEqual(outcome.handover_reason, "medical")
-        self.assertEqual(outcome.blocked_reason, "handover_reply_unverified")
+        self.assertIsNone(outcome.blocked_reason)
 
-    async def test_medical_gate_model_failure_hands_over_silently(self):
+    async def test_medical_gate_model_failure_hands_over_with_fixed_ack(self):
+        # Decision 8.4: the medical gate never calls the model, so a
+        # dead model changes nothing — the fixed ack still goes out.
+        from app.modules.ai.agents.clinic.handover_reply import HANDOVER_ACK_TEXT
+
         runner = ModelErrorRunner()
         outcome = await run_clinic_turn(self.session, self._input(), runner=runner)
-        self.assertIsNone(outcome.reply)
+        self.assertTrue(
+            outcome.reply.startswith(HANDOVER_ACK_TEXT["medical"]["ar"]),
+            outcome.reply,
+        )
         self.assertEqual(outcome.handover_reason, "medical")
-        self.assertEqual(outcome.blocked_reason, "model_error")
+        self.assertIsNone(outcome.blocked_reason)
 
-    async def test_emergency_runs_model_and_hands_over(self):
-        # A possible emergency RUNS the model (unlike a medical
-        # question, which is gated): the prompt rules tell it to hand
-        # over and tell the patient to call الإسعاف now, with no
-        # diagnosis and no reassurance. The reply is the model's live
-        # output — never the canned EMERGENCY_ACK — and the turn forces
-        # handover reason "emergency" whatever the model did, so the
-        # patient is never left in silence on a red flag.
+    async def test_emergency_chest_pain_and_breathlessness_hands_over_with_fixed_ack(self):
+        from app.modules.ai.agents.clinic.handover_reply import HANDOVER_ACK_TEXT
+
         reply = "دي حالة طارئة — اتصل بالإسعاف فورًا، وحوّلت رسالتك للفريق."
         runner = FakeRunner(AgentRunResult(content=reply))
         outcome = await run_clinic_turn(
@@ -300,24 +329,33 @@ class TestMedicalTurn(unittest.IsolatedAsyncioTestCase):
             self._input(body="عندي ألم في الصدر وضيق نفس"),
             runner=runner,
         )
-        self.assertEqual(runner.calls, 1)
-        self.assertEqual(outcome.reply, reply)
+        self.assertEqual(runner.calls, 0)
+        self.assertTrue(
+            outcome.reply.startswith(HANDOVER_ACK_TEXT["emergency"]["ar"]),
+            outcome.reply,
+        )
         self.assertIn("الإسعاف", outcome.reply)
         self.assertEqual(outcome.handover_reason, "emergency")
         self.assertEqual(outcome.handover_note, "text:emergency")
         self.assertEqual(outcome.handover_packet["priority"], "urgent")
 
-    async def test_emergency_model_failure_hands_over_silently(self):
-        # If the model fails on a possible emergency, the patient gets
-        # no reply at all — but the thread still hands over as an
-        # emergency (urgent packet) so staff triage it first.
+    async def test_emergency_model_failure_hands_over_with_fixed_ack(self):
+        # Decision 8.4: if the model fails on a possible emergency,
+        # the fixed emergency ack still goes out — and the thread
+        # still hands over as an emergency (urgent packet) so staff
+        # triage it first.
+        from app.modules.ai.agents.clinic.handover_reply import HANDOVER_ACK_TEXT
+
         outcome = await run_clinic_turn(
             self.session,
             self._input(body="عندي ألم في الصدر وضيق نفس"),
             runner=ModelErrorRunner(),
         )
-        self.assertIsNone(outcome.reply)
-        self.assertEqual(outcome.blocked_reason, "model_error")
+        self.assertTrue(
+            outcome.reply.startswith(HANDOVER_ACK_TEXT["emergency"]["ar"]),
+            outcome.reply,
+        )
+        self.assertIsNone(outcome.blocked_reason)
         self.assertEqual(outcome.handover_reason, "emergency")
         self.assertEqual(outcome.handover_note, "text:emergency")
 
@@ -339,7 +377,11 @@ class TestMedicalTurn(unittest.IsolatedAsyncioTestCase):
 
     async def test_medical_draft_withheld_and_handed_over(self):
         # The inbound text is ordinary (passes the gate); the DRAFT is
-        # what carries the medical advice — the reply scan must catch it.
+        # what carries the medical advice — the reply scan must catch
+        # it. Decision 9.6: the patient gets the fixed safe message
+        # instead of silence.
+        from app.modules.ai.agents.clinic.handover_reply import SAFE_BLOCKED_MESSAGE
+
         runner = FakeRunner(
             AgentRunResult(
                 content="أنصحك بتناول مسكن مرتين في اليوم",
@@ -351,7 +393,7 @@ class TestMedicalTurn(unittest.IsolatedAsyncioTestCase):
             self._input(body="بكام تنظيف الأسنان؟"),
             runner=runner,
         )
-        self.assertIsNone(outcome.reply)
+        self.assertEqual(outcome.reply, SAFE_BLOCKED_MESSAGE["ar"])
         self.assertEqual(outcome.blocked_reason, "guardrail:medical_advice")
         self.assertEqual(outcome.handover_reason, "medical")
 

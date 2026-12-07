@@ -361,12 +361,15 @@ class TestRateLimitedAckSkip(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.session.close()
 
-    async def test_rate_limited_regen_failure_skips_ack_call(self):
-        # Live bug: the regen 429'd, the coordinator owed an ack, and
-        # the ack was a sixth model call against the same throttling
-        # provider. On main the ack IS attempted (3 calls, reply is the
-        # ack); on the branch it is skipped (2 calls, silent handover
-        # with the skip recorded).
+    async def test_rate_limited_regen_failure_still_gets_fixed_ack(self):
+        # Live bug (trace 5e5e7b3e): the regen 429'd, the coordinator
+        # owed an ack, and the ack was a sixth model call against the
+        # same throttling provider — so the ack was skipped and the
+        # patient heard nothing. Decision 8.4: the ack is fixed text
+        # and needs no model call, so it is delivered even while the
+        # provider throttles (2 model calls total, both failed).
+        from app.modules.ai.agents.clinic.handover_reply import HANDOVER_ACK_TEXT
+
         client = Regen429Client()
         runner = SimpleRunner(client=client)
         outcome = await run_clinic_turn(
@@ -376,10 +379,14 @@ class TestRateLimitedAckSkip(unittest.IsolatedAsyncioTestCase):
             deadline_seconds=30.0,
         )
         self.assertEqual(client.calls, 2)
-        self.assertIsNone(outcome.reply)
+        self.assertTrue(
+            outcome.reply.startswith(HANDOVER_ACK_TEXT["technical"]["ar"]),
+            outcome.reply,
+        )
         self.assertEqual(outcome.handover_reason, "policy")
-        self.assertEqual(
-            outcome.trace["decisions"].get("ack"), "skipped_rate_limited"
+        self.assertTrue(
+            (outcome.blocked_reason or "").startswith("grounding:"),
+            outcome.blocked_reason,
         )
         calls = outcome.timings["runner"]["model_calls"]
         regen_calls = [c for c in calls if c["kind"] == "grounding_regen"]

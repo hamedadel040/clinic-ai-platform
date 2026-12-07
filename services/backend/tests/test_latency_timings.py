@@ -176,8 +176,14 @@ class TestLatencyTimings(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(calls[0]["seconds"], 0.0)
         self.assertTrue(outcome.timings["runner"]["failed"])
         self.assertGreaterEqual(outcome.timings["runner_s"], 0.0)
-        # And the failure hands over, never a canned line.
-        self.assertIsNone(outcome.reply)
+        # And the failure hands over with the fixed technical ack
+        # (decision 8.4) — never silence.
+        from app.modules.ai.agents.clinic.handover_reply import HANDOVER_ACK_TEXT
+
+        self.assertTrue(
+            outcome.reply.startswith(HANDOVER_ACK_TEXT["technical"]["ar"]),
+            outcome.reply,
+        )
         self.assertEqual(outcome.handover_reason, "policy")
 
     async def test_empty_reply_reask_is_timed(self):

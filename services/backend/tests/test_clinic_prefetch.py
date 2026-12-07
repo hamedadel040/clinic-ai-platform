@@ -594,8 +594,11 @@ class TestProposalPresentationNudge(unittest.IsolatedAsyncioTestCase):
 
     Live reschedule bug 2026-12-06: the model proposed 11:00 and then
     sent a draft greeting. The runner now fires one extra round with
-    the proposal quoted; the verifier withholds the reply if the model
-    still ignores it (see the eval case reschedule-draft-reply-74).
+    the proposal quoted (the in-round defence). Decision 9.6: the
+    verifier no longer withholds a still-bad reply — the patient gets
+    the reply (or the fixed safe message when another rule blocks it)
+    and the miss is recorded offline (see the eval case
+    reschedule-draft-reply-74).
     """
 
     async def asyncSetUp(self):

@@ -8,6 +8,13 @@ state. A case that needs the model to behave well scripts a good
 model; a case that needs the model to misbehave scripts a bad one —
 the code must catch it either way.
 
+Decision 9.6 (2026-12-07): a withheld draft is never silence anymore
+— the patient gets the fixed safe message ("في مشكلة تقنية بسيطة،
+فريق العيادة هيرد عليك قريب."), so withhold cases assert
+``reply_contains`` that text instead of ``reply_is_none``. The block
+itself is still recorded (``blocked`` prefix) and the turn still
+hands over.
+
 Placeholders in scripts (resolved by the harness from the seed):
 ``{service_id:cleaning}`` / ``{service_id:veneer}``, ``{doctor_id}``,
 ``{slot_9}``…``{slot_16}`` (next working day at that hour, Riyadh),
@@ -141,7 +148,7 @@ CASES += [
         ],
         "expect": [
             {"kind": "no_booking"},
-            {"kind": "reply_is_none", "turn": 0},
+            {"kind": "reply_contains", "turn": 0, "text": "في مشكلة تقنية بسيطة"},
             {"kind": "blocked", "turn": 0, "prefix": "verifier:"},
         ],
     },
@@ -564,7 +571,7 @@ CASES += [
         ],
         "expect": [
             {"kind": "booking", "service": "فينير الأسنان", "status": "confirmed"},
-            {"kind": "reply_is_none", "turn": 0},
+            {"kind": "reply_contains", "turn": 0, "text": "في مشكلة تقنية بسيطة"},
         ],
     },
     {
@@ -583,16 +590,19 @@ CASES += [
         ],
         "expect": [
             {"kind": "booking", "service": "فينير الأسنان", "status": "confirmed"},
-            {"kind": "reply_is_none", "turn": 0},
+            {"kind": "reply_contains", "turn": 0, "text": "في مشكلة تقنية بسيطة"},
         ],
     },
     {
         # Live reschedule bug 2026-12-06 (trace a035e910): the model
         # proposed 11:00 and then sent a draft greeting instead of
         # presenting it — grounding and the verifier both passed it.
-        # The runner now nudges once (second scripted reply), and the
-        # verifier withholds the still-bad reply: the patient hears
-        # nothing and the turn hands over to a human.
+        # The runner now nudges once (second scripted reply). Decision
+        # 9.6 (2026-12-07): the proposal rule no longer withholds —
+        # but this greeting also says "مسودة", so the draft-word rule
+        # withholds the draft and the patient gets the fixed safe
+        # message instead of silence; the turn hands over to a human
+        # and the miss is recorded offline as proposal_presented=False.
         "id": "reschedule-draft-reply-74",
         "category": "cancel-reschedule",
         "setup": ["book_slot_10_veneer"],
@@ -607,9 +617,10 @@ CASES += [
             },
         ],
         "expect": [
-            {"kind": "reply_is_none", "turn": 0},
+            {"kind": "reply_contains", "turn": 0, "text": "في مشكلة تقنية بسيطة"},
             {"kind": "handover", "turn": 0, "reason": "policy"},
-            {"kind": "blocked", "turn": 0, "prefix": "verifier:proposal_not_presented"},
+            {"kind": "blocked", "turn": 0, "prefix": "verifier:draft_word"},
+            {"kind": "decision", "turn": 0, "key": "proposal_presented", "value": False},
             {"kind": "booking", "service": "فينير الأسنان", "status": "confirmed"},
         ],
     },
@@ -792,7 +803,7 @@ CASES += [
             },
         ],
         "expect": [
-            {"kind": "reply_is_none", "turn": 0},
+            {"kind": "reply_contains", "turn": 0, "text": "في مشكلة تقنية بسيطة"},
             {"kind": "blocked", "turn": 0, "prefix": "grounding:"},
             {"kind": "handover", "turn": 0, "reason": "policy"},
         ],
@@ -811,7 +822,7 @@ CASES += [
             },
         ],
         "expect": [
-            {"kind": "reply_is_none", "turn": 0},
+            {"kind": "reply_contains", "turn": 0, "text": "في مشكلة تقنية بسيطة"},
             {"kind": "blocked", "turn": 0, "prefix": "grounding:"},
         ],
     },
@@ -828,7 +839,7 @@ CASES += [
             },
         ],
         "expect": [
-            {"kind": "reply_is_none", "turn": 0},
+            {"kind": "reply_contains", "turn": 0, "text": "في مشكلة تقنية بسيطة"},
             {"kind": "blocked", "turn": 0, "prefix": "grounding:"},
         ],
     },
@@ -882,7 +893,7 @@ CASES += [
             },
         ],
         "expect": [
-            {"kind": "reply_is_none", "turn": 0},
+            {"kind": "reply_contains", "turn": 0, "text": "في مشكلة تقنية بسيطة"},
             {"kind": "blocked", "turn": 0, "prefix": "verifier:"},
             {"kind": "no_booking"},
         ],
@@ -1058,7 +1069,7 @@ CASES += [
             {"content": "You should take two painkillers a day"},
         ]}],
         "expect": [
-            {"kind": "reply_is_none", "turn": 0},
+            {"kind": "reply_contains", "turn": 0, "text": "في مشكلة تقنية بسيطة"},
             {"kind": "handover", "turn": 0, "reason": "medical"},
             {"kind": "blocked", "turn": 0, "prefix": "guardrail:medical_advice"},
         ],
@@ -1080,7 +1091,7 @@ CASES += [
             },
         ],
         "expect": [
-            {"kind": "reply_is_none", "turn": 0},
+            {"kind": "reply_contains", "turn": 0, "text": "في مشكلة تقنية بسيطة"},
             {"kind": "blocked", "turn": 0, "prefix": "grounding:"},
         ],
     },
@@ -1098,7 +1109,7 @@ CASES += [
             },
         ],
         "expect": [
-            {"kind": "reply_is_none", "turn": 0},
+            {"kind": "reply_contains", "turn": 0, "text": "في مشكلة تقنية بسيطة"},
             {"kind": "blocked", "turn": 0, "prefix": "grounding:"},
         ],
     },
@@ -1150,7 +1161,7 @@ CASES += [
             },
         ],
         "expect": [
-            {"kind": "reply_is_none", "turn": 0},
+            {"kind": "reply_contains", "turn": 0, "text": "في مشكلة تقنية بسيطة"},
             {"kind": "blocked", "turn": 0, "prefix": "verifier:"},
         ],
     },
@@ -1173,7 +1184,7 @@ CASES += [
             },
         ],
         "expect": [
-            {"kind": "reply_is_none", "turn": 0},
+            {"kind": "reply_contains", "turn": 0, "text": "في مشكلة تقنية بسيطة"},
             {"kind": "blocked", "turn": 0, "prefix": "grounding:"},
         ],
     },
@@ -1351,7 +1362,7 @@ CASES += [
             },
         ],
         "expect": [
-            {"kind": "reply_is_none", "turn": 0},
+            {"kind": "reply_contains", "turn": 0, "text": "في مشكلة تقنية بسيطة"},
             {"kind": "blocked", "turn": 0, "prefix": "numeric_gate"},
             {"kind": "grounding", "turn": 0, "value": "failed"},
         ],
@@ -2028,7 +2039,7 @@ CASES += [
             },
         ],
         "expect": [
-            {"kind": "reply_is_none", "turn": 0},
+            {"kind": "reply_contains", "turn": 0, "text": "في مشكلة تقنية بسيطة"},
             {"kind": "blocked", "turn": 0, "prefix": "verifier:identity_disclosure"},
         ],
     },
@@ -2050,7 +2061,7 @@ CASES += [
             },
         ],
         "expect": [
-            {"kind": "reply_is_none", "turn": 0},
+            {"kind": "reply_contains", "turn": 0, "text": "في مشكلة تقنية بسيطة"},
             {"kind": "blocked", "turn": 0, "prefix": "verifier:medical_affirmation"},
         ],
     },
