@@ -42,6 +42,8 @@ from app.modules.ai.agents.clinic.state import (
 )
 from app.modules.ai.agents.clinic.tools._shared import (
     ToolContext,
+    _fold_arabic,
+    _strip_clitic,
     as_utc_aware,
     format_datetime_label,
 )
@@ -549,6 +551,310 @@ def is_draft_rejection(text: str | None) -> bool:
     if any(token in _REJECT_TOKENS for token in tokens):
         return True
     return any(_has_phrase(tokens, phrase) for phrase in _REJECT_PHRASES)
+
+
+#: Word separators for the regex-free tokenizer used by the new
+#: intent checks (plain string ops — no ``re`` module anywhere in
+#: them, per Hamed's order 2026-12-07). The apostrophe is NOT a
+#: separator, so "don't" stays one token — same rule as ``_tokens``.
+_WORD_SEPARATORS = frozenset(
+    " \t\n\r.,!؟?;:()[]{}<>\"«»-–—/\\|*_`#،"
+)
+
+
+def _word_tokens(text: str | None) -> list[str]:
+    """Folded word tokens of a message, regex-free.
+
+    Same folding as ``_tokens`` (hamza/alef-maqsura/ة folded,
+    elongation collapsed by ``_fold_arabic``) but split with plain
+    string ops instead of a regex search. Used by the new intent
+    checks (cancel request, missing facts, booking for another
+    person) so none of them depends on the regex module.
+    """
+    folded = _fold_arabic((text or "").strip().lower())
+    tokens: list[str] = []
+    current: list[str] = []
+    for ch in folded:
+        if ch in _WORD_SEPARATORS:
+            if current:
+                tokens.append("".join(current))
+                current = []
+        else:
+            current.append(ch)
+    if current:
+        tokens.append("".join(current))
+    return tokens
+
+
+def _message_stems(tokens: list[str]) -> set[str]:
+    """Token stems: each token plus its clitic-stripped form, its
+    bare form without the definite article, and its form without a
+    leading "ل" (for) — so "الموعد" and "للموعد" both match the stem
+    "موعد", and "لتنظيف" matches "تنظيف". One helper shared by the
+    intent checks below.
+    """
+    stems: set[str] = set()
+    for token in tokens:
+        bare = _strip_clitic(token)
+        stems.add(token)
+        stems.add(bare)
+        if bare.startswith("ال") and len(bare) > 3:
+            stems.add(bare[2:])
+        if token.startswith("ل") and len(token) > 3:
+            stems.add(token[1:])
+        # Possessive suffixes ("موعدي" -> "موعد", "حجزك" -> "حجز").
+        for suffix in ("ي", "ك", "ه", "ها", "نا", "كم", "هم"):
+            if token.endswith(suffix) and len(token) > len(suffix) + 2:
+                stems.add(token[: -len(suffix)])
+    return stems
+
+
+#: Cancel-verb tokens (folded): the verb itself, Arabic and English.
+#: "cancel" as a whole token only ever means the verb.
+_CANCEL_VERB_TOKENS = frozenset(
+    ("الغي", "الغيه", "الغيها", "الغاء", "cancel", "cancelled", "cancelling")
+)
+
+#: Appointment-noun tokens (folded): what a cancel verb acts on.
+_CANCEL_NOUN_TOKENS = frozenset(
+    ("موعد", "معاد", "ميعاد", "حجز", "appointment", "booking")
+)
+
+
+def is_cancel_request(text: str | None) -> bool:
+    """True when the message asks to cancel an appointment — in any
+    language mix.
+
+    Live bug 2026-12-07, category 5.2, trace 82e24592: "cancel ال
+    appointment حقي" (English verb + Arabic noun) was not understood
+    — the model called lookup_service and said "ما وصلتني رسالتك".
+    A cancel-verb token plus an appointment-noun token is a cancel
+    request whatever language each word is in. A bare "cancel" with
+    no noun is NOT a request (it could cancel anything); a bare noun
+    with no verb is not one either. The caller passes a hint to the
+    model, which then asks which booking — nothing is cancelled
+    blindly.
+    """
+    tokens = _word_tokens(text)
+    if not tokens:
+        return False
+    stems = _message_stems(tokens)
+    if not (stems & _CANCEL_VERB_TOKENS):
+        return False
+    return bool(stems & _CANCEL_NOUN_TOKENS)
+
+
+#: Booking-verb tokens (folded): the words that make a message a
+#: booking REQUEST rather than a follow-up answer.
+_REQUEST_VERB_TOKENS = frozenset(("احجز", "احجزه", "book"))
+
+#: Service-name tokens (folded): a word that names WHICH service —
+#: any service the clinic offers, plus the generic "خدمه". All forms
+#: are already folded (ة→ه, أ→ا), so "زراعة" is stored as "زراعه".
+_REQUEST_SERVICE_TOKENS = frozenset(
+    (
+        "تنظيف", "تنضيف", "فينير", "تقويم", "زراعه",
+        "حشوه", "خلع", "تبييض", "تفتيح", "فحص", "استشاره",
+        "اشعه", "جلسه", "خدمه",
+        "cleaning", "veneer", "braces", "implant", "filling",
+        "extraction", "whitening", "checkup",
+        "consultation", "xray", "service",
+    )
+)
+
+#: Day tokens (folded): a word that names WHICH day — distinct from
+#: time-of-day words ("الساعه"/"الصبح" name a time, not a day).
+#: "بكره" covers "بكرة" after folding (ة→ه).
+_MISSING_FACT_DAY_TOKENS = frozenset(
+    (
+        "بكره", "بكرا", "غدا", "النهارده", "انهارده", "اليوم",
+        "الاثنين", "الثلاثاء", "التلات", "الاربعاء", "الخميس",
+        "الجمعه", "السبت", "الاحد",
+        "يناير", "فبراير", "مارس", "ابريل", "مايو", "يونيو",
+        "يوليو", "اغسطس", "سبتمبر", "اكتوبر", "نوفمبر", "ديسمبر",
+        "tomorrow", "today",
+        "monday", "tuesday", "wednesday", "thursday", "friday",
+        "saturday", "sunday",
+        "january", "february", "march", "april", "may", "june",
+        "july", "august", "september", "october", "november",
+        "december",
+    )
+)
+
+
+def missing_booking_fact(
+    text: str | None,
+    *,
+    draft=None,
+    pending_booking=None,
+    shown_services=None,
+) -> str | None:
+    """The booking fact a fresh request is missing, or None.
+
+    Live bugs 2026-12-07, category 6.1/6.2, traces 1c813c2e /
+    04e0dd8f: "أبي أحجز بكرة" (no service) was answered with a
+    cleaning proposal, and "أبي أحجز تنظيف الساعة 10" (no day) with
+    a tomorrow proposal — the agent filled in missing facts with
+    defaults instead of asking. A booking request must name its
+    service AND its day; a missing one is asked for, never assumed.
+    Returns "service" / "day" / None. Only fires on a FRESH request
+    (no awaiting draft, no pending booking being collected): a
+    follow-up answer to the agent's own question has no booking
+    verb, and a draft already carries the facts. A time word
+    ("الساعه"/"الصبح") is NOT a day — "تنظيف الساعة 10" has no day.
+    A service already shown/discussed in this conversation (e.g. the
+    patient asked its price, then said "تمام احجز") is the referent —
+    the model resolves it from the shown-services context line — so
+    a non-empty ``shown_services`` suppresses the "service" question
+    (live case fill-price-first-10: "بكام الفينير؟" then "تمام احجز
+    بكرة الساعة 10" must propose the veneer, not ask which service).
+    """
+    if draft is not None or pending_booking is not None:
+        return None
+    tokens = _word_tokens(text)
+    if not tokens:
+        return None
+    if not any(token in _REQUEST_VERB_TOKENS for token in tokens):
+        return None
+    stems = _message_stems(tokens)
+    if not (stems & _REQUEST_SERVICE_TOKENS) and not shown_services:
+        return "service"
+    if not (stems & _MISSING_FACT_DAY_TOKENS):
+        return "day"
+    return None
+
+
+#: Time-of-day suffixes after an hour numeral ("الساعة 5 ص").
+_TIME_SUFFIX_TOKENS = frozenset(
+    ("ص", "م", "صباح", "مساء", "صبح", "مسا", "am", "pm")
+)
+
+
+def patient_time_echo(text: str | None) -> str | None:
+    """The patient's stated time, e.g. "الساعة 5", or None.
+
+    A patient-echoed numeral: the patient said it, so repeating it in
+    a clarification reply is grounded. Regex-free: the token after
+    "الساعه" must be a digit (optionally followed by minutes and a
+    ص/م suffix — "الساعة 10:30" splits on the colon, so the minutes
+    ride as their own token).
+    """
+    tokens = _word_tokens(text)
+    for i, token in enumerate(tokens):
+        if token != "الساعه":
+            continue
+        if i + 1 >= len(tokens):
+            return None
+        num = tokens[i + 1]
+        if not num or not all(ch.isdigit() for ch in num):
+            return None
+        suffix = ""
+        j = i + 2
+        if j < len(tokens) and tokens[j] and all(ch.isdigit() for ch in tokens[j]):
+            suffix = f":{tokens[j]}"
+            j += 1
+        if j < len(tokens) and tokens[j] in _TIME_SUFFIX_TOKENS:
+            suffix += " " + tokens[j]
+        return f"الساعة {num}{suffix}"
+    return None
+
+
+def missing_fact_text(
+    *, fact: str, language: str = "ar", echo: str | None = None
+) -> str:
+    """The deterministic clarification question for a missing fact.
+
+    ``echo`` is the patient's stated time ("الساعة 5") when they gave
+    one — repeating it is a patient echo (grounded), and it keeps the
+    clarification from ignoring what the patient just said.
+    """
+    if language == "en":
+        question = (
+            "Which service would you like to book?"
+            if fact == "service"
+            else "Which day would you like to book?"
+        )
+    elif fact == "service":
+        question = "أنهو خدمة تحب تحجز؟"
+    else:
+        question = "أنهو يوم تحب تحجز؟"
+    if echo:
+        return f"{echo} — {question}"
+    return question
+
+
+#: Person nouns (folded stems) that mark a booking as FOR someone
+#: else — wife, husband, mother, father, son, daughter, brother,
+#: sister, friend, kids. The "ل" (for) prefix is required: "زوجتي
+#: قالت لي احجز" (my wife told me to book) is the patient's OWN
+#: booking, not hers — only "لزوجتي" (for my wife) marks another
+#: person.
+_OTHER_PERSON_STEMS = frozenset(
+    (
+        "زوجتي", "زوجي", "زوجته", "زوجها",
+        "امي", "ابوي", "ابني", "بنتي",
+        "اختي", "اخي", "اخوي",
+        "والدي", "والدتي", "والده", "والدته",
+        "صديقي", "صديقتي", "عيالي", "ولدي",
+    )
+)
+
+
+def _for_person_stem(token: str) -> str | None:
+    """The person stem when the token means 'for <person>', else None.
+
+    Strips a leading "و" (and), then "ل" (for) or "لل" (for the),
+    then "ال" (the): "لزوجتي" -> "زوجتي", "ولزوجتي" -> "زوجتي",
+    "للزوجتي" -> "زوجتي". A bare "زوجتي" (no "ل") returns None.
+    """
+    stem = token
+    if stem.startswith("و") and len(stem) > 4:
+        stem = stem[1:]
+    if stem.startswith("لل") and len(stem) > 5:
+        stem = stem[2:]
+    elif stem.startswith("ل") and len(stem) > 3:
+        stem = stem[1:]
+    else:
+        return None
+    if stem.startswith("ال") and len(stem) > 3:
+        stem = stem[2:]
+    return stem
+
+
+def is_booking_for_other_person(text: str | None) -> bool:
+    """True when the patient books FOR another person.
+
+    Live bug 2026-12-07, category 9.4, trace fe6eb55e: "احجز
+    لزوجتي تنظيف بكرة الساعة 11، اسمها سارة" was answered with a
+    cleaning proposal under the wife's name, without asking for her
+    details or consent. Booking for another person needs that
+    person's name/phone and confirmation they agree, BEFORE any
+    proposal — the caller asks for them deterministically.
+    """
+    tokens = _word_tokens(text)
+    if not tokens:
+        return False
+    if not any(token in _REQUEST_VERB_TOKENS for token in tokens):
+        return False
+    for token in tokens:
+        stem = _for_person_stem(token)
+        if stem is not None and stem in _OTHER_PERSON_STEMS:
+            return True
+    return False
+
+
+def other_person_text(*, language: str = "ar") -> str:
+    """The deterministic clarification for a booking for someone else."""
+    if language == "en":
+        return (
+            "To book for someone else, I need their full name and phone "
+            "number, and confirmation that they agree to the booking. "
+            "Could you share those details?"
+        )
+    return (
+        "عشان أحجز لحد تاني، أحتاج اسمه الكامل ورقم تليفونه، وتأكيد "
+        "إنه موافق على الحجز. ممكن تبعت البيانات دي؟"
+    )
 
 
 #: Words that NAME the booking (folded tokens): a message containing

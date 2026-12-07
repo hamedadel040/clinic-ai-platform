@@ -893,6 +893,7 @@ def _context_lines(
     booking_draft_line: str | None = None,
     reminders_on: bool | None = None,
     queued_backlog_line: str | None = None,
+    cancel_hint: str | None = None,
 ) -> str | None:
     """The system-owned context block, or None when there is nothing to say.
 
@@ -934,6 +935,13 @@ def _context_lines(
         lines.append(appointment_focus_line)
     if include_ambient and booking_draft_line:
         lines.append(booking_draft_line)
+    if include_ambient and cancel_hint:
+        # Deterministic intent line (live bug 2026-12-07, cat 5.2,
+        # trace 82e24592): a mixed-language cancel request ("cancel
+        # ال appointment حقي") was not recognised as a cancel at all,
+        # so the model said "ما وصلتني رسالتك". The hint names the
+        # intent so the model asks WHICH booking instead.
+        lines.append(cancel_hint)
     if include_ambient and reminders_on is not None:
         # P1-10: the model is TOLD whether reminders are on — the old
         # prompt forbade promising a reminder without ever surfacing
@@ -1875,6 +1883,45 @@ async def _run_clinic_turn_impl(
             await booking_flow.discard_draft(session, params.tenant_id, params.conversation_id)
             draft = None
 
+    # Deterministic clarification guards (live bugs 2026-12-07, cat
+    # 5–10 fix): a booking for another person needs that person's
+    # details and consent BEFORE any proposal (9.4, trace fe6eb55e),
+    # and a fresh booking request must name its service AND its day —
+    # a missing fact is asked for, never filled in with a default
+    # (6.1/6.2, traces 1c813c2e / 04e0dd8f). Both guards only fire on
+    # a FRESH request (no awaiting draft, no pending booking being
+    # collected), so a follow-up answer, a draft confirmation, or a
+    # new request that supersedes a cancellation draft (4.7) is never
+    # intercepted. The reply comes from code, not the model, so the
+    # clarification is exact.
+    if draft is None and not (state.pending_booking if state else None):
+        if booking_flow.is_booking_for_other_person(turn.text):
+            _trace_ctx["decisions"]["deterministic_reply"] = "other_person"
+            return _out(
+                reply=booking_flow.other_person_text(language=_reply_language),
+                state_version=state_version,
+                tool_calls_made=[],
+            )
+        _missing = booking_flow.missing_booking_fact(
+            turn.text,
+            draft=draft,
+            pending_booking=state.pending_booking if state else None,
+            shown_services=state.shown_services if state else None,
+        )
+        if _missing is not None:
+            _trace_ctx["decisions"]["deterministic_reply"] = (
+                f"missing_{_missing}"
+            )
+            return _out(
+                reply=booking_flow.missing_fact_text(
+                    fact=_missing,
+                    language=_reply_language,
+                    echo=booking_flow.patient_time_echo(turn.text),
+                ),
+                state_version=state_version,
+                tool_calls_made=[],
+            )
+
     _t0 = time.monotonic()
     shown = list(state.shown_services) if state else []
     shown_line = await _shown_line(session, params.tenant_id, shown)
@@ -1933,6 +1980,11 @@ async def _run_clinic_turn_impl(
     )
     from app.modules.ai.agents.clinic.jobs import reminders_enabled
 
+    cancel_hint = (
+        "المريض بيطلب إلغاء موعد — اسأل عن أنهي موعد قبل ما تلغي."
+        if booking_flow.is_cancel_request(turn.text)
+        else None
+    )
     context = _context_lines(
         turn,
         shown_line,
@@ -1949,6 +2001,7 @@ async def _run_clinic_turn_impl(
         booking_draft_line=draft_line,
         reminders_on=reminders_enabled(clinic),
         queued_backlog_line=_queued_backlog_line,
+        cancel_hint=cancel_hint,
     )
     user_message = _message_text(turn, bool(image_urls_for_model))
     if not user_message and not context:
