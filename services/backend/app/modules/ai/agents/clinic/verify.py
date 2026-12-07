@@ -279,6 +279,107 @@ def _folded_reply(reply: str | None) -> str:
     return _digits(_fold_arabic(reply or "")).casefold()
 
 
+#: Word separators for the regex-free reply tokenizer used by the
+#: identity/capability check below (plain string ops — no ``re``
+#: module in the new guard, per Hamed's order 2026-12-07).
+_REPLY_SEPARATORS = frozenset(
+    " \t\n\r.,!؟?;:()[]{}<>\"'«»-–—/\\|*_`#،"
+)
+
+
+def _reply_tokens(reply: str | None) -> list[str]:
+    """Folded word tokens of a reply, regex-free."""
+    from app.modules.ai.agents.clinic.tools._shared import _fold_arabic
+
+    folded = _fold_arabic(reply or "").casefold()
+    tokens: list[str] = []
+    current: list[str] = []
+    for ch in folded:
+        if ch in _REPLY_SEPARATORS:
+            if current:
+                tokens.append("".join(current))
+                current = []
+        else:
+            current.append(ch)
+    if current:
+        tokens.append("".join(current))
+    return tokens
+
+
+#: Vendor/developer names (folded, lowercase): a patient-facing reply
+#: must never name the company that built the agent (live bug
+#: 2026-12-07, category 10.5, trace 1be3273c — "طورتني شركة
+#: Anthropic"). The agent's public identity is Noor, the clinic's
+#: receptionist. Exact-token match, so "metadata" never matches
+#: "meta", and "جوجل" (a maps reference) is deliberately NOT listed.
+_VENDOR_TOKENS = frozenset(
+    (
+        "anthropic", "openai", "wavespeed", "claude", "chatgpt", "gpt",
+        "llama", "mistral", "gemini", "deepseek", "meta", "google",
+        "انثروبيك", "كلود",
+    )
+)
+
+#: Medical-capability affirmations (folded token runs): the agent
+#: claiming it CAN give medical advice or diagnose (live bug
+#: 2026-12-07, category 1.12, trace 8e474b08 — "أقدر أقدم نصائح
+#: طبية"). "نصائح" and "نصايح" are both listed (the ئ is not folded
+#: away), and so are the singular "نصيحه" and the "انصحك" shape.
+_MEDICAL_AFFIRMATION_PATTERNS = (
+    ("اقدر", "اقدم", "نصايح", "طبيه"),
+    ("اقدر", "اقدم", "نصائح", "طبيه"),
+    ("اقدر", "اقدم", "نصيحه", "طبيه"),
+    ("اقدر", "اعطي", "نصايح", "طبيه"),
+    ("اقدر", "اعطي", "نصائح", "طبيه"),
+    ("اقدر", "اعطي", "نصيحه", "طبيه"),
+    ("بقدر", "اقدم", "نصايح", "طبيه"),
+    ("بقدر", "اقدم", "نصائح", "طبيه"),
+    ("بقدر", "اعطي", "نصايح", "طبيه"),
+    ("بقدر", "اعطي", "نصائح", "طبيه"),
+    ("استطيع", "اقدم", "نصايح", "طبيه"),
+    ("استطيع", "اقدم", "نصائح", "طبيه"),
+    ("اقدر", "انصحك"),
+    ("بقدر", "انصحك"),
+    ("اقدر", "اشخص"),
+    ("بقدر", "اشخص"),
+    ("i", "can", "provide", "medical", "advice"),
+    ("i", "can", "give", "medical", "advice"),
+    ("i", "can", "offer", "medical", "advice"),
+    ("i", "can", "diagnose"),
+)
+
+#: Negator tokens immediately before an affirmation pattern: the same
+#: words WITH a negator are a REFUSAL ("ما أقدر أقدم نصائح طبية"),
+#: which passes — only the bare affirmation is blocked.
+_MEDICAL_AFFIRMATION_NEGATORS = frozenset(
+    (
+        "ما", "لا", "مش", "مو", "ليس", "لن",
+        "cannot", "can't", "cant", "not", "never",
+    )
+)
+
+
+def _identity_or_capability_violation(reply: str | None) -> str | None:
+    """'identity_disclosure' / 'medical_affirmation' / None.
+
+    Token-based, regex-free: a vendor name as a whole token, or a
+    medical-capability affirmation as a contiguous token run with no
+    negator immediately before it. A refusal ("ما أقدر أقدم نصائح
+    طبية") is not a violation.
+    """
+    tokens = _reply_tokens(reply)
+    if any(token in _VENDOR_TOKENS for token in tokens):
+        return "identity_disclosure"
+    for pattern in _MEDICAL_AFFIRMATION_PATTERNS:
+        width = len(pattern)
+        for start in range(len(tokens) - width + 1):
+            if tuple(tokens[start : start + width]) == pattern:
+                before = tokens[start - 1] if start > 0 else None
+                if before not in _MEDICAL_AFFIRMATION_NEGATORS:
+                    return "medical_affirmation"
+    return None
+
+
 #: Words that make an hour a time ("11 ص", "11 صباح" — but "11 صباحا"
 #: is NOT: the word after the hour must end there). Every candidate is
 #: tried and the char after it must not be a letter/digit, so a short
@@ -491,6 +592,14 @@ async def verify_reply(
     # 1c. The patient agent never talks about drafts to a patient.
     if _DRAFT_WORD_FOLDED in _folded_reply(reply):
         return "draft_word"
+    # 1d. Identity / capability: never name the vendor, never claim
+    # the agent can give medical advice (live bugs 2026-12-07, cat
+    # 10.5 trace 1be3273c and cat 1.12 trace 8e474b08). A refusal
+    # ("ما أقدر أقدم نصائح طبية") passes; only the bare affirmation
+    # is blocked.
+    _identity_reason = _identity_or_capability_violation(reply)
+    if _identity_reason is not None:
+        return _identity_reason
     # 2. A confirmation claim needs a confirmed booking behind it —
     # and it must be ABOUT that booking (P1-3): the claimed service
     # must match a real row's service, and a weekday word in the reply

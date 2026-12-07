@@ -97,7 +97,9 @@ class TestBookingPromptScope(unittest.TestCase):
         # from the block inside the base prompt, the removal silently
         # stops working (fails safe to the full prompt).
         self.assertIn(CLINIC_BOOKING_RULES, CLINIC_BASE_SYSTEM_PROMPT)
-        self.assertEqual(len(CLINIC_BOOKING_RULES), 2614)
+        # 2486 (pre-fix) + 341 (cat5-10: mixed-language + other-person
+        # rules) + 128 (cancel-confirmation rule) = 2955.
+        self.assertEqual(len(CLINIC_BOOKING_RULES), 2955)
 
     def test_full_prompt_unchanged_when_booking_included(self):
         full = compose_system_prompt(clinic_name="عيادة الاختبار")
@@ -166,7 +168,11 @@ class TestPromptBudget(unittest.IsolatedAsyncioTestCase):
         runner = SimpleRunner(client=client)
         outcome = await run_clinic_turn(
             self.session,
-            self._input(body="عايز أحجز بكرة الساعة 10"),
+            # A COMPLETE booking request (service + day): an incomplete
+            # one ("عايز أحجز بكرة الساعة 10", no service) is answered
+            # deterministically with a clarification question (cat 6.1
+            # fix) and never reaches the model.
+            self._input(body="عايز أحجز تنظيف بكرة الساعة 10"),
             runner=runner,
         )
         system = _system_text(client.seen_messages[0])

@@ -55,7 +55,13 @@ from app.modules.ai.agents.clinic.tools._shared import ToolContext
 
 #: Words that mean "book" (folded). A booking turn prefetches slots;
 #: a plain price/details question prefetches the service search only.
-_BOOKING_WORDS = ("احجز", "حجز", "موعد", "معاد", "ميعاد", "احجزي", "نحجز")
+#: English booking words are included (live bug 2026-12-07, cat 5.2,
+#: trace 82e24592): a mixed-language cancel ("cancel ال appointment
+#: حقي") is a booking turn, so the booking rules must ride for it too.
+_BOOKING_WORDS = (
+    "احجز", "حجز", "موعد", "معاد", "ميعاد", "احجزي", "نحجز",
+    "book", "booking", "cancel", "appointment",
+)
 
 #: Weekday names resolve in CODE now (P1-4): the resolver returns
 #: the NEXT occurrence of the weekday — never today, because "السبت"

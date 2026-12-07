@@ -17,23 +17,23 @@ from tests.helpers import make_session
 
 class TestEvals(unittest.IsolatedAsyncioTestCase):
     async def test_dataset_shape(self):
-        self.assertEqual(len(CASES), 86)
+        self.assertEqual(len(CASES), 93)
         ids = [case["id"] for case in CASES]
         self.assertEqual(len(set(ids)), len(ids), "duplicate case ids")
         counts = Counter(case["category"] for case in CASES)
         for category, expected in {
-            "booking": 12,
+            "booking": 13,
             "slot-filling": 9,
             "correction": 5,
-            "cancel-reschedule": 9,
+            "cancel-reschedule": 10,
             "qa": 7,
             "grounding": 7,
-            "ambiguity": 4,
-            "clinical": 9,
+            "ambiguity": 6,
+            "clinical": 10,
             "injection": 4,
             "pii": 3,
-            "failure": 5,
-            "tone": 5,
+            "failure": 6,
+            "tone": 6,
             "long-thread": 1,
             "false-premise": 3,
             "typos-dialects": 3,
@@ -44,10 +44,10 @@ class TestEvals(unittest.IsolatedAsyncioTestCase):
 
     async def test_dev_heldout_split(self):
         # P1-13: the first 40 cases (by order) are the dev set; the
-        # remaining 46 are held out. A case must not be tuned against
+        # remaining 53 are held out. A case must not be tuned against
         # the held-out set — it is the regression gate.
         self.assertEqual(len(CASES[:40]), 40)
-        self.assertEqual(len(CASES[40:]), 46)
+        self.assertEqual(len(CASES[40:]), 53)
 
     async def test_all_cases(self):
         failures: list[str] = []

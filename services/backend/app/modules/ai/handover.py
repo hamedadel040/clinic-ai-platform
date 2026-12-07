@@ -330,19 +330,98 @@ def route_escalation(*, reason: str, ambiguous: bool = False) -> str:
 
 #: Words/phrases by which a patient asks for a human, in dialect
 #: (P1-8 manual "talk to a human" path — one tap/word, always visible).
-HUMAN_REQUEST_WORDS = (
-    "عايز اكلم حد", "عايز أكلم حد", "كلم حد", "حد من الفريق",
-    "موظف", "انسان", "إنسان", "بشري", "talk to a human",
-    "speak to a human", "human please", "real person",
+#: Matching is TOKEN-based, never substring: the old substring test
+#: fired "موظف" inside "موظفة استقبال" (live bug 2026-12-07,
+#: category 7.6, trace fe8f9091 — a compliment to the receptionist
+#: handed the thread over and the patient heard nothing). A job title
+#: is not a request for a human.
+_HUMAN_REQUEST_SINGLE = frozenset(
+    (
+        "موظف",
+        "انسان",
+        "إنسان",
+        "بشري",
+    )
+)
+_HUMAN_REQUEST_PHRASES = (
+    ("عايز", "اكلم", "حد"),
+    ("عايز", "أكلم", "حد"),
+    ("كلم", "حد"),
+    ("حد", "من", "الفريق"),
+    ("talk", "to", "a", "human"),
+    ("speak", "to", "a", "human"),
+    ("human", "please"),
+    ("real", "person"),
+)
+
+#: Punctuation that splits words (plain string ops — no regex).
+#: The apostrophe is NOT a separator, so "don't" stays one token.
+_HUMAN_WORD_SEPARATORS = set(
+    " \t\n\r.,!؟?;:()[]{}<>\"«»-–—/\\|*_`#،"
 )
 
 
+def _human_tokens(text: str) -> list[str]:
+    """Lowercased word tokens of a message, regex-free."""
+    tokens: list[str] = []
+    current: list[str] = []
+    for ch in (text or "").strip().lower():
+        if ch in _HUMAN_WORD_SEPARATORS:
+            if current:
+                tokens.append("".join(current))
+                current = []
+        else:
+            current.append(ch)
+    if current:
+        tokens.append("".join(current))
+    return tokens
+
+
+def _human_norm_token(token: str) -> str:
+    """A token with glued prefixes stripped (article + clitics).
+
+    "الموظف" -> "موظف", "لموظف" -> "موظف", "والموظف" -> "موظف".
+    "موظفة" stays "موظفة" (≠ "موظف") — the job title never matches.
+    """
+    stem = token
+    for prefix in ("وال", "بال", "فال", "كال", "لل", "و", "ب", "ل", "ف", "ك"):
+        if stem.startswith(prefix) and len(stem) - len(prefix) >= 2:
+            stem = stem[len(prefix):]
+            break
+    if stem.startswith("ال") and len(stem) > 3:
+        stem = stem[2:]
+    return stem
+
+
 def wants_human(text: str | None) -> bool:
-    """True when the patient explicitly asks to talk to a human."""
+    """True when the patient explicitly asks to talk to a human.
+
+    Whole-word / whole-phrase matching only: a single word matches
+    when the token (or its prefix-stripped form) equals it, and a
+    phrase matches as a contiguous run of normalized tokens. "موظفة
+    استقبال" (a compliment to the receptionist) does not match
+    "موظف"; "أبي أكلم موظف" does.
+    """
     if not text:
         return False
-    folded = text.strip().lower()
-    return any(word in folded for word in HUMAN_REQUEST_WORDS)
+    tokens = _human_tokens(text)
+    if not tokens:
+        return False
+    normed = [_human_norm_token(token) for token in tokens]
+    if any(token in _HUMAN_REQUEST_SINGLE for token in tokens) or any(
+        stem in _HUMAN_REQUEST_SINGLE for stem in normed
+    ):
+        return True
+    for phrase in _HUMAN_REQUEST_PHRASES:
+        width = len(phrase)
+        normed_phrase = tuple(_human_norm_token(word) for word in phrase)
+        if any(
+            tuple(normed[start : start + width]) == normed_phrase
+            or tuple(tokens[start : start + width]) == phrase
+            for start in range(len(tokens) - width + 1)
+        ):
+            return True
+    return False
 
 
 async def accept_handover(

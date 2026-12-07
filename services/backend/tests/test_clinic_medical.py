@@ -325,7 +325,12 @@ class TestMedicalTurn(unittest.IsolatedAsyncioTestCase):
         runner = FakeRunner(AgentRunResult(content="تمام"))
         outcome = await run_clinic_turn(
             self.session,
-            self._input(body="عندي ألم وعايز أحجز بكرة"),
+            # A COMPLETE booking request (service + day): a service-less
+            # request ("عندي ألم وعايز أحجز بكرة") is now answered
+            # deterministically with a clarification question (cat 6.1
+            # fix) and never reaches the runner — the pain mention is
+            # what this test is about, so it stays.
+            self._input(body="عندي ألم وعايز أحجز تنظيف بكرة"),
             runner=runner,
         )
         self.assertEqual(runner.calls, 1)

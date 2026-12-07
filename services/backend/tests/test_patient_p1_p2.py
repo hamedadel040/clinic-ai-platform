@@ -695,7 +695,13 @@ class TestHardDeadline(unittest.IsolatedAsyncioTestCase):
             TurnInput(
                 tenant_id=TENANT_ID, conversation_id=CONVERSATION_ID,
                 agent_id=AGENT_ID, patient_phone=PATIENT_PHONE,
-                patient_name="مريض الاختبار", body="عايز أحجز",
+                # A COMPLETE booking request (service + day): a
+                # service-less request ("عايز أحجز") is now answered
+                # deterministically with a clarification question
+                # (cat 6.1 fix) and never reaches the model — this
+                # test is about the hard deadline, so the input must
+                # reach the model.
+                patient_name="مريض الاختبار", body="عايز أحجز تنظيف بكرة الساعة 10",
                 content_type="text", channel="whatsapp",
                 clinic_timezone="Asia/Riyadh",
             ),
