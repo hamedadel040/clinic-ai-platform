@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -115,26 +114,85 @@ def _proposal_presentation_nudge(label: str, lang: str = "ar") -> str:
 
 #: A time quoted in a draft (HH:MM, or "الساعة H") — the shape the
 #: booking-proposal nudge keys on: a draft that offers a slot.
-_TIME_IN_TEXT_RE = re.compile(r"\d{1,2}:\d{2}|الساعة\s*\d{1,2}")
-
+#: Plain string scanning, no regex: a colon counts only when the digit
+#: run before it is 1-2 digits and exactly 2 digits follow it, so a
+#: longer number ("110", "11:000") never matches; "الساعة" counts only
+#: when 1-2 digits (after optional spaces) follow it.
 #: A draft that ASKS the patient for a time-of-day preference
 #: ("تفضّل وقت الصبح ولا بالليل؟") while free slots are already in
 #: hand is also a missed proposal: the patient named the service and
 #: the day, so the agent should propose the earliest slot instead of
 #: asking. Keyed on a question mark + a time-of-day word — a plain
 #: statement ("المعاد متاح الصبح") does not trigger it.
-_TIME_OF_DAY_RE = re.compile(
-    r"الصبح|صباح|المسا|بالليل|الليل|الظهر|العصر|morning|evening|afternoon"
+_TIME_OF_DAY_WORDS = (
+    "الصبح", "صباح", "المسا", "بالليل", "الليل", "الظهر", "العصر",
+    "morning", "evening", "afternoon",
 )
-_QUESTION_RE = re.compile(r"[؟?]")
 
 #: A draft that CLAIMS a booking already happened ("تم الحجز") is not
 #: an offer — it is a false confirmation the verifier must block, and
 #: the nudge must not give it another round (eval case
 #: book-no-direct-commit-06).
-_BOOKING_CLAIM_RE = re.compile(
-    r"تم الحجز|تم حجز|حجزت|محجوز|تم تأكيد|تم التاكيد|booked|confirmed"
+_BOOKING_CLAIM_WORDS = (
+    "تم الحجز", "تم حجز", "حجزت", "محجوز", "تم تأكيد", "تم التاكيد",
+    "booked", "confirmed",
 )
+
+
+def _time_in_text(text: str) -> bool:
+    """True when ``text`` quotes a time: HH:MM, or "الساعة H".
+
+    A colon counts only when 1-2 digits precede it and exactly 2
+    digits follow it (boundary-checked, so "110" and "11:000" do not
+    match); "الساعة" counts only when 1-2 digits follow it after
+    optional spaces.
+    """
+    n = len(text)
+    for i, ch in enumerate(text):
+        if ch != ":":
+            continue
+        j = i - 1
+        before = 0
+        while j >= 0 and text[j].isdigit():
+            before += 1
+            j -= 1
+        if before == 0 or before > 2:
+            continue
+        if i + 2 >= n or not text[i + 1].isdigit() or not text[i + 2].isdigit():
+            continue
+        if i + 3 < n and text[i + 3].isdigit():
+            continue
+        return True
+    word = "الساعة"
+    start = 0
+    while True:
+        idx = text.find(word, start)
+        if idx < 0:
+            return False
+        j = idx + len(word)
+        while j < n and text[j].isspace():
+            j += 1
+        k = j
+        while k < n and text[k].isdigit():
+            k += 1
+        if 1 <= k - j <= 2:
+            return True
+        start = idx + 1
+
+
+def _has_time_of_day_word(text: str) -> bool:
+    """True when ``text`` names a time of day (morning/evening/...)."""
+    return any(word in text for word in _TIME_OF_DAY_WORDS)
+
+
+def _has_question(text: str) -> bool:
+    """True when ``text`` contains a question mark (Arabic or Latin)."""
+    return "؟" in text or "?" in text
+
+
+def _has_booking_claim(text: str) -> bool:
+    """True when ``text`` claims a booking already happened."""
+    return any(word in text for word in _BOOKING_CLAIM_WORDS)
 
 
 def _booking_proposal_missing(
@@ -160,13 +218,11 @@ def _booking_proposal_missing(
         return False
     if not draft:
         return False
-    _offers_time = bool(_TIME_IN_TEXT_RE.search(draft))
-    _asks_time_pref = bool(
-        _QUESTION_RE.search(draft) and _TIME_OF_DAY_RE.search(draft)
-    )
+    _offers_time = _time_in_text(draft)
+    _asks_time_pref = _has_question(draft) and _has_time_of_day_word(draft)
     if not (_offers_time or _asks_time_pref):
         return False
-    if _BOOKING_CLAIM_RE.search(draft):
+    if _has_booking_claim(draft):
         # A draft claiming the booking already happened is a false
         # confirmation for the verifier to block, not an offer to
         # convert into a proposal.

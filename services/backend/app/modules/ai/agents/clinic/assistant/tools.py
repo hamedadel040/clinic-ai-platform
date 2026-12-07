@@ -39,7 +39,6 @@ the model only repeats labels verbatim.
 
 from __future__ import annotations
 
-import re
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -78,6 +77,17 @@ STAFF_ROLES = ("admin", "owner", "manager", "reception")
 
 #: Rows shown inline per tool result (DESIGN.md §3.4).
 MAX_ROWS = 10
+
+#: Arabic-Indic digits folded to Western digits before digit
+#: extraction (same table as grounding.py): a phone typed as
+#: ٠٥٥... must match the stored 055... row.
+_ARABIC_INDIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+
+
+def _digits_only(value: str) -> str:
+    """ASCII digits of ``value``, folding Arabic-Indic digits first."""
+    folded = str(value).translate(_ARABIC_INDIC_DIGITS)
+    return "".join(ch for ch in folded if "0" <= ch <= "9")
 
 _ARABIC_RELATIVE_DAYS = {
     "today": 0,
@@ -450,12 +460,12 @@ async def _query_appointments(
         return bool(words) and _match_score(words, haystack) > 0
 
     if patient:
-        digits = re.sub(r"\D", "", patient)
+        digits = _digits_only(patient)
         rows = [
             r
             for r in rows
             if _name_matches(r.patient_name, patient)
-            or (digits and len(digits) >= 7 and digits in re.sub(r"\D", "", r.patient_phone or ""))
+            or (digits and len(digits) >= 7 and digits in _digits_only(r.patient_phone or ""))
         ]
     if doctor:
         rows = [r for r in rows if _name_matches(r.doctor_name, doctor)]
@@ -512,7 +522,7 @@ class GetPatientArgs(_StrictArgs):
 
 async def _get_patient(ctx: StaffContext, *, query: str) -> dict:
     """Patient lookup by name/phone + appointment history (past + upcoming)."""
-    digits = re.sub(r"\D", "", query)
+    digits = _digits_only(query)
     rows = (
         await ctx.session.execute(
             select(Patient).where(
@@ -528,7 +538,7 @@ async def _get_patient(ctx: StaffContext, *, query: str) -> dict:
         if patient_row.name:
             score = max(score, _match_score(words, _fold_arabic(patient_row.name)))
         if digits and len(digits) >= 7:
-            row_digits = re.sub(r"\D", "", patient_row.phone or "")
+            row_digits = _digits_only(patient_row.phone or "")
             if digits in row_digits or row_digits in digits:
                 score = max(score, 99)
         if score:

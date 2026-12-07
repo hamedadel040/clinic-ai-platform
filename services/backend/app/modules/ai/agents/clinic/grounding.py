@@ -18,7 +18,6 @@ only recognises price / money wording.
 
 from __future__ import annotations
 
-import re
 from decimal import Decimal, InvalidOperation
 
 _ARABIC_INDIC = str.maketrans(
@@ -36,7 +35,58 @@ _ARABIC_INDIC = str.maketrans(
         "٫": ".",
     }
 )
-_NUMERAL_RE = re.compile(r"\d+(?:\.\d+)?")
+def _scan_numerals(folded: str) -> list[tuple[str, int, int]]:
+    """Plain scanner replacing the old ``\\d+(?:\\.\\d+)?`` regex.
+
+    Walks the folded text char by char and collects runs of ASCII
+    digits with an optional single '.' followed by digits. Returns
+    (numeral_text, start, end) triples so callers keep their position
+    logic — positions index the folded text, which is the same length
+    as the raw reply (the fold is a 1:1 char mapping), so a span in
+    folded text is the same span in the raw reply.
+    """
+    out: list[tuple[str, int, int]] = []
+    i = 0
+    n = len(folded)
+    while i < n:
+        if "0" <= folded[i] <= "9":
+            start = i
+            while i < n and "0" <= folded[i] <= "9":
+                i += 1
+            if (
+                i < n
+                and folded[i] == "."
+                and i + 1 < n
+                and "0" <= folded[i + 1] <= "9"
+            ):
+                i += 1
+                while i < n and "0" <= folded[i] <= "9":
+                    i += 1
+            out.append((folded[start:i], start, i))
+        else:
+            i += 1
+    return out
+
+
+def _split_word_tokens(text: str) -> list[str]:
+    """Split on anything that is not a letter/digit/underscore/dot.
+
+    The word-char set mirrors the old ``\\w`` + ``.`` used by the
+    discrete-numeral lookarounds: a dot stays inside its token, so
+    "25.50" is one token and "3" never matches inside "135" or a UUID.
+    """
+    tokens: list[str] = []
+    cur: list[str] = []
+    for ch in text:
+        if ch.isalnum() or ch in "_.":
+            cur.append(ch)
+        else:
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+    if cur:
+        tokens.append("".join(cur))
+    return tokens
 
 CORRECTION_INSTRUCTION = (
     "مسودتك السابقة فيها أرقام مفيش نتيجة أداة بتدعمها. أعد كتابة الرد "
@@ -129,7 +179,7 @@ def compact_regen_messages(
 
 def extract_numerals(text: str) -> list[str]:
     """Arabic-Indic digits folded to Western, then every numeral as text."""
-    return _NUMERAL_RE.findall(text.translate(_ARABIC_INDIC))
+    return [numeral for numeral, _, _ in _scan_numerals(text.translate(_ARABIC_INDIC))]
 
 
 def _numeral_matches_fact(numeral: str, fact: str) -> bool:
@@ -149,10 +199,10 @@ def _numeral_matches_fact(numeral: str, fact: str) -> bool:
     except (InvalidOperation, ValueError):
         pass
 
-    # 2. Discrete number match in fact text (P1-10: (?<![\w.])N(?![\w.]))
-    # Prevents "3" from matching inside UUIDs, hex strings, or longer numerals like "135".
-    pattern = re.compile(rf"(?<![\w.]){re.escape(numeral)}(?![\w.])")
-    if pattern.search(fact_str):
+    # 2. Discrete number match in fact text (was (?<![\w.])N(?![\w.])):
+    # the numeral must appear as a whole token — "3" never matches
+    # inside "135" or a UUID, because those are single tokens.
+    if numeral in _split_word_tokens(fact_str):
         return True
 
     return False
@@ -211,10 +261,10 @@ def asserted_prices(text: str) -> list[Decimal]:
     """
     out: list[Decimal] = []
     folded = (text or "").translate(_ARABIC_INDIC)
-    for match in _NUMERAL_RE.finditer(folded):
-        if _is_price_context(text or "", match.start(), match.end()):
+    for numeral, start, end in _scan_numerals(folded):
+        if _is_price_context(text or "", start, end):
             try:
-                out.append(Decimal(match.group(0)))
+                out.append(Decimal(numeral))
             except InvalidOperation:
                 continue
     return out
@@ -281,14 +331,14 @@ def _is_correction_echo(
     }
     if not (words & _CORRECTION_MARKERS):
         return False
-    for match in _NUMERAL_RE.finditer(folded):
+    for numeral, _start, _end in _scan_numerals(folded):
         try:
-            other = Decimal(match.group(0))
+            other = Decimal(numeral)
         except InvalidOperation:
             continue
         if other == value:
             continue
-        if any(_numeral_matches_fact(match.group(0), fact) for fact in facts):
+        if any(_numeral_matches_fact(numeral, fact) for fact in facts):
             return True
     return False
 
@@ -308,8 +358,7 @@ def check_grounding(
     echo is ungrounded.
     """
     echoed = _patient_numerals(patient_messages)
-    for match in _NUMERAL_RE.finditer(reply.translate(_ARABIC_INDIC)):
-        numeral = match.group(0)
+    for numeral, start, end in _scan_numerals(reply.translate(_ARABIC_INDIC)):
         try:
             value = Decimal(numeral)
         except InvalidOperation:
@@ -319,13 +368,13 @@ def check_grounding(
         # a correction quotes the patient's wrong number to refute it
         # ("مش 50، سعره 200") — the quoted number is allowed when the
         # reply also states the tool-grounded correct number.
-        if value in echoed and not _is_price_context(reply, match.start(), match.end()):
+        if value in echoed and not _is_price_context(reply, start, end):
             continue
-        if value in echoed and _is_price_context(reply, match.start(), match.end()):
+        if value in echoed and _is_price_context(reply, start, end):
             if _is_correction_echo(
                 reply=reply,
-                start=match.start(),
-                end=match.end(),
+                start=start,
+                end=end,
                 value=value,
                 facts=facts,
                 echoed=echoed,
@@ -353,8 +402,7 @@ def check_unsourced_numerals(reply: str, patient_message: str | None) -> str | N
     """
     echoed = _patient_numerals(patient_message)
     folded_reply = reply.translate(_ARABIC_INDIC)
-    for match in _NUMERAL_RE.finditer(folded_reply):
-        numeral = match.group(0)
+    for numeral, start, end in _scan_numerals(folded_reply):
         try:
             value = Decimal(numeral)
         except InvalidOperation:
@@ -363,7 +411,7 @@ def check_unsourced_numerals(reply: str, patient_message: str | None) -> str | N
         # _PRICE_WORDS): with no tool facts at all, a price is always
         # unsourced.
         if value != 0 and (
-            value not in echoed or _is_price_context(reply, match.start(), match.end())
+            value not in echoed or _is_price_context(reply, start, end)
         ):
             return f"unsourced numeral: {numeral}"
     return None
@@ -379,7 +427,44 @@ _WEEKDAY_EN = {
     "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
     "friday": 4, "saturday": 5, "sunday": 6,
 }
-_ISO_IN_TEXT = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+def _iso_dates_in_text(text: str) -> list[str]:
+    """ISO dates (YYYY-MM-DD) found in free text — plain token scan.
+
+    Replaces the old ``\\b(\\d{4})-(\\d{2})-(\\d{2})\\b`` regex: split
+    on whitespace/punctuation, keep tokens shaped 4 digits, '-',
+    2 digits, '-', 2 digits, validated via ``date.fromisoformat``
+    (so "2026-13-40" is not a date, and "2026-12-25T10:00" does not
+    match — the 'T' keeps it one token, as the old ``\\b`` did).
+    """
+    from datetime import date as _date
+
+    tokens: list[str] = []
+    cur: list[str] = []
+    for ch in text or "":
+        if ch.isalnum() or ch == "-":
+            cur.append(ch)
+        else:
+            if cur:
+                tokens.append("".join(cur))
+                cur = []
+    if cur:
+        tokens.append("".join(cur))
+    found: list[str] = []
+    for tok in tokens:
+        parts = tok.split("-")
+        if (
+            len(parts) == 3
+            and len(parts[0]) == 4
+            and len(parts[1]) == 2
+            and len(parts[2]) == 2
+            and all(p.isdigit() for p in parts)
+        ):
+            try:
+                _date.fromisoformat(tok)
+            except ValueError:
+                continue
+            found.append(tok)
+    return found
 
 
 def _weekday_words_in(text: str) -> set[int]:
@@ -433,12 +518,16 @@ def check_bound_grounding(
     # reply proposed correctly but was withheld because "**تنظيف" did
     # not match "تنظيف"). Strip those characters before stemming, in
     # both the service-name words and the reply-span words below.
-    _TOKEN_NOISE_RE = re.compile(r"[*_`#،,.!؟?;:()\[\]{}<>\"'«»\-–—/\\|]")
+    # Plain deletion set replacing the old ``[*_`#...]`` regex.
+    _TOKEN_NOISE = set("*_`#،,.!؟?;:()[]{}<>\"'«»-–—/\\|")
+
+    def _strip_noise(raw: str) -> str:
+        return "".join(ch for ch in raw if ch not in _TOKEN_NOISE)
 
     def _words(text):
         out = set()
         for raw in _fold(text or "").split():
-            raw = _TOKEN_NOISE_RE.sub("", raw)
+            raw = _strip_noise(raw)
             stem = _strip_clitic(raw)
             if stem.startswith("ال") and len(stem) > 3:
                 stem = stem[2:]
@@ -468,9 +557,8 @@ def check_bound_grounding(
         "سعر", "سعره", "سعرها", "تكلفه", "تكلفة", "cost", "price",
         "خدمه", "خدمة", "service", "جلسه", "جلسة", "session",
     }
-    for match in _NUMERAL_RE.finditer(reply.translate(_ARABIC_INDIC)):
-        numeral = match.group(0)
-        if not _is_price_context(reply, match.start(), match.end()):
+    for numeral, start, end in _scan_numerals(reply.translate(_ARABIC_INDIC)):
+        if not _is_price_context(reply, start, end):
             continue
         # Correction carve-out (see check_grounding): a patient-echoed
         # price quoted to refute it ("مش 50، سعره 200") is not a price
@@ -481,14 +569,14 @@ def check_bound_grounding(
             continue
         if _is_correction_echo(
             reply=reply,
-            start=match.start(),
-            end=match.end(),
+            start=start,
+            end=end,
             value=_value,
             facts=all_facts,
             echoed=_patient_numerals(patient_messages),
         ):
             continue
-        before = reply[: match.start()]
+        before = reply[:start]
         # The span is the whole text before the numeral (not
         # sentence-bounded): a price in a later sentence still refers
         # to the service under discussion, and latest-position wins,
@@ -499,7 +587,7 @@ def check_bound_grounding(
         # _words(); pure numerals are not service words.
         _span_words: list[str] = []
         for _raw in _fold(span).split():
-            _raw = _TOKEN_NOISE_RE.sub("", _raw)
+            _raw = _strip_noise(_raw)
             _stem = _strip_clitic(_raw)
             if _stem.startswith("ال") and len(_stem) > 3:
                 _stem = _stem[2:]
@@ -584,14 +672,62 @@ def check_bound_grounding(
                         f"but no tool date is weekday {wd}"
                     )
     # --- doctor name must come from a tool result ---
-    for g in groups:
-        pass
     known_doctors = {n for g in groups for n in g["doctor_names"]}
     # A "د. X" mention in the reply must be a doctor the tools returned.
-    for m in re.finditer(r"د\.\s*([\u0621-\u064A]+(?:\s+[\u0621-\u064A]+)?)", reply):
-        name = m.group(1).strip()
-        if name and known_doctors and not any(name in d or d in name for d in known_doctors):
-            return f"ungrounded doctor name: {name}"
+    #
+    # No regex (live bug 2026-12-07, traces 097b6e48 / a0c92a17): the
+    # old ``د\.\s*(...)`` pattern false-positived twice. Its greedy
+    # two-word capture grabbed a non-name word ("د. سارة بكرة" ->
+    # "سارة بكرة" != "سارة أحمد"), and "د\." matched the final د of an
+    # ordinary word plus a sentence period ("بعد. تبي أأكد" -> "تبي
+    # أأكد" as a doctor name). Now a doctor marker is ONLY a
+    # whitespace-separated token exactly equal to "د." — "بعد." never
+    # triggers — and the mention is grounded when the word(s) after it
+    # start a known doctor name (folded), longest known name first: a
+    # bare "د. سارة" followed by a non-name word ("بكرة") is "سارة" +
+    # filler, not a different doctor. A first word matching no known
+    # doctor's first word is ungrounded.
+    if known_doctors:
+        # Tool results often store the title WITH the name ("د. سارة
+        # أحمد"); the reply's marker already consumed the "د.", so
+        # strip a leading title token from the stored name before
+        # comparing (the old substring check absorbed this).
+        _TITLE_TOKENS = {"د.", "د", "دكتور", "دكتوره"}
+        known_folded = []
+        for _d in known_doctors:
+            _tokens = _fold(_d).split()
+            while _tokens and _tokens[0] in _TITLE_TOKENS:
+                _tokens = _tokens[1:]
+            if _tokens:
+                known_folded.append(_tokens)
+        known_folded.sort(key=len, reverse=True)
+        reply_tokens = (reply or "").split()
+        for i, tok in enumerate(reply_tokens):
+            if tok != "د.":
+                continue
+            following_raw = [
+                _strip_noise(w) for w in reply_tokens[i + 1 : i + 3]
+            ]
+            following_raw = [w for w in following_raw if w]
+            if not following_raw:
+                continue
+            following = [_fold(w) for w in following_raw]
+            grounded = False
+            for doc in known_folded:
+                if not doc:
+                    continue
+                # Longest prefix first: the words after "د." ground
+                # the mention when they equal the beginning of a
+                # known doctor name (full name, or just its first
+                # word when a non-name word follows).
+                for k in range(min(len(following), len(doc)), 0, -1):
+                    if following[:k] == doc[:k]:
+                        grounded = True
+                        break
+                if grounded:
+                    break
+            if not grounded:
+                return f"ungrounded doctor name: {' '.join(following_raw)}"
     return None
 
 

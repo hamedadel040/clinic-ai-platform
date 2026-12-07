@@ -13,8 +13,36 @@ digits instead — see ``_slot_label`` in ``tools/appointments.py``.
 
 from __future__ import annotations
 
-import re
 from decimal import Decimal
+
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _is_uuid_string(s: str) -> bool:
+    """True when ``s`` is a UUID: 8-4-4-4-12 hex groups, nothing else."""
+    parts = s.split("-")
+    if [len(part) for part in parts] != [8, 4, 4, 4, 12]:
+        return False
+    return all(ch in _HEX_DIGITS for part in parts for ch in part)
+
+
+def _is_iso_date_prefix(s: str) -> bool:
+    """True when ``s`` starts with a YYYY-MM-DD date (prefix, not full).
+
+    Mirrors the old ``^\\d{4}-\\d{2}-\\d{2}`` match: a timestamp such
+    as ``2026-12-07T09:00:00+03:00`` still counts as starting with a
+    date, and the date itself is never validated here — callers that
+    need a real date parse it themselves.
+    """
+    if len(s) < 10:
+        return False
+    return (
+        s[0:4].isdigit()
+        and s[4] == "-"
+        and s[5:7].isdigit()
+        and s[7] == "-"
+        and s[8:10].isdigit()
+    )
 
 _IGNORE_KEY_SUFFIXES = ("_id", "_at", "_url", "_token", "_hash")
 _IGNORE_KEYS = frozenset(
@@ -37,10 +65,7 @@ _IGNORE_KEYS = frozenset(
         "hint",
     }
 )
-_UUID_RE = re.compile(
-    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-)
-_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
 
 # Keys whose ISO values are metadata timestamps, not appointment/slot
 # dates. A knowledge item's ``updated_at`` is when the row was last
@@ -75,9 +100,9 @@ def _should_ignore_key(key: str) -> bool:
 
 def _is_id_or_date_string(s: str) -> bool:
     s_clean = s.strip()
-    if _UUID_RE.match(s_clean):
+    if _is_uuid_string(s_clean):
         return True
-    if _ISO_DATE_RE.match(s_clean):
+    if _is_iso_date_prefix(s_clean):
         return True
     return False
 
@@ -164,7 +189,7 @@ def grouped_facts_from_tool_calls(tool_calls_made: list[dict]) -> list[dict]:
                     # date the reply can be about — see _METADATA_DATE_KEYS.
                     if (
                         isinstance(child, str)
-                        and _ISO_DATE_RE.match(child.strip())
+                        and _is_iso_date_prefix(child.strip())
                         and lk not in _METADATA_DATE_KEYS
                     ):
                         dates.add(child.strip()[:10])
@@ -177,7 +202,7 @@ def grouped_facts_from_tool_calls(tool_calls_made: list[dict]) -> list[dict]:
             elif isinstance(v, list):
                 for c in v:
                     _walk(c)
-            elif isinstance(v, str) and _ISO_DATE_RE.match(v.strip()):
+            elif isinstance(v, str) and _is_iso_date_prefix(v.strip()):
                 dates.add(v.strip()[:10])
         _walk(result)
         groups.append({
