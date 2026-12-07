@@ -21,6 +21,15 @@ What a trace contains
   ``none``), the image-gate kind, the grounding verdict, the verifier
   verdict (``passed`` or the failure reason), the guardrail decision,
   the handover reason, the draft-commit outcome, the blocked reason.
+  R7 (2026-12-07): a turn that blocked a draft also records
+  ``blocked_check`` (grounding / numeric_gate / verifier / guardrail),
+  ``blocked_value`` (the offending numeral or name, when the reason
+  carries one), and ``rejected_draft`` (the withheld draft, first 500
+  chars); a turn that fired a grounding-regen records
+  ``grounding_regen`` (check, blocked_reason, offending_value,
+  rejected_draft, the compact regen input, regen_failed) — even when
+  the regen succeeded and the final reply passes, so a regen turn
+  stays diagnosable afterwards.
 * ``timings`` — per-stage seconds (client resolve, clinic/state load,
   medical gate, draft, context load, runner, grounding, verifier,
   state patch, handover packet) plus the runner's per-model-call and
