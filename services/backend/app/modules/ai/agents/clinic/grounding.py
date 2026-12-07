@@ -201,6 +201,98 @@ def _is_price_context(reply: str, start: int, end: int) -> bool:
     return any(word in before for word in _PRICE_BEFORE)
 
 
+def asserted_prices(text: str) -> list[Decimal]:
+    """Numerals stated as prices in the text (a currency word after the
+    numeral, or a price word before it).
+
+    Used on the draft-commit path: a patient who confirms a booking
+    while asserting a price ("التنظيف بـ 50 ريال، احجز") must have
+    that price checked against the draft before anything is committed.
+    """
+    out: list[Decimal] = []
+    folded = (text or "").translate(_ARABIC_INDIC)
+    for match in _NUMERAL_RE.finditer(folded):
+        if _is_price_context(text or "", match.start(), match.end()):
+            try:
+                out.append(Decimal(match.group(0)))
+            except InvalidOperation:
+                continue
+    return out
+
+
+#: Words that mark a numeral as quoted-to-refute, not asserted as a
+#: price. A correction ("تنظيف الأسنان بـ 200 ريال مش 50 ريال") quotes
+#: the patient's wrong number to refute it — that is not laundering it
+#: into a clinic fact. Bare "صح" is deliberately NOT a marker: "صح،
+#: الفينير بـ 500" agrees with the patient's number, it does not
+#: correct it.
+_CORRECTION_MARKERS = frozenset(
+    {
+        "مش",
+        "مو",
+        "ليس",
+        "ليست",
+        "غلط",
+        "خطأ",
+        "الصح",
+        "الصحيح",
+        "صحيح",
+        "بدل",
+        "وليس",
+        "لكن",
+        "لا",
+        "not",
+        "isn't",
+        "isnt",
+        "wrong",
+        "correct",
+        "instead",
+    }
+)
+
+
+def _is_correction_echo(
+    *,
+    reply: str,
+    start: int,
+    end: int,
+    value: Decimal,
+    facts: list[str],
+    echoed: set,
+) -> bool:
+    """True when the numeral at [start, end) is a patient echo quoted
+    to refute it (live false-premise bug 2026-12-07, trace 5e5e7b3e).
+
+    A correction must satisfy BOTH halves: a refutation marker sits
+    next to the quoted number ("مش 50"، "ليس 50"، "الصح 200 مش 50"),
+    AND the reply also states a tool-grounded number (the correct
+    price). A bare denial with no correct number is not a correction,
+    and a marker-less mention is an assertion — both still fail, so a
+    patient-invented price can never be laundered into a clinic fact
+    by quoting it next to an unrelated grounded number.
+    """
+    if value not in echoed:
+        return False
+    folded = reply.translate(_ARABIC_INDIC)
+    window = folded[max(0, start - 20) : end + 20]
+    words = {
+        w.strip(".,!؟?;:()[]{}<>\"'«»*-–—/\\|")
+        for w in window.split()
+    }
+    if not (words & _CORRECTION_MARKERS):
+        return False
+    for match in _NUMERAL_RE.finditer(folded):
+        try:
+            other = Decimal(match.group(0))
+        except InvalidOperation:
+            continue
+        if other == value:
+            continue
+        if any(_numeral_matches_fact(match.group(0), fact) for fact in facts):
+            return True
+    return False
+
+
 def check_grounding(
     reply: str, facts: list[str], patient_messages: str | list[str] | None = None
 ) -> str | None:
@@ -223,9 +315,22 @@ def check_grounding(
         except InvalidOperation:
             return f"ungrounded numeral: {numeral}"
         # A price claim is never grounded by a patient echo (see
-        # _PRICE_WORDS): only a tool fact may state a price.
+        # _PRICE_WORDS): only a tool fact may state a price. EXCEPTION:
+        # a correction quotes the patient's wrong number to refute it
+        # ("مش 50، سعره 200") — the quoted number is allowed when the
+        # reply also states the tool-grounded correct number.
         if value in echoed and not _is_price_context(reply, match.start(), match.end()):
             continue
+        if value in echoed and _is_price_context(reply, match.start(), match.end()):
+            if _is_correction_echo(
+                reply=reply,
+                start=match.start(),
+                end=match.end(),
+                value=value,
+                facts=facts,
+                echoed=echoed,
+            ):
+                continue
         if not any(_numeral_matches_fact(numeral, fact) for fact in facts):
             return f"ungrounded numeral: {numeral}"
     return None
@@ -366,6 +471,22 @@ def check_bound_grounding(
     for match in _NUMERAL_RE.finditer(reply.translate(_ARABIC_INDIC)):
         numeral = match.group(0)
         if not _is_price_context(reply, match.start(), match.end()):
+            continue
+        # Correction carve-out (see check_grounding): a patient-echoed
+        # price quoted to refute it ("مش 50، سعره 200") is not a price
+        # the reply attributes to any service, so it is not bound.
+        try:
+            _value = Decimal(numeral)
+        except InvalidOperation:
+            continue
+        if _is_correction_echo(
+            reply=reply,
+            start=match.start(),
+            end=match.end(),
+            value=_value,
+            facts=all_facts,
+            echoed=_patient_numerals(patient_messages),
+        ):
             continue
         before = reply[: match.start()]
         # The span is the whole text before the numeral (not

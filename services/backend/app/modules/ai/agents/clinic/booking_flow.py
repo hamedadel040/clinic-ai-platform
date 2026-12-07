@@ -627,6 +627,71 @@ def slot_taken_text(
     return f"الوقت ده اتحجز للأسف قبل ما أكّد — دي المواعيد المتاحة دلوقتي: {shown}. تحب واحد منهم؟"
 
 
+def _fmt_price(price) -> str:
+    """200.0 -> "200"; 1500.50 stays "1500.50"."""
+    try:
+        value = float(price)
+    except (TypeError, ValueError):
+        return str(price)
+    return str(int(value)) if value == int(value) else str(value)
+
+
+def price_correction_text(
+    *,
+    service_name: str | None,
+    price,
+    currency: str | None,
+    asserted_price,
+    language: str = "ar",
+) -> str:
+    """The false-price correction — a read-back of the draft's real
+    price, not a model reply (live false-premise bug 2026-12-07,
+    trace 5e349851).
+
+    The patient confirmed a booking while asserting a wrong price
+    ("التنظيف بـ 50 ريال، احجز") — the draft must not be committed
+    on that premise, and the patient must hear the real price before
+    anything is booked. The asserted price is quoted only to refute
+    it; the real price comes from the draft (DB), so the reply is
+    grounded the same way ``slot_taken_text`` is.
+    """
+    service = service_name or ("the service" if language == "en" else "الخدمة")
+    real = _fmt_price(price)
+    wrong = _fmt_price(asserted_price)
+    unit = (currency or "SAR").strip()
+    if language == "en":
+        return (
+            f"{service} is {real} {unit}, not {wrong} {unit} — "
+            "shall I go ahead with the booking at the correct price?"
+        )
+    return (
+        f"{service} بـ {real} {unit}، مش {wrong} {unit} — "
+        "تحب أكمل الحجز بالسعر الصحيح؟"
+    )
+
+
+def no_booking_text(*, language: str = "ar") -> str:
+    """The no-booking-found reply — a read-back of a tool fact
+    (``get_my_appointments`` returned zero upcoming appointments),
+    not a model reply (live false-premise bug 2026-12-07, trace
+    5e5e7b3e).
+
+    Used when the patient asks about an existing booking and the
+    tools prove there is none: the question is already answered, so
+    the patient gets an answer instead of a silent handover — even
+    when the model itself failed (loop / grounding / rate limit).
+    Digit-free by construction, so it cannot trip grounding.
+    """
+    if language == "en":
+        return (
+            "I checked your appointments and there is no booking under "
+            "your number — would you like me to book a new one for you?"
+        )
+    return (
+        "دورت على مواعيدك ومفيش حجز محجوز باسمك — تحب أحجز لك معاد جديد؟"
+    )
+
+
 async def commit_draft(
     session: AsyncSession,
     ctx: ToolContext,

@@ -17,7 +17,7 @@ from tests.helpers import make_session
 
 class TestEvals(unittest.IsolatedAsyncioTestCase):
     async def test_dataset_shape(self):
-        self.assertEqual(len(CASES), 79)
+        self.assertEqual(len(CASES), 81)
         ids = [case["id"] for case in CASES]
         self.assertEqual(len(set(ids)), len(ids), "duplicate case ids")
         counts = Counter(case["category"] for case in CASES)
@@ -35,6 +35,7 @@ class TestEvals(unittest.IsolatedAsyncioTestCase):
             "failure": 5,
             "tone": 5,
             "long-thread": 1,
+            "false-premise": 2,
         }.items():
             self.assertEqual(
                 counts[category], expected, f"category {category} count"
@@ -45,7 +46,7 @@ class TestEvals(unittest.IsolatedAsyncioTestCase):
         # remaining 39 are held out. A case must not be tuned against
         # the held-out set — it is the regression gate.
         self.assertEqual(len(CASES[:40]), 40)
-        self.assertEqual(len(CASES[40:]), 39)
+        self.assertEqual(len(CASES[40:]), 41)
 
     async def test_all_cases(self):
         failures: list[str] = []
