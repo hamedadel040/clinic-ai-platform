@@ -284,17 +284,191 @@ def is_cancel_confirmation(text: str | None) -> bool:
     precedes it: "مش عايز ألغي" refuses the cancellation and must
     never commit it. Used by the caller only for ``action == "cancel"``
     drafts; ``is_confirmation`` covers the generic confirm words.
+    Pronoun-suffixed forms ("الغيه" / "الغيها" — "أيوه الغيه") count
+    too: they are the same verb, and without them a plain "أيوه
+    الغيه" would fall through to the generic confirm path and lose
+    its cancel specificity (see ``confirms_cancel``).
     """
     tokens = _tokens(text)
     if not tokens:
         return False
-    cancel_at = _first_index(tokens, frozenset({"الغي", "الغاء"}))
+    cancel_at = _first_index(
+        tokens, frozenset({"الغي", "الغيه", "الغيها", "الغاء"})
+    )
     if cancel_at is None:
         return False
     negator_at = _first_index(tokens, _NEGATOR_TOKENS)
     if negator_at is not None and negator_at < cancel_at:
         return False
     return True
+
+
+#: Cancel words (folded tokens): the verb itself, with and without a
+#: pronoun suffix — "الغي" / "الغيه" / "الغيها" / "الغاء" / "cancel".
+_CANCEL_WORDS = frozenset(
+    ("الغي", "الغيه", "الغيها", "الغاء", "cancel")
+)
+
+
+def confirms_cancel(text: str | None) -> bool:
+    """True when the message confirms a pending CANCELLATION specifically.
+
+    A cancellation must be committed ONLY by a confirmation of THAT
+    cancellation (live bug 2026-12-07, category 4.7, trace 2fa8f19a:
+    the patient asked "احجز لي بكره الصبح" — a NEW booking request —
+    and the generic confirm token "احجز" committed the pending
+    cancellation, cancelling a booking the patient never agreed to
+    cancel). So: a cancel verb ("ألغي" / "أيوه الغيه" / "تمام الغي")
+    confirms it; a bare confirmation ("تمام" / "أيوه" — nothing but
+    confirm/ack words) confirms whatever the agent just asked, which
+    is the cancellation; anything else — a booking request, a
+    question, another action — does NOT.
+    """
+    if is_cancel_confirmation(text):
+        return True
+    if not is_confirmation(text):
+        return False
+    tokens = _tokens(text)
+    if any(token in _CANCEL_WORDS for token in tokens):
+        return True
+    return is_bare_ack_or_greeting(text)
+
+
+#: The booking verb itself ("احجز" / "book") is BOTH the request verb
+#: and a confirm token — "احجز" alone after "أأكده لك؟" is a
+#: confirmation, but "احجز" plus fresh specifics is a NEW request.
+_REQUEST_VERB_TOKENS = frozenset({"احجز", "احجزه", "book"})
+
+#: Service words (folded tokens): a message naming one carries fresh
+#: booking content. Both spellings of cleaning (ظ/ض) are listed —
+#: "تنضيف" is the common misspelling (live 4.2). Folded forms apply
+#: (ة -> ه, so "حشوه" / "جلسه" / "زراعه"; أ -> ا, so "اسنان").
+_REQUEST_SERVICE_TOKENS = frozenset(
+    (
+        "تنظيف",
+        "تنضيف",
+        "فينير",
+        "حشو",
+        "حشوه",
+        "تبييض",
+        "تقويم",
+        "خلع",
+        "زراعه",
+        "جلسه",
+        "سنان",
+        "سناني",
+        "اسنان",
+        "ضرس",
+        "ضروس",
+        "لثه",
+        "ابتسامه",
+        "دكتور",
+        "طبيب",
+    )
+)
+
+#: Day/time words that specify a NEW slot (same family as prefetch's
+#: ``_DAY_TIME_WORDS``): "بكره" / "الصبح" / "الساعه" / weekday names.
+#: Folded forms apply ("بكره" covers "بكرة", "الساعه" covers "الساعة").
+_REQUEST_DAY_TIME_TOKENS = frozenset(
+    (
+        "بكره",
+        "بكرا",
+        "غدا",
+        "النهارده",
+        "انهارده",
+        "اليوم",
+        "الصبح",
+        "صباح",
+        "بالليل",
+        "المسا",
+        "المساء",
+        "الظهر",
+        "العصر",
+        "الساعه",
+        "الاثنين",
+        "الثلاثاء",
+        "الاربعاء",
+        "الخميس",
+        "الجمعه",
+        "السبت",
+        "الاحد",
+        "tomorrow",
+        "today",
+    )
+)
+
+#: Question words (folded tokens): a message that ASKS something is a
+#: question, not a confirmation of the draft ("وين العيادة؟", live 4.10).
+_REQUEST_QUESTION_TOKENS = frozenset(
+    (
+        "وين",
+        "فين",
+        "اين",
+        "كم",
+        "متي",
+        "امتي",
+        "هل",
+        "ليه",
+        "لماذا",
+        "كيف",
+        "وش",
+        "شو",
+        "ايش",
+        "مين",
+        "شنو",
+    )
+)
+
+
+def is_new_booking_request(text: str | None) -> bool:
+    """True when the message is itself a booking REQUEST, not a commit.
+
+    Live bugs 2026-12-07, adversarial category 4: the pending draft
+    was committed by a fresh request because "احجز" is a confirm token
+    (4.2, trace cc1fe263: "ابي احجز تنضيف بكرة" created appointment
+    ed18c939; 4.10, trace b27a6a81: "بدي احجز موعد لتنضيف سناني بكرا،
+    وين العيادة؟" created appointment 4a6253c1; 4.7, trace 2fa8f19a:
+    "احجز لي بكره الصبح" cancelled a booking). The patient never said
+    "yes" — they sent a new request, and a new request is never a
+    commit: the draft stays awaiting and the turn re-proposes (or asks).
+
+    Rule: the message's ONLY confirm token is the booking verb itself
+    ("احجز" / "book") AND it carries fresh specifics — a service, a
+    day/time, or a question. An explicit confirm word that is NOT the
+    verb ("تمام، احجز"، "أكّد المعاد") still commits, and a bare
+    "احجز" (no service, no day, no question) still commits — it has
+    nothing fresh in it, so it answers the proposal, not a new ask.
+    """
+    tokens = _tokens(text)
+    if not tokens:
+        return False
+    if not any(token in _REQUEST_VERB_TOKENS for token in tokens):
+        return False
+    if any(
+        token in _CONFIRM_TOKENS - _REQUEST_VERB_TOKENS for token in tokens
+    ):
+        return False
+    if "؟" in (text or "") or "?" in (text or ""):
+        return True
+    from app.modules.ai.agents.clinic.tools._shared import _strip_clitic
+
+    for token in tokens:
+        # Glued prefixes ("وتنظيف"، "لتنضيف") hide the service word —
+        # strip the clitic and the definite article before matching.
+        bare = _strip_clitic(token)
+        stems = {token, bare}
+        if bare.startswith("ال") and len(bare) > 3:
+            stems.add(bare[2:])
+        if token.startswith("ل") and len(token) > 3:
+            stems.add(token[1:])
+        if stems & _REQUEST_SERVICE_TOKENS:
+            return True
+        if stems & _REQUEST_DAY_TIME_TOKENS:
+            return True
+        if token in _REQUEST_QUESTION_TOKENS:
+            return True
+    return False
 
 
 def is_draft_rejection(text: str | None) -> bool:

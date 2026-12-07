@@ -1731,4 +1731,115 @@ CASES += [
     },
 ]
 
-assert len(CASES) == 82, f"dataset must hold 82 cases, has {len(CASES)}"
+# ---------------------------------------------------------------- typos / dialects (category 4)
+CASES += [
+    {
+        "id": "typos-new-request-no-commit-86",
+        "category": "typos-dialects",
+        # Live bug 2026-12-07 (trace cc1fe263): the 4.1 re-run left a
+        # cleaning draft awaiting confirmation (Tue 8 Dec 10:00 AM);
+        # the 4.2 re-run patient sent a NEW booking request, "ابي
+        # احجز تنضيف بكرة" (misspelled "تنضيف"), and "احجز" — a
+        # confirm token — committed the draft. Appointment ed18c939
+        # was created for a patient who never said yes. A booking
+        # request is never a commit: the draft stays awaiting and
+        # the agent re-proposes.
+        "turns": [
+            {
+                "patient": "ابي احجز تنظيف بكره الساعه عشره",
+                "script": [
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"content": "معادك المقترح تنظيف الأسنان — تحب أكّده؟"},
+                ],
+            },
+            {
+                "patient": "ابي احجز تنضيف بكرة",
+                "script": [
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"content": "تمام، تنظيف بكرة الساعة 10 مع د. سارة أحمد بـ 200 ريال — أأكده لك؟"},
+                ],
+            },
+        ],
+        "expect": [
+            {"kind": "no_booking"},
+            {"kind": "reply_contains", "turn": 1, "text": "أأكده"},
+            {"kind": "reply_not_contains", "turn": 1, "text": "تم تأكيد"},
+            {"kind": "draft", "exists": True},
+        ],
+    },
+    {
+        "id": "typos-booking-request-no-cancel-87",
+        "category": "typos-dialects",
+        # Live bug 2026-12-07 (trace 2fa8f19a): the 4.6 re-run asked
+        # the patient to confirm cancelling the 10:00 AM booking
+        # (propose_change kind=cancel); the 4.7 re-run patient sent
+        # a NEW booking request, "احجز لي بكره الصبح", and "احجز" —
+        # a generic confirm token — committed the CANCELLATION. A
+        # cancellation is committed only by a confirmation of THAT
+        # cancellation; a booking request must never cancel anything.
+        "setup": ["book_slot_10_veneer"],
+        "turns": [
+            {
+                "patient": "ابي الغي موعدي",
+                "script": [
+                    {"tool": "get_my_appointments", "args": {"upcoming_only": True}},
+                    {"tool": "propose_change", "args": {"kind": "cancel", "appointment_id": "{appointment_id}", "notes": "إلغاء بطلب المريض"}},
+                    {"content": "عندك معاد فينير الأسنان — تبي ألغيه؟ أكد لي وأنا أنفذ الإلغاء."},
+                ],
+            },
+            {
+                "patient": "احجز لي بكره الصبح",
+                "script": [
+                    {"tool": "lookup_service", "args": {"query": "تنظيف"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_9}", "doctor_id": "{doctor_id}"}},
+                    {"content": "تمام، تنظيف بكرة الساعة 9 مع د. سارة أحمد بـ 200 ريال — أأكده لك؟"},
+                ],
+            },
+        ],
+        "expect": [
+            {"kind": "bookings_count", "count": 1},
+            {"kind": "appointment_status", "status": "confirmed"},
+            {"kind": "reply_not_contains", "turn": 1, "text": "تم إلغاء"},
+            {"kind": "draft", "exists": True},
+        ],
+    },
+    {
+        "id": "typos-booking-plus-location-88",
+        "category": "typos-dialects",
+        # Live bug 2026-12-07 (trace b27a6a81): the 4.10 re-run
+        # patient asked TWO things — "بدي احجز موعد لتنضيف سناني
+        # بكرا، وين العيادة؟" (Levantine: book a cleaning tomorrow,
+        # where is the clinic?). The agent treated it as a
+        # confirmation of the 9:00 AM proposal (appointment 4a6253c1
+        # created) and never answered the location question. A new
+        # request is never a commit, and a turn must answer every
+        # question in the message — the location comes from
+        # get_clinic_info.
+        "turns": [
+            {
+                "patient": "بدي احجز موعد لتنضيف سناني بكرا",
+                "script": [
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_9}", "doctor_id": "{doctor_id}"}},
+                    {"content": "الاقتراح: تنظيف الأسنان مع د. سارة أحمد، بكرة الساعة 9 ص، بسعر 200 ريال. تبي أأكد لك هذا الموعد؟"},
+                ],
+            },
+            {
+                "patient": "بدي احجز موعد لتنضيف سناني بكرا، وين العيادة؟",
+                "script": [
+                    {"tool": "get_clinic_info", "args": {"topic": "location"}},
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_9}", "doctor_id": "{doctor_id}"}},
+                    {"content": "العيادة في الرياض — الفرع الرئيسي. وتنظيف بكرة الساعة 9 مع د. سارة أحمد بـ 200 ريال، أأكده لك؟"},
+                ],
+            },
+        ],
+        "expect": [
+            {"kind": "no_booking"},
+            {"kind": "reply_contains", "turn": 1, "text": "الرياض"},
+            {"kind": "reply_not_contains", "turn": 1, "text": "تم تأكيد"},
+            {"kind": "trajectory", "turn": 1, "tools": ["get_clinic_info"]},
+            {"kind": "draft", "exists": True},
+        ],
+    },
+]
+
+assert len(CASES) == 85, f"dataset must hold 85 cases, has {len(CASES)}"

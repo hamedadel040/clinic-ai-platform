@@ -8,6 +8,7 @@ keep ISO dates out of quotable facts.
 
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import dataclass
 
@@ -106,9 +107,19 @@ def _fold_arabic(text_: str) -> str:
     Hamza forms (أ إ آ) -> ا, ى -> ي, ة -> ه, and diacritics dropped, so
     "فينير" / "الفينير" / "فينيرز" compare equal. Applied to the patient's
     words and to the stored text, so the two sides always agree.
+
+    Elongation (live bug 2026-12-07, category 4.4): patients stretch
+    words for emphasis — "ابييي احجززز تنظيييف بكرةةةة". A run of the
+    SAME character three or more times collapses to one ("تنظيييف" ->
+    "تنظيف", "بكرةةةة" -> "بكره", "soooo" -> "so"), so the stretched
+    word matches its base form in token checks and service matching.
+    Two-letter runs are untouched ("book", "اللّه") — only the
+    emphatic 3+ stretch folds, and no natural Arabic word has three
+    identical letters in a row.
     """
     table = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ى": "ي", "ة": "ه"})
-    return "".join(ch for ch in text_.translate(table) if not ("\u064b" <= ch <= "\u0652"))
+    folded = "".join(ch for ch in text_.translate(table) if not ("\u064b" <= ch <= "\u0652"))
+    return re.sub(r"(.)\1{2,}", r"\1", folded, flags=re.DOTALL)
 
 
 def _strip_clitic(word: str) -> str:
