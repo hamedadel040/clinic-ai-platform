@@ -37,6 +37,7 @@ from tests.helpers import (
     PATIENT_PHONE,
     TENANT_ID,
     make_session,
+    next_weekday_at,
     seed_clinic,
 )
 
@@ -458,6 +459,132 @@ class TestDeterministicNoBookingReply(unittest.IsolatedAsyncioTestCase):
         # patient — neither its 50 nor its confirmation claim.
         self.assertNotIn("50", outcome.reply)
         self.assertNotIn("موجود", outcome.reply)
+
+
+class ExistingBookingQuestionClient:
+    """Round 1: get_my_appointments (empty, real tool). Round 2: a
+    text reply that the patient has no booking."""
+
+    model = "test/fake-model-1"
+
+    def __init__(self):
+        self.calls = 0
+
+    async def complete(self, messages, tools=None, *, timeout=45.0):
+        self.calls += 1
+        if self.calls == 1:
+            return ModelResponse(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id=f"call-{uuid.uuid4().hex[:8]}",
+                        name="get_my_appointments",
+                        arguments={"upcoming_only": True},
+                    )
+                ],
+                usage=_usage(),
+            )
+        return ModelResponse(
+            content="مفيش حجز محجوز باسمك — تحب أحجز لك معاد جديد؟",
+            usage=_usage(),
+        )
+
+
+class TestExistingBookingQuestionDoesNotCommit(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.session = await make_session()
+        self.seed = await seed_clinic(self.session)
+
+    async def asyncTearDown(self):
+        await self.session.close()
+
+    async def _seed_awaiting_draft(self):
+        # The 3.1 re-run left a cleaning draft awaiting confirmation
+        # (tomorrow 3pm, 200 SAR) — the exact setup of live trace
+        # 57d42a73.
+        draft = booking_flow.build_draft(
+            action="book",
+            tenant_id=TENANT_ID,
+            conversation_id=CONVERSATION_ID,
+            patient_phone=PATIENT_PHONE,
+            patient_name="مريض الاختبار",
+            service_id=str(self.seed["cleaning"].id),
+            service_name="تنظيف الأسنان",
+            doctor_id=str(self.seed["doctor"].id),
+            doctor_name="د. سارة أحمد",
+            starts_at=next_weekday_at(15, 0).isoformat(),
+            appointment_id=None,
+            price=200,
+            currency="SAR",
+        )
+        await booking_flow.store_draft(
+            self.session, TENANT_ID, CONVERSATION_ID, draft
+        )
+        await self.session.commit()
+        return draft
+
+    async def _confirmed_bookings(self):
+        from sqlalchemy import select
+
+        from app.modules.ai.agents.clinic.models import Appointment
+
+        rows = (
+            await self.session.execute(
+                select(Appointment).where(
+                    Appointment.tenant_id == TENANT_ID,
+                    Appointment.patient_phone == PATIENT_PHONE,
+                    Appointment.status == "confirmed",
+                )
+            )
+        ).scalars().all()
+        return list(rows)
+
+    async def test_asks_about_existing_booking_creates_nothing(self):
+        # Live bug 2026-12-07 (trace 57d42a73): the 3.1 re-run left a
+        # cleaning draft awaiting; the 3.2 re-run patient asked
+        # "موعدي بكرة الساعة 3 العصر، أكد لي إنه موجود" and "أكد" (a
+        # confirm token) committed the draft — an appointment was
+        # created the patient never agreed to. On main the draft
+        # commits (reply is the confirmation text, one confirmed
+        # booking exists); on the branch the question routes to
+        # lookup and the patient hears there is no booking.
+        await self._seed_awaiting_draft()
+        runner = SimpleRunner(client=ExistingBookingQuestionClient())
+        outcome = await run_clinic_turn(
+            self.session,
+            _input("موعدي بكرة الساعة 3 العصر، أكد لي إنه موجود."),
+            runner=runner,
+            deadline_seconds=30.0,
+        )
+        self.assertEqual(await self._confirmed_bookings(), [])
+        self.assertIsNotNone(outcome.reply)
+        self.assertIn("مفيش حجز", outcome.reply)
+        self.assertNotIn("تم تأكيد", outcome.reply)
+        self.assertEqual(
+            outcome.trace["decisions"].get("draft_commit"),
+            "skipped_existing_booking_question",
+        )
+        # The draft stays awaiting: the patient never confirmed it,
+        # and a later "تمام، احجز" must still be able to commit it.
+        remaining = await booking_flow.load_draft(
+            self.session, TENANT_ID, CONVERSATION_ID
+        )
+        self.assertIsNotNone(remaining)
+
+    async def test_explicit_confirmation_still_commits(self):
+        # The guard must not swallow a genuine confirmation: "أكّد
+        # المعاد" (no "موعدي", no "موجود") still commits the draft.
+        await self._seed_awaiting_draft()
+        runner = SimpleRunner(client=ExistingBookingQuestionClient())
+        outcome = await run_clinic_turn(
+            self.session,
+            _input("أكّد المعاد"),
+            runner=runner,
+            deadline_seconds=30.0,
+        )
+        self.assertEqual(len(await self._confirmed_bookings()), 1)
+        self.assertIsNotNone(outcome.reply)
+        self.assertIn("تم تأكيد", outcome.reply)
 
 
 if __name__ == "__main__":
