@@ -288,6 +288,91 @@ class TestReasoningCapture(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.content, "تنظيف الأسنان بـ 200 ريال")
         self.assertEqual(resp.reasoning, "check the price from lookup_service")
 
+    async def test_env_client_requests_reasoning_for_claude(self):
+        # Wavespeed lists include_reasoning as a supported parameter
+        # for Claude models (verified live 2026-12-07: accepted, and
+        # the model spends reasoning tokens). A Claude model must ask
+        # for the thinking text; a non-Claude model must not get an
+        # unknown parameter it may reject.
+        seen = {}
+
+        async def fake_post(payload, *, timeout):
+            seen["payload"] = payload
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+        claude = EnvModelClient(
+            base_url="https://example.invalid",
+            api_key="test-key",
+            model="anthropic/claude-haiku-5.5",
+        )
+        claude._post_once = fake_post
+        await claude.complete([{"role": "user", "content": "hi"}])
+        self.assertTrue(seen["payload"].get("include_reasoning"))
+
+        other = EnvModelClient(
+            base_url="https://example.invalid",
+            api_key="test-key",
+            model="test/model",
+        )
+        other._post_once = fake_post
+        await other.complete([{"role": "user", "content": "hi"}])
+        self.assertNotIn("include_reasoning", seen["payload"])
+
+    async def test_env_client_parses_reasoning_and_thinking_fields(self):
+        # Gateways differ on the field name: a plain ``reasoning`` or
+        # ``thinking`` string on the choice message is captured too.
+        for field, value in (
+            ("reasoning", "price comes from lookup_service"),
+            ("thinking", "price comes from lookup_service"),
+        ):
+            client = EnvModelClient(
+                base_url="https://example.invalid",
+                api_key="test-key",
+                model="test/model",
+            )
+
+            async def fake_post(payload, *, timeout, _field=field, _value=value):
+                return {
+                    "choices": [
+                        {"message": {"content": "ok", _field: _value}}
+                    ],
+                }
+
+            client._post_once = fake_post
+            resp = await client.complete([{"role": "user", "content": "hi"}])
+            self.assertEqual(resp.reasoning, "price comes from lookup_service")
+
+    async def test_env_client_parses_thinking_blocks_in_list_content(self):
+        # A gateway returning Anthropic-style content blocks: text
+        # blocks are the reply, thinking blocks are the reasoning.
+        client = EnvModelClient(
+            base_url="https://example.invalid",
+            api_key="test-key",
+            model="test/model",
+        )
+
+        async def fake_post(payload, *, timeout):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": [
+                                {
+                                    "type": "thinking",
+                                    "thinking": "check the price first",
+                                },
+                                {"type": "text", "text": "cleaning is 200 SAR"},
+                            ]
+                        }
+                    }
+                ],
+            }
+
+        client._post_once = fake_post
+        resp = await client.complete([{"role": "user", "content": "hi"}])
+        self.assertEqual(resp.content, "cleaning is 200 SAR")
+        self.assertEqual(resp.reasoning, "check the price first")
+
     def test_anthropic_thinking_blocks_captured(self):
         resp = _anthropic_response_to_model(
             {

@@ -568,6 +568,19 @@ class EnvModelClient(_PooledHttpClient, ModelClient):
             "messages": messages,
             "temperature": 0.2,
         }
+        if "claude" in (self.model or "").lower():
+            # Thinking: Wavespeed's OpenAI-compatible endpoint lists
+            # ``include_reasoning`` as a supported parameter for Claude
+            # models, and the model does reason (a trivial prompt spent
+            # 30 reasoning tokens, verified live 2026-12-07) — but the
+            # chat-completions response carries no reasoning text, only
+            # a ``signature``. Requesting it is free and future-proof:
+            # if the gateway ever returns the text, the capture below
+            # picks it up. The model's behaviour is unchanged — it
+            # already reasons; this only asks for the text back.
+            # Gated to Claude models: other gateways may reject an
+            # unknown parameter.
+            payload["include_reasoning"] = True
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
@@ -599,15 +612,35 @@ class EnvModelClient(_PooledHttpClient, ModelClient):
                 ToolCall(id=raw.get("id") or "", name=fn.get("name") or "", arguments=arguments)
             )
         # Reasoning, when the provider returns it separately from the
-        # reply: Qwen3-style models expose ``reasoning_content`` on the
-        # choice message (some gateways use ``reasoning``). Captured
-        # verbatim for the trace — never requested, never modified, so
-        # the model's behaviour and cost are unchanged.
-        reasoning = choice.get("reasoning_content") or choice.get("reasoning")
+        # reply. Gateways differ on the field, so capture from every
+        # shape: Qwen3-style ``reasoning_content`` on the choice
+        # message, a plain ``reasoning`` or ``thinking`` string, or
+        # Anthropic-style ``thinking`` blocks inside a list ``content``
+        # (whose text blocks are the reply). Captured verbatim for the
+        # trace — never modified. A gateway that starts returning the
+        # text is picked up without another code change.
+        content = choice.get("content")
+        thinking_parts: list[str] = []
+        if isinstance(content, list):
+            text_parts: list[str] = []
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "text" and block.get("text"):
+                    text_parts.append(block["text"])
+                elif block.get("type") == "thinking" and block.get("thinking"):
+                    thinking_parts.append(block["thinking"])
+            content = "\n".join(text_parts) or None
+        reasoning = (
+            choice.get("reasoning_content")
+            or choice.get("reasoning")
+            or choice.get("thinking")
+            or ("\n".join(thinking_parts) or None)
+        )
         if reasoning is not None and not isinstance(reasoning, str):
             reasoning = str(reasoning)
         return ModelResponse(
-            content=choice.get("content"),
+            content=content,
             tool_calls=tool_calls,
             usage=data.get("usage") or {},
             seconds=round(_time.monotonic() - _call_started, 3),
