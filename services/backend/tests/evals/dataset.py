@@ -1840,6 +1840,38 @@ CASES += [
             {"kind": "draft", "exists": True},
         ],
     },
+    {
+        "id": "cancelled-slot-rebook-commits-89",
+        "category": "booking",
+        # Live bug 2026-12-07 (trace 7ac98fa1): the Category 4 re-run
+        # proposed cleaning Tue 8 Dec 9:00 AM; the patient said
+        # "تمام، احجز" (a deliberate confirmation) and the commit
+        # failed with "slot_taken" — "الوقت ده اتحجز للأسف" — even
+        # though the slot was free. Root cause: the draft key is
+        # deterministic, and the earlier Category 4 test booking for
+        # the same slot (4a6253c1) was cancelled but still carried that
+        # key; the idempotency unique index covered cancelled rows, so
+        # the new insert collided and the IntegrityError was reported
+        # as slot_taken. A cancelled appointment must not block a
+        # re-booking of its slot.
+        "setup": ["book_then_cancel_slot_9_cleaning"],
+        "turns": [
+            {
+                "patient": "ابي احجز تنظيف بكره الساعه تسعه",
+                "script": [
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_9}", "doctor_id": "{doctor_id}"}},
+                    {"content": "معادك المقترح تنظيف الأسنان — تحب أكّده؟"},
+                ],
+            },
+            {"patient": "تمام، احجز", "script": []},
+        ],
+        "expect": [
+            {"kind": "booking", "service": "تنظيف الأسنان", "status": "confirmed"},
+            {"kind": "bookings_count", "count": 1},
+            {"kind": "reply_contains", "turn": 1, "text": "تم تأكيد حجزك"},
+            {"kind": "reply_not_contains", "turn": 1, "text": "اتحجز"},
+        ],
+    },
 ]
 
-assert len(CASES) == 85, f"dataset must hold 85 cases, has {len(CASES)}"
+assert len(CASES) == 86, f"dataset must hold 86 cases, has {len(CASES)}"

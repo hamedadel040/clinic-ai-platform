@@ -151,6 +151,48 @@ async def run_case(session, case: dict) -> list[str]:
             )
             mapping["appointment_id"] = str(booked.get("appointment_id") or "")
             await session.commit()
+        elif setup == "book_then_cancel_slot_9_cleaning":
+            # Live bug 2026-12-07 (trace 7ac98fa1): book cleaning at
+            # 9:00 with the deterministic draft key the proposal will
+            # reuse, then cancel it — the slot is free again, but the
+            # cancelled row still carries the key. A later confirmation
+            # of a 9:00 draft must commit, not report slot_taken.
+            from app.modules.ai.agents.clinic.booking_flow import (
+                draft_idempotency_key,
+            )
+            from app.modules.ai.agents.clinic.tools import appointments
+            from app.modules.ai.agents.clinic.tools._shared import ToolContext
+
+            ctx = ToolContext(
+                session=session,
+                tenant_id=TENANT_ID,
+                clinic=clinic,
+                conversation_id=CONVERSATION_ID,
+                patient_phone=PATIENT_PHONE,
+                patient_name="مريض الاختبار",
+            )
+            key = draft_idempotency_key(
+                tenant_id=TENANT_ID,
+                conversation_id=CONVERSATION_ID,
+                action="book",
+                service_id=str(seed["cleaning"].id),
+                doctor_id=str(seed["doctor"].id),
+                starts_at=mapping["slot_9"],
+                appointment_id=None,
+                patient_phone=PATIENT_PHONE,
+            )
+            booked = await appointments._book_appointment(
+                ctx,
+                patient_name="مريض الاختبار",
+                service_id=str(seed["cleaning"].id),
+                starts_at=mapping["slot_9"],
+                doctor_id=str(seed["doctor"].id),
+                idempotency_key=key,
+            )
+            await appointments._cancel_appointment(
+                ctx, appointment_id=booked.get("appointment_id")
+            )
+            await session.commit()
         elif setup == "book_slot_11_veneer_other":
             # A different patient holds 11:00, so a reschedule INTO 11:00
             # is genuinely taken (the appointment's own 10:00 slot is

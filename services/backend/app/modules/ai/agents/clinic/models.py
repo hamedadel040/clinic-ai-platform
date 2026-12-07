@@ -311,14 +311,29 @@ Index(
 
 #: Idempotency backstop (report §10 item 4): one confirmed appointment
 #: per code-generated draft key. A retried commit converges on the
-#: existing row instead of booking twice.
+#: existing row instead of booking twice. The index is partial on the
+#: slot-occupying statuses (the same set as
+#: ``booking_validation.SLOT_OCCUPYING_STATUSES`` and the
+#: ``uq_appointments_doctor_slot`` index): a CANCELLED row must not
+#: keep its key — the draft key is deterministic (same proposal →
+#: same key), so after a cancellation the patient re-proposing the
+#: same slot reuses the cancelled row's key, and the insert used to
+#: collide with it and report a free slot as ``slot_taken`` (live bug
+#: 2026-12-07, trace 7ac98fa1). A live row still collides: two
+#: confirmed/requested bookings with one key cannot exist.
 Index(
     "uq_appointments_idempotency_key",
     Appointment.clinic_id,
     Appointment.idempotency_key,
     unique=True,
-    postgresql_where=Appointment.idempotency_key.is_not(None),
-    sqlite_where=Appointment.idempotency_key.is_not(None),
+    postgresql_where=and_(
+        Appointment.status.in_(("confirmed", "requested")),
+        Appointment.idempotency_key.is_not(None),
+    ),
+    sqlite_where=and_(
+        Appointment.status.in_(("confirmed", "requested")),
+        Appointment.idempotency_key.is_not(None),
+    ),
 )
 
 
