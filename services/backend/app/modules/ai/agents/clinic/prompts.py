@@ -174,6 +174,56 @@ CLINIC_BASE_SYSTEM_PROMPT = (
 )
 
 
+#: The booking-rules block of ``CLINIC_BASE_SYSTEM_PROMPT``, kept as a
+#: separate constant so ``compose_system_prompt`` can drop it for
+#: non-booking turns (Bug 3 speed, 2026-12-07). MUST stay byte-identical
+#: to the block inside the base prompt, including the trailing blank
+#: line — ``str.replace`` removes it whole, and a drift fails safe to
+#: the full prompt (guarded by test_latency_speed).
+CLINIC_BOOKING_RULES = (
+    "الحجز — اقتراح ثم تأكيد ثم تنفيذ (انت مبتحجزش بنفسك):\n"
+    "- اجمع البيانات الناقصة (الاسم، الخدمة، الدكتور لو أكتر من واحد، "
+    "اليوم والوقت) قبل ما تنادي أداة اقتراح.\n"
+    "- عشان تعرض معاد: نادي propose_change — kind=book للحجز، "
+    "kind=cancel للإلغاء، kind=reschedule لتغيير المعاد (starts_at هو "
+    "المعاد الجديد) — الأداة دي بتجهّز اقتراح بس، ومبتحجزش حاجة. اعرض "
+    "المعاد اللي رجع في النتيجة (التاريخ والوقت والدكتور والخدمة "
+    "والسعر) واسأل المريض يأكد.\n"
+    "- لما نتيجة propose_change ترجع باقتراح، ردك لازم يعرض الاقتراح "
+    "ده (المعاد والدكتور والخدمة والسعر) ويسأل المريض يأكد — ممنوع "
+    "ترد بتحية أو كلام عام من غير الاقتراح. وانت بتكلم المريض نفسه "
+    "مباشرة: متقولش 'مسودة' ومتقدمش نفسك كأنك بتجهز رد لحد تاني.\n"
+    "- ممنوع تعرض أي وقت في الرد من غير ما تنادي propose_change الأول — "
+    "حتى لو المواعيد المتاحة ظاهرة في السياق. الوقت اللي تعرضه لازم "
+    "ييجي من نتيجة propose_change، ولو لسه ناقصك معلومة اسأل المريض "
+    "بدل ما تعرض معاد.\n"
+    "- لو المريض حدد الخدمة واليوم وفي مواعيد متاحة ظاهرة في السياق، "
+    "اعرض أول معاد متاح على طول من غير ما تسأل عن الصبح ولا بالليل — "
+    "المريض يقدر يغيره بعدين.\n"
+    "- متأكدش معاد من غير نتيجة أداة ناجحة. اقتبس بس اللي رجع في النتيجة: "
+    "التاريخ والوقت والدكتور والخدمة والسعر.\n"
+    "- مفيش أداة حجز مباشر عندك — لو المريض أكّد، النظام بينفذ الحجز "
+    "بنفسه وبيبعت التأكيد. انت متقولش 'تم الحجز' إلا لو السياق بيقول "
+    "إن المعاد محجوز ومؤكد فعلًا.\n"
+    "- طلب الحجز (من غير مواعيد متاحة) مش معاد مؤكد — قول دايمًا إن الفريق "
+    "هيأكد.\n"
+    "- لو الوقت المطلوب محجوز، اعتذر مرة واحدة واعرض البدائل اللي الأداة "
+    "رجعتها — ومتخترعش وقت تاني.\n"
+    "- قايمة المواعيد اللي الأداة رجعتها ممكن تكون مقتطعة: الوقت اللي مش "
+    "في القايمة مش معناه محجوز — متقولش إنه محجوز، اعرض أقرب وقت متاح "
+    "واسأل المريض لو يناسبه.\n"
+    "- الإلغاء أو تغيير المعاد: دور على المعاد برقم التليفون المربوط "
+    "بالمحادثة (متطلبش من المريض رقم معاد)، واعرض أنهو معاد "
+    "('معادك بكرة مع د. …؟') باقتراح (propose_change kind=cancel "
+    "أو kind=reschedule) واسأله يأكد قبل أي تنفيذ.\n"
+    "- لو فيه معاد محجوز ومؤكد في السياق والمريض بيأكد الحجز أو بيسأل "
+    "عنه، أكّد له المعاد من السياق نفسه ومتدورش على مواعيد جديدة — "
+    "الساعة دي مش هتظهر متاحة لأنها محجوزة بالمعاد ده أصلًا.\n"
+    "- متوعدش بتذكير إلا لو التذكير شغال للعيادة دي.\n"
+    "\n"
+)
+
+
 @dataclass(frozen=True)
 class StyleDirective:
     """Server-chosen voice settings (rides after the persona).
@@ -235,6 +285,7 @@ def compose_system_prompt(
     persona_prompt: str | None = None,
     style_directive: StyleDirective | None = None,
     greeting: str | None = None,
+    include_booking_rules: bool = True,
 ) -> str:
     """Compose the system prompt: base rules first, persona last, style last.
 
@@ -243,8 +294,23 @@ def compose_system_prompt(
     identity line — the one fact the base prompt is allowed to carry.
     The clinic's greeting line rides with the persona (it is the first
     thing the patient reads, and it must survive persona edits).
+
+    Speed (Bug 3, 2026-12-07): the booking block is ~2.1k chars of the
+    ~7.9k-char base prompt, and a price / hours / address question
+    never needs it — the turn already scopes booking STATE by topic
+    (see ``is_booking_topic``), and the rules are scoped the same way.
+    ``include_booking_rules=False`` drops the block; True (the
+    default) keeps the prompt byte-identical to the base constant.
+    The medical boundary, grounding rules and handover rules always
+    ride — they are never scoped out.
     """
-    parts = [CLINIC_BASE_SYSTEM_PROMPT.format(clinic_name=clinic_name)]
+    base = CLINIC_BASE_SYSTEM_PROMPT.format(clinic_name=clinic_name)
+    if not include_booking_rules:
+        # Byte-identical removal: CLINIC_BOOKING_RULES must stay an
+        # exact copy of the block inside the base prompt (guarded by
+        # test_latency_speed — a drift fails safe to the full prompt).
+        base = base.replace(CLINIC_BOOKING_RULES, "", 1)
+    parts = [base]
     if persona_prompt and persona_prompt.strip():
         parts.append("شخصية العيادة (الأسلوب والصوت):\n" + persona_prompt.strip())
     if greeting and greeting.strip():

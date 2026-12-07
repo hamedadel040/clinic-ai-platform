@@ -73,6 +73,60 @@ def correction_instruction(language: str = "ar", dialect: str = "saudi") -> str:
     )
 
 
+def compact_regen_messages(
+    *,
+    draft: str,
+    reason: str,
+    facts: list[str],
+    user_message: str,
+    language: str = "ar",
+    dialect: str = "saudi",
+) -> list[dict]:
+    """The grounding-regen input, rebuilt compact (Bug 3, 2026-12-07).
+
+    The old regen appended a generic correction line to the FULL thread
+    (system prompt + history + prefetch + tool rounds, ~7-12k tokens)
+    and re-sent all of it for a second model call — live trace
+    154c0ad6 paid 7,836 ms for that call alone. Worse, the generic
+    instruction never said WHAT was wrong: the model had to re-derive
+    the offending numeral from the whole thread.
+
+    The regen only needs four things: the failed draft, the grounding
+    failure reason, the tool facts that may be quoted, and the
+    patient's message (for tone). This rebuilds the input from just
+    those — typically under 1k chars (~0.4k tokens), a ~95% cut — with
+    the same dialect/language-aware correction instruction. The safety
+    net is unchanged: the regen draft is re-checked by the coordinator
+    afterwards, and a failed regen keeps the round-1 draft for the
+    coordinator to withhold. Facts are capped so a huge tool result
+    cannot blow the budget back up; the cap keeps the facts most
+    likely to matter (they are short scalar strings — see
+    ``ledger.facts_from_tool_calls``).
+    """
+    facts_text = "\n".join(f"- {fact}" for fact in (facts or []))
+    if len(facts_text) > 1500:
+        facts_text = facts_text[:1500] + "\n…"
+    return [
+        {
+            "role": "system",
+            "content": (
+                "أنت موظف استقبال عيادة. "
+                + correction_instruction(language, dialect)
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"رسالة المريض:\n{user_message}\n\n"
+                f"مسودتك المخالفة:\n{draft}\n\n"
+                f"سبب المخالفة: {reason}\n\n"
+                "الحقائق من الأدوات (الأرقام المسموح تستخدمها بس):\n"
+                f"{facts_text or '- لا توجد حقائق رقمية — لا تذكر أي رقم.'}"
+            ),
+        },
+    ]
+
+
 def extract_numerals(text: str) -> list[str]:
     """Arabic-Indic digits folded to Western, then every numeral as text."""
     return _NUMERAL_RE.findall(text.translate(_ARABIC_INDIC))

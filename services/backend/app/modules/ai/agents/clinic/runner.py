@@ -34,12 +34,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.modules.ai.agents.clinic.grounding import (
     check_grounding,
     check_unsourced_numerals,
-    correction_instruction,
+    compact_regen_messages,
 )
 from app.modules.ai.agents.clinic.ledger import facts_from_tool_calls
 from app.modules.ai.agents.clinic.llm import ModelClient, default_model_client
 from app.modules.ai.agents.clinic.models import Clinic
-from app.modules.ai.agents.clinic.prefetch import has_booking_intent, run_prefetch
+from app.modules.ai.agents.clinic.prefetch import (
+    has_booking_intent,
+    is_booking_topic,
+    run_prefetch,
+)
 from app.modules.ai.agents.clinic.prompts import StyleDirective, compose_system_prompt
 from app.modules.ai.agents.clinic.tools import specs as tool_specs
 from app.modules.ai.agents.clinic.verify import latest_proposal, proposal_presented
@@ -472,6 +476,20 @@ class SimpleRunner:
             ),
             None,
         )
+        # Speed (Bug 3, 2026-12-07): the booking-rules block (~2.1k
+        # chars) rides the system prompt only when this turn is about
+        # booking — the same topic scoping the turn already applies to
+        # booking STATE (``is_booking_topic``: pending/draft/last reply
+        # included, so a confirmation after a proposal still sees the
+        # rules). A price / hours / address question never needs
+        # propose_change, and a shorter prompt is a faster first token.
+        # The medical boundary and grounding rules always ride.
+        _booking_topic = is_booking_topic(
+            user_message if isinstance(user_message, str) else "",
+            pending_booking=pending_booking,
+            draft=draft,
+            last_assistant_text=_last_assistant_text,
+        )
         system_prompt = compose_system_prompt(
             clinic_name=clinic.name,
             persona_prompt=clinic.persona_prompt,
@@ -485,6 +503,7 @@ class SimpleRunner:
                 response_language=clinic.response_language or "ar",
             ),
             greeting=None if _already_introduced else clinic.greeting,
+            include_booking_rules=_booking_topic,
         )
         messages: list[dict] = [{"role": "system", "content": system_prompt}]
         if context_lines:
@@ -961,8 +980,24 @@ class SimpleRunner:
                     or clinic.dialect
                     or "saudi"
                 )
-                messages.append(
-                    {"role": "user", "content": correction_instruction(_lang, _dialect)}
+                # Compact regen (Bug 3, 2026-12-07): the old regen
+                # re-sent the FULL thread (~7-12k tokens) for a second
+                # model call — live trace 154c0ad6 paid 7.8 s for it —
+                # with a generic instruction that never said what was
+                # wrong. The regen only needs the failed draft, the
+                # grounding reason, the tool facts, and the patient's
+                # message: rebuild the input from just those (~0.4k
+                # tokens). The safety net is unchanged — the coordinator
+                # re-checks the regen draft afterwards.
+                _regen_messages = compact_regen_messages(
+                    draft=draft,
+                    reason=reason,
+                    facts=facts,
+                    user_message=user_message
+                    if isinstance(user_message, str)
+                    else "",
+                    language=_lang,
+                    dialect=_dialect,
                 )
                 # The regen gets the same per-call cap as the tool loop
                 # (P1-12): a slow call cannot eat the whole turn. A
@@ -974,7 +1009,7 @@ class SimpleRunner:
                 # the patient is owed an ack for — never silence.
                 try:
                     regen = await self._complete(
-                        messages,
+                        _regen_messages,
                         None,
                         min(_remaining_timeout(), PER_CALL_TIMEOUT_SECONDS),
                         kind="grounding_regen",
@@ -996,6 +1031,12 @@ class SimpleRunner:
                     tokens_in += int((regen.usage or {}).get("prompt_tokens") or 0)
                     tokens_out += int((regen.usage or {}).get("completion_tokens") or 0)
                     draft = regen.content or draft
+                # The trace keeps the turn's thread: _complete pointed
+                # last_transcript at the compact regen input (what the
+                # last call was actually sent), which would drop the
+                # whole thread from the trace for exactly the turns
+                # that are hardest to debug (grounding failures).
+                self.last_transcript = sanitize_transcript(messages)
 
         self.last_model_calls = list(model_call_timings)
         return AgentRunResult(

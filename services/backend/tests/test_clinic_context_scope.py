@@ -354,6 +354,75 @@ class TestContextScope(unittest.IsolatedAsyncioTestCase):
 
     # --- prefetch: the message names the service, not the pending -----
 
+    # --- queued backlog: answer the latest message first -----------
+
+    async def _store_queued(self, bodies: list[str]):
+        """Inbound user messages with no assistant reply after them."""
+        now = datetime.now(UTC)
+        for index, body in enumerate(bodies):
+            self.session.add(
+                Message(
+                    tenant_id=TENANT_ID,
+                    conversation_id=CONVERSATION_ID,
+                    direction="inbound",
+                    sender_type="customer",
+                    body=body,
+                    content_type="text",
+                    created_at=now - timedelta(seconds=300 - index * 100),
+                )
+            )
+        await self.session.commit()
+
+    async def test_queued_backlog_line_answers_latest_first(self):
+        # Live bug 2026-12-07: three questions queued while the thread
+        # was blocked, then a fourth (the trigger). The model saw the
+        # unanswered questions in history and answered the OLDEST
+        # instead of the latest. The turn must now carry a backlog line
+        # telling it the earlier messages are context only — and the
+        # final user message must still be the latest one.
+        queued = ["بكام تنظيف الأسنان؟", "والفينير بكام؟", "فيه خصم على التنظيف؟"]
+        await self._store_queued(queued)
+        latest = "ممكن رقم جوال الدكتور؟"
+        client = CapturingClient([ModelResponse(content="تمام، في خدمتك.")])
+        runner = SimpleRunner(client=client)
+        outcome = await run_clinic_turn(
+            self.session, self._input(body=latest), runner=runner
+        )
+        self.assertEqual(client.calls, 1)
+        messages = client.seen_messages[0]
+        context = _context_text(messages)
+        backlog_line = (
+            "فيه رسائل من المريض فوق لسه متردش عليها — جاوب على آخر رسالة الأول، والرسائل اللي قبلها سياق بس."
+        )
+        self.assertIn(backlog_line, context)
+        # Digit-free, like every other context line: a numeral here
+        # would be an ungrounded numeral the moment the model repeats it.
+        line = next(l for l in context.splitlines() if "جاوب على آخر" in l)
+        self.assertFalse(any(ch.isdigit() for ch in line))
+        # The queued questions ride history, in order — and the final
+        # user message is the latest one, not the backlog.
+        user_texts = [
+            m.get("content") for m in messages if m.get("role") == "user"
+        ]
+        self.assertEqual(user_texts, queued + [latest])
+        self.assertEqual(messages[-1]["role"], "user")
+        self.assertEqual(messages[-1]["content"], latest)
+        self.assertEqual(outcome.reply, "تمام، في خدمتك.")
+
+    async def test_no_backlog_line_when_assistant_replied_last(self):
+        # History ends with an assistant reply: nothing is queued, so
+        # no backlog line may appear.
+        await self._store_history("بكام الفينير؟", "فينير الأسنان بـ 1500 ريال.")
+        client = CapturingClient(
+            [ModelResponse(content="تنظيف الأسنان بـ 200 ريال")]
+        )
+        runner = SimpleRunner(client=client)
+        outcome = await run_clinic_turn(self.session, self._input(), runner=runner)
+        self.assertEqual(outcome.reply, "تنظيف الأسنان بـ 200 ريال")
+        context = _context_text(client.seen_messages[0])
+        self.assertNotIn("جاوب على آخر رسالة الأول", context)
+        self.assertNotIn("لسه متردش عليها", context)
+
     async def test_prefetch_service_resolution_prefers_message(self):
         pending, _draft = await self._set_pending_and_draft()
         ctx = ToolContext(
