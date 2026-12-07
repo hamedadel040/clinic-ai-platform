@@ -16,6 +16,11 @@ MODEL_RATES: dict[str, tuple[float, float]] = {
     "anthropic/claude-sonnet-5.5": (3.0, 15.0),
     "claude-sonnet-5.5": (3.0, 15.0),
     "claude-sonnet-4-5": (3.0, 15.0),
+    # Anthropic Claude Haiku 5.5 — the live model. Vendor list price
+    # $0.10 in / $0.50 out per 1M tokens (was falling back to the
+    # generic $0.60/$0.60 rate, overstating spend ~5.4x).
+    "anthropic/claude-haiku-5.5": (0.10, 0.50),
+    "claude-haiku-5.5": (0.10, 0.50),
     # Qwen 3.8 Omni Flash via Vercel AI Gateway (platform default).
     "qwen/qwen3-omni-flash": (0.15, 0.6),
     "qwen3-omni-flash": (0.15, 0.6),
