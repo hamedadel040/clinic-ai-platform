@@ -80,7 +80,9 @@ _BOOKING_PROPOSAL_NUDGE = (
     "معلومة (أنهي خدمة؟ أنهو يوم؟ أنهو وقت؟) اسأل المريض بدل ما تعرض معاد. "
     "ولو المريض حدد الخدمة واليوم والمواعيد المتاحة ظاهرة في السياق، اعرض "
     "أول معاد متاح على طول من غير ما تسأل عن الصبح ولا بالليل — المريض "
-    "يقدر يغيره بعدين."
+    "يقدر يغيره بعدين. النكز ده للحجز الجديد بس: لو المريض بيسأل عن معاد "
+    "محجوز باسمه، متطبقش الكلام ده — جاوب على سؤاله الأول، ولو حابب اعرض "
+    "حجز جديد اسأله من غير وقت محدد."
 )
 _BOOKING_PROPOSAL_NUDGE_EN = (
     "Before you offer any appointment time in your reply, you must first "
@@ -91,7 +93,10 @@ _BOOKING_PROPOSAL_NUDGE_EN = (
     "of offering a time. If the patient already named the service and "
     "the day and free slots are visible in the context, offer the "
     "earliest free slot right away instead of asking morning or "
-    "evening — the patient can change it afterwards."
+    "evening — the patient can change it afterwards. This is for a NEW "
+    "booking only: if the patient is asking about an appointment under "
+    "their name, do not apply this — answer their question first, and "
+    "if you offer a new booking ask without a specific time."
 )
 
 
@@ -109,6 +114,91 @@ def _proposal_presentation_nudge(label: str, lang: str = "ar") -> str:
     return (
         f"المعاد المقترح من نتيجة propose_change هو: {label} — اعرض المعاد ده على المريض واسأله يأكد. "
         "متردش بتحية أو كلام عام من غير المعاد المقترح، ومتقولش إنك جهزت مسودة — انت بتكلم المريض نفسه مباشرة."
+    )
+
+
+#: One-round instruction that REPLACES the booking-proposal nudge in
+#: an answer-first turn (R3 situation (أ) + R4 split, live trace
+#: 5e5e7b3e): the patient asked about an appointment under their name
+#: and get_my_appointments proved there is none, but the draft offered
+#: a time anyway. The reply must ANSWER first ("no booking under your
+#: number") and may only offer a new booking as a question, without a
+#: specific time and without calling propose_change — the specific
+#: proposal waits for the next turn, once the patient says they want a
+#: new booking. The two nudges never fire together: this one wins over
+#: the proposal nudge, and the presentation nudge is suppressed in
+#: the same turn (see the loop below).
+_ANSWER_FIRST_NUDGE = (
+    "المريض كان بيسأل عن معاد محجوز باسمه، والأدوات أثبتت إنه مفيش معاد "
+    "محجوز باسمه — متعرضش أي وقت في الرد ده ومتناديش propose_change. "
+    "جاوب بس إنه مفيش معاد محجوز باسمه، واسأله لو عايز يحجز معاد جديد "
+    "من غير ما تقترح وقت محدد. الاقتراح المحدد بوقت ييجي في دور تاني "
+    "لو المريض وافق."
+)
+_ANSWER_FIRST_NUDGE_EN = (
+    "The patient was asking about an appointment under their name, and "
+    "the tools proved there is no appointment under their name — do not "
+    "offer any time in this reply and do not call propose_change. Just "
+    "answer that there is no appointment under their name, and ask if "
+    "they would like to book a new one, without proposing a specific "
+    "time. A specific timed proposal comes in a later turn, once the "
+    "patient agrees."
+)
+
+
+#: Words that mark a question about a booking the patient believes
+#: already exists — mirrors turn._asks_about_existing_booking (the
+#: runner cannot import turn: the coordinator imports the runner).
+#: Plain substring match, no regex.
+_EXISTING_BOOKING_WORDS = (
+    "موعدي",
+    "حجزي",
+    "معادي",
+    "مواعيدي",
+    "حجوزاتي",
+    "my appointment",
+    "my booking",
+)
+
+
+def _asks_about_existing_booking(user_message: str | None) -> bool:
+    """True when the patient asks about a booking they believe exists."""
+    folded = (user_message or "").lower()
+    if any(word in folded for word in _EXISTING_BOOKING_WORDS):
+        return True
+    return "أكد" in folded and ("موجود" in folded or "موجودة" in folded)
+
+
+def _no_upcoming_appointments(tool_calls_made: list | None) -> bool:
+    """True when ``get_my_appointments`` proved zero upcoming
+    appointments this turn (``total_upcoming == 0`` and an empty
+    ``upcoming`` list). The record shape is the same one
+    turn._no_booking_found_reply reads — a read-back of a tool fact.
+    """
+    for call in tool_calls_made or []:
+        if call.get("name") != "get_my_appointments":
+            continue
+        outcome = call.get("result") or {}
+        if outcome.get("total_upcoming") == 0 and not outcome.get("upcoming"):
+            return True
+    return False
+
+
+def _answer_first_turn(
+    user_message: str | None, tool_calls_made: list | None
+) -> bool:
+    """True for R3 situation (أ): the patient asked about an existing
+    booking and the tools proved there is none.
+
+    In this turn the reply has ONE job — answer the question ("no
+    booking under your number"). A new booking is a separate step, not
+    the same reply: it may only be offered as a question, without a
+    specific time and without a propose_change call (R4 split). Any
+    nudge that would push a time or a proposal into this reply must be
+    suppressed or redirected, never obeyed.
+    """
+    return _asks_about_existing_booking(user_message) and _no_upcoming_appointments(
+        tool_calls_made
     )
 
 
@@ -803,7 +893,14 @@ class SimpleRunner:
                     # One extra round with an explicit instruction to
                     # propose through the tool — the draft above offered
                     # a booking in text only, which the patient can
-                    # never confirm.
+                    # never confirm. EXCEPT in an answer-first turn
+                    # (R3 (أ) + R4, live trace 5e5e7b3e): the patient
+                    # asked about an appointment under their name and
+                    # the tools proved there is none, so the draft's
+                    # offered time is for a booking that does not
+                    # exist — redirect to an answer ("no booking"),
+                    # never to a proposal. The two nudges never fire
+                    # together; the answer-first one wins.
                     _booking_nudged = True
                     draft = None
                     _nudge_lang = (
@@ -811,18 +908,29 @@ class SimpleRunner:
                         or clinic.response_language
                         or "ar"
                     )
+                    if _answer_first_turn(user_message, tool_calls_made):
+                        _nudge_text = (
+                            _ANSWER_FIRST_NUDGE_EN
+                            if _nudge_lang == "en"
+                            else _ANSWER_FIRST_NUDGE
+                        )
+                    else:
+                        _nudge_text = (
+                            _BOOKING_PROPOSAL_NUDGE_EN
+                            if _nudge_lang == "en"
+                            else _BOOKING_PROPOSAL_NUDGE
+                        )
                     messages.append(
                         {
                             "role": "user",
-                            "content": _BOOKING_PROPOSAL_NUDGE_EN
-                            if _nudge_lang == "en"
-                            else _BOOKING_PROPOSAL_NUDGE,
+                            "content": _nudge_text,
                         }
                     )
                     continue
                 if (
                     draft
                     and not _proposal_nudged
+                    and not _answer_first_turn(user_message, tool_calls_made)
                     and proposal_presented(draft, tool_calls_made) is False
                     and _remaining_timeout() > 0
                     and round_no < _max_rounds
@@ -830,7 +938,14 @@ class SimpleRunner:
                     # One extra round with the proposal quoted: the draft
                     # above ignored a proposal the tools just made, so
                     # the patient would get a greeting instead of the
-                    # time they asked to change.
+                    # time they asked to change. NOT in an answer-first
+                    # turn (R3 (أ) + R4): a proposal made against a
+                    # booking the tools proved does not exist must not
+                    # be forced into the reply that answers "no
+                    # booking" — that would mix a refusal and a
+                    # proposal in one reply. The answer stands; the
+                    # stale proposal dies unpresented (propose_change
+                    # books nothing on its own).
                     _proposal_nudged = True
                     draft = None
                     _proposal = latest_proposal(tool_calls_made)
