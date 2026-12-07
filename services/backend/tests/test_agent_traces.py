@@ -166,15 +166,20 @@ class TestTraceStorage(unittest.IsolatedAsyncioTestCase):
 
     async def test_medical_gate_turn_stores_trace_without_model_reply(self):
         # A medical question hands over before any real model turn; the
-        # canned runner reply fails the handover safety check, so the
-        # patient hears nothing — but the trace still records the gate.
+        # patient gets the fixed handover ack (decision 8.4) — but the
+        # trace still records the gate.
+        from app.modules.ai.agents.clinic.handover_reply import HANDOVER_ACK_TEXT
+
         runner = FakeRunner(AgentRunResult(content="ألف سلامة عليك"))
         outcome = await run_clinic_turn(
             self.session,
             _input(body="عندي ألم شديد في الضرس، آخد إيه؟"),
             runner=runner,
         )
-        self.assertIsNone(outcome.reply)
+        self.assertTrue(
+            outcome.reply.startswith(HANDOVER_ACK_TEXT["medical"]["ar"]),
+            outcome.reply,
+        )
         self.assertEqual(outcome.handover_reason, "medical")
         rows = await _traces(self.session)
         self.assertEqual(len(rows), 1)

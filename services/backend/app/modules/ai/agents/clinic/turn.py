@@ -8,12 +8,13 @@ deltas):
 * Identity is the PATIENT's phone (bound server-side), never an invoice
   number or appointment code.
 * The vision pipeline is gone: the image gate classifies the first
-  photo only — payment proof / complaint → model-generated reply +
+  photo only — payment proof / complaint → fixed handover ack +
   handover, a clinical photo → handover reason ``medical``, anything
-  else → the model answers from the image itself. No canned line ever
-  reaches the patient: every reply is computed live by the model
-  (``handover_reply``), and a model failure retries once, then hands
-  over with no reply.
+  else → the model answers from the image itself. Ordinary replies
+  are computed live by the model (``handover_reply`` holds only the
+  fixed, pre-verified safety messages — handover acks and the safe
+  message for a blocked reply — decision 8.4/9.6, 2026-12-07); a model
+  failure retries once, then hands over with the fixed ack.
 * A medical question in TEXT is gated the same way, before any model
   call (``medical.py``) — the prompt alone is not a backstop — and a
   draft that gives medical advice is withheld and handed over.
@@ -31,9 +32,11 @@ deltas):
   (append-only); ``pending_booking`` / ``last_appointment_id`` are set
   server-side by the booking tools, never by the model.
 * Grounding: every number the draft uses must trace to a tool result; a
-  failed check yields NO reply — the hook records a handover and the
-  patient hears nothing from the agent. Silence beats a wrong price or
-  appointment time (decided behavior, kept from the store agent).
+  failed check withholds the draft — the hook records a handover and
+  the patient gets the fixed safe message instead of silence
+  (decision 9.6, 2026-12-07). Silence never beats a wrong price or
+  appointment time anymore: the withheld draft is never sent, but the
+  patient always hears something.
 * 45-second wall-clock deadline; the coordinator stops spending after
   the first model call (no regeneration, no second image pass).
 * The runner is injectable — tests substitute a fake; production uses
@@ -207,7 +210,8 @@ def _error_rate_limited(exc: Exception) -> bool:
     ``_with_retries`` carries the attempt record on the raised
     DomainError (``details.call_stats.statuses``). All-429 exhaustion
     proves the provider is throttling this turn — a whole-run retry
-    or a model-written ack would 429 again, so the caller skips them.
+    would 429 again, so the caller skips it. (The fixed technical ack
+    needs no model call, so it is still delivered.)
     """
     stats = (getattr(exc, "details", None) or {}).get("call_stats") or {}
     statuses = stats.get("statuses") or []
@@ -1064,14 +1068,13 @@ async def _run_clinic_turn_impl(
         return TurnOutcome(**kwargs)
 
     async def _technical_ack(user_message: str):
-        """Model-written, verified ack for a technical failure (P1-1).
+        """Fixed, pre-verified ack for a technical failure (P1-1).
 
-        Returns (reply, tool_calls, tokens_in, tokens_out, failure).
-        On failure the caller still hands over — with no reply — rather
-        than sending a canned line. The ack runs on the turn deadline
-        PLUS the grace: after a slow model failure the 45 s wall is
-        already spent, and without the grace the ack would break
-        immediately and the patient would hear nothing.
+        Returns (reply, tool_calls, tokens_in, tokens_out, failure) —
+        the reply is always the fixed "technical" ack (decision 8.4),
+        so it is delivered even when the model is down or rate-limited
+        and never fails. On the turn deadline PLUS the grace: after a
+        slow model failure the 45 s wall is already spent.
         """
         return await generate_handover_reply(
             session=session,
@@ -1148,11 +1151,10 @@ async def _run_clinic_turn_impl(
     # Daily LLM budget (audit review-2 item 7b): the spend recorded in
     # ``llm_usage`` is ENFORCED — at/over budget the turn makes no model
     # call at all (this check sits before the medical gate, the image
-    # gate and the runner, whose handover replies are themselves model
-    # calls) and hands over with NO patient reply: never a canned line
-    # (standing no-fixed-templates rule). The block is recorded as an
-    # outbox event; the caller records the handover row, as for every
-    # other handover.
+    # gate and the runner) and hands over with the fixed technical ack
+    # (decision 8.4 — the ack needs no model call). The block is
+    # recorded as an outbox event; the caller records the handover row,
+    # as for every other handover.
     from app.modules.ai.agents.clinic.limits import (
         llm_budget_state,
         record_llm_budget_block,
@@ -1160,7 +1162,7 @@ async def _run_clinic_turn_impl(
 
     # P2-3: per-tenant daily TOKEN cap + per-conversation turn
     # budget (both opt-in via clinic.limits; 0 = unlimited). A cap
-    # trip is a technical handover with a model-written ack, like the
+    # trip is a technical handover with the fixed ack, like the
     # dollar budget block — never silence.
     from app.modules.ai.agents.clinic.limits import token_cap_state, turn_budget_state
 
@@ -1189,7 +1191,7 @@ async def _run_clinic_turn_impl(
     if _budget["exceeded"]:
         await record_llm_budget_block(session, clinic, _budget)
         # P1-1: a budget block is a technical handover, not silence —
-        # one short model-written ack (the only model call this turn).
+        # the fixed ack (zero model calls this turn).
         _ack, _calls, _tin, _tout, _fail = await _technical_ack(
             turn.text if "turn" in dir() else ""
         )
@@ -1258,13 +1260,13 @@ async def _run_clinic_turn_impl(
     # itself): a medical question hands over immediately with reason
     # `medical` — the prompt alone is not a backstop, a model can answer
     # anyway. Same shape as the image gate below: the handover is decided
-    # in code, but the REPLY is written live by the model
+    # in code, and the REPLY is the fixed, pre-verified ack
     # (``handover_reply.generate_handover_reply``) in the clinic's
-    # dialect, and the verifier checks it carries the required safety
-    # content — never a canned line. Report §10 item 1: the boundary is
-    # code with three tiers — `emergency` (red-flag wording, gates even
-    # with booking words), `medical`, and `possibly_clinical` (unsure →
-    # clinical).
+    # language — decision 8.4 (2026-12-07): a safety message must never
+    # be generated by the model and checked by the verifier that blocks
+    # replies. Report §10 item 1: the boundary is code with three tiers
+    # — `emergency` (red-flag wording, gates even with booking words),
+    # `medical`, and `possibly_clinical` (unsure → clinical).
     if turn.text:
         _t0 = time.monotonic()
         _medical_class = classify_medical(turn.text)
@@ -1330,8 +1332,8 @@ async def _run_clinic_turn_impl(
             )
 
     # Manual "talk to a human" path (P1-8): the patient asked for a
-    # human in one word/tap — hand over immediately, with a
-    # model-written ack, instead of letting the agent keep answering.
+    # human in one word/tap — hand over immediately, with the fixed
+    # handover ack, instead of letting the agent keep answering.
     if turn.text:
         from app.modules.ai.handover import wants_human
 
@@ -1361,8 +1363,8 @@ async def _run_clinic_turn_impl(
             )
 
     # Voice note (P1-1): audio is never answered by the agent in v1,
-    # but it is never met with silence either — a model-written,
-    # verified receipt says the team will listen and follow up.
+    # but it is never met with silence either — the fixed receipt says
+    # the team will listen and follow up.
     if turn.has_voice and not turn.voice_transcript and not params.audio_rides:
         _reply, _calls, _tok_in, _tok_out, _fail = await generate_handover_reply(
             session=session,
@@ -1439,8 +1441,8 @@ async def _run_clinic_turn_impl(
         if classified_kind in (ImageKind.PAYMENT_PROOF, ImageKind.COMPLAINT):
             # Enforced SERVER-SIDE, before any model call on the image: a
             # payment proof or complaint photo goes to a human. The reply
-            # is written live by the model (no canned line) and must state
-            # receipt without confirming money details nobody has verified.
+            # is the fixed handover ack: receipt without confirming
+            # money details nobody has verified.
             reason = (
                 "payment_proof_requires_human"
                 if classified_kind is ImageKind.PAYMENT_PROOF
@@ -1482,7 +1484,7 @@ async def _run_clinic_turn_impl(
         if classified_kind is ImageKind.CLINICAL_PHOTO:
             # A clinical photo is never diagnosed and never described back
             # as a diagnosis. Handover reason `medical`, immediately; the
-            # reply is written live by the model.
+            # reply is the fixed handover ack.
             logger.info(
                 "clinic.image_handover_medical storage_key=%s",
                 key,
@@ -2069,20 +2071,19 @@ async def _run_clinic_turn_impl(
         )
     except DomainError as exc:
         # A model failure (gateway down after retries, malformed
-        # response) must not raise out of the turn — and must never
-        # produce a canned reply. Standing rule: every reply the patient
-        # sees is computed live by the model. So: one retry inside the
-        # turn deadline (a transient 429 often clears on the second
-        # attempt), and if that fails too — or there is no budget left
-        # to retry — hand the thread over with the failure recorded and
-        # NO patient reply. Silence + a human beats a canned line.
+        # response) must not raise out of the turn. So: one retry
+        # inside the turn deadline (a transient 429 often clears on
+        # the second attempt), and if that fails too — or there is no
+        # budget left to retry — hand the thread over with the failure
+        # recorded and the fixed technical ack (decision 8.4: the ack
+        # needs no model call, so it is delivered even when the
+        # provider is throttling).
         # The runner kept the failed call(s) on itself (see
         # SimpleRunner.last_model_calls) — surface them so a
         # model_error turn still says where the seconds went.
-        # EXCEPTION (live trace 5e5e7b3e): when the failure exhausted
-        # its retries on 429s, the provider is throttling — a whole-run
-        # retry and a model-written ack would 429 again, so both are
-        # skipped and the handover is recorded silently.
+        # EXCEPTION: when the failure exhausted its retries on 429s,
+        # the provider is throttling — a whole-run retry would 429
+        # again, so it is skipped (the fixed ack still goes out).
         logger.warning("clinic.turn_model_error error=%s", exc)
         result = None
         _model_rate_limited = _error_rate_limited(exc)
@@ -2112,15 +2113,13 @@ async def _run_clinic_turn_impl(
                 }
             _packet = await _packet_for("policy", "model_error", tool_calls=None)
             await _close_owned_client()
-            if _model_rate_limited:
-                _trace_ctx["decisions"]["ack"] = "skipped_rate_limited"
-                _ack, _calls, _tin, _tout, _fail = None, [], 0, 0, False
-            else:
-                # P1-1: a model error is a technical handover with a
-                # model-written ack, not silence after a 30–100 s wait.
-                _ack, _calls, _tin, _tout, _fail = await _technical_ack(
-                    turn.text or ""
-                )
+            # P1-1: a model error is a technical handover with the fixed
+            # ack, not silence after a 30–100 s wait. The ack needs no
+            # model call, so it is delivered even when the provider is
+            # rate-limiting this turn (decision 8.4, 2026-12-07).
+            _ack, _calls, _tin, _tout, _fail = await _technical_ack(
+                turn.text or ""
+            )
             return _out(
                 reply=_ack,
                 state_version=state_version,
@@ -2299,6 +2298,9 @@ async def _run_clinic_turn_impl(
                 str(p) for p in ((clinic.phones or []) if hasattr(clinic, "phones") else [])
             ]
             + ([clinic.phone] if getattr(clinic, "phone", None) else []),
+            # Decision 9.6: the proposal signal is recorded offline
+            # in the trace, never a blocking reason.
+            decisions=_trace_ctx["decisions"],
         )
         _timings["verifier_s"] = round(time.monotonic() - _t0, 3)
         _trace_ctx["decisions"]["verifier"] = _verifier_reason or "passed"
@@ -2307,9 +2309,10 @@ async def _run_clinic_turn_impl(
             blocked_reason = f"verifier:{_verifier_reason}"
             grounding = "failed"
 
-    # A grounding failure withholds the reply — the caller must hand the
-    # conversation over (the hook records a handover; the patient hears
-    # nothing from the agent).
+    # A grounding failure withholds the draft reply — the caller must
+    # hand the conversation over (the hook records a handover). The
+    # patient still hears something: the safety net below sends the
+    # fixed safe message instead of silence (decision 9.6).
     handover_reason = None
     handover_note = None
     if blocked_reason is not None and (
@@ -2324,9 +2327,7 @@ async def _run_clinic_turn_impl(
         # The model failed to produce any reply (its one re-ask came
         # back empty, or the turn budget ran out first): hand the
         # thread to a human instead of leaving the patient unanswered.
-        # No canned line is ever sent in its place — every reply the
-        # patient sees is computed live by the model, and a failed
-        # model means a human takes over.
+        # The fixed technical ack goes out in the safety net below.
         handover_reason = "policy"
         handover_note = blocked_reason
     elif result.handover_reason is not None:
@@ -2368,15 +2369,15 @@ async def _run_clinic_turn_impl(
             handover_note = None
             handover_packet = None
 
-    # P1-1: an empty reply is a technical failure — the patient gets a
-    # model-written ack, not silence. Grounding/verifier failures keep
-    # silence (a wrong price must never be "acknowledged" into being).
-    # EXCEPTION: a draft withheld for grounding after the regen FAILED
-    # is a model failure, not a pure grounding failure — the draft was
-    # never given a chance to be regenerated, so the patient is owed
-    # the ack. The ack is a technical handover message ("there is a
-    # technical issue, the team will follow up") that never mentions
-    # any price, so it cannot validate the withheld number into being.
+    # P1-1: an empty reply is a technical failure — the patient gets
+    # the fixed technical ack, not silence. The ack is fixed text
+    # (decision 8.4): it needs no model call, so it is delivered even
+    # when the provider is rate-limiting this turn, and it never
+    # mentions any price, so it cannot validate a withheld number
+    # into being. EXCEPTION to the old silence rule: a draft withheld
+    # for grounding after the regen FAILED is a model failure, not a
+    # pure grounding failure — the draft was never given a chance to
+    # be regenerated, so the patient is owed the ack.
     _needs_ack = reply is None and (
         blocked_reason == "empty_reply"
         or (
@@ -2388,13 +2389,6 @@ async def _run_clinic_turn_impl(
             )
         )
     )
-    if _needs_ack and result.rate_limited:
-        # The provider is throttling this turn (a call already
-        # exhausted its retries on 429s) — a model-written ack would
-        # 429 too (live trace 5e5e7b3e: the ack was a sixth failing
-        # call). Record the handover and stay silent; staff follows up.
-        _trace_ctx["decisions"]["ack"] = "skipped_rate_limited"
-        _needs_ack = False
     if _needs_ack:
         _ack, _calls, _tin, _tout, _fail = await _technical_ack(
             turn.text or ""
@@ -2412,6 +2406,24 @@ async def _run_clinic_turn_impl(
         tool_calls_made = result.tool_calls_made
         tokens_in = result.tokens_in
         tokens_out = result.tokens_out
+
+    # Decision 9.6 companion rule — NEVER silent: any reply still
+    # withheld after the checks above (a grounding, numeric-gate,
+    # verifier or guardrail block) ends with the single fixed safe
+    # message instead of silence. The message carries no numbers,
+    # names or claims, so it cannot validate a withheld draft into
+    # being; the original block stays recorded in ``blocked_reason``
+    # (and the trace) for audit, and the handover above still stands.
+    if reply is None and blocked_reason is not None:
+        from app.modules.ai.agents.clinic.handover_reply import (
+            handover_reply_language,
+            safe_blocked_message,
+        )
+
+        reply = safe_blocked_message(
+            handover_reply_language(params, clinic, user_message)
+        )
+        _trace_ctx["decisions"]["deterministic_reply"] = "safe_blocked_message"
 
     # P1-5: the reply carries Confirm/Change buttons when a draft is
     # awaiting confirmation — the next tap carries the draft id.

@@ -15,11 +15,12 @@ canonical §155 value from the WhatsApp adapter's ``extract_content``):
   outbound ``ai`` message (guardrail-checked by ``add_message``).
   No LLM configured → no reply, no crash (the turn reports
   ``model_not_configured``; the message is already stored).
-* voice note (content ``voice``) → the turn runs so the patient gets a
-  model-written, verified receipt (kind ``voice_note``: the team will
+* voice note (content ``voice``) → the turn runs so the patient gets
+  the fixed voice_note receipt (kind ``voice_note``: the team will
   listen and follow up); the thread still moves to ``waiting_human``
-  with reason ``voice_or_media``. No LLM configured → no reply, but
-  the handover still happens.
+  with reason ``voice_or_media``. No LLM configured → the fixed
+  receipt still goes out (it needs no model call), but the handover
+  still happens.
 * Messenger / Instagram / Telegram ride the same ``TurnInput`` as
   WhatsApp (P1-5 fan-out); channel is passed through so job enqueueing
   stays WhatsApp-only.
@@ -99,19 +100,29 @@ async def _run(
     if conversation.status == "waiting_human":
         return "paused"
     if message.content_type == "voice":
-        # P1-1: the turn's voice branch writes a verified voice_note
+        # P1-1: the turn's voice branch returns the fixed voice_note
         # receipt (team will listen and follow up); the thread still
-        # hands over — the agent never answers audio in v1.
+        # hands over — the agent never answers audio in v1. The
+        # receipt send is best-effort: outside the 24h window a
+        # free-form reply is policy-blocked (an approved template
+        # would be required), so the handover still stands and staff
+        # follow up.
         _voice_outcome = await _run_turn(
             session, tenant_id=tenant_id, channel=channel,
             message=message, conversation_id=conversation.id,
             clinic=clinic,
         )
         if _voice_outcome is not None and _voice_outcome.reply:
-            await ConversationService.add_message(
-                session, tenant_id, conversation_id=conversation.id,
-                direction="outbound", sender_type="ai", body=_voice_outcome.reply,
-            )
+            try:
+                await ConversationService.add_message(
+                    session, tenant_id, conversation_id=conversation.id,
+                    direction="outbound", sender_type="ai", body=_voice_outcome.reply,
+                )
+            except Exception:  # noqa: BLE001 — a blocked ack send must not fail the handover
+                logger.warning(
+                    "clinic.voice_ack_not_sent conversation_id=%s",
+                    conversation.id,
+                )
         await request_human_takeover(
             session, tenant_id, conversation_id=conversation.id,
             reason="voice_or_media",

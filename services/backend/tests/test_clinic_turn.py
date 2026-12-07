@@ -101,6 +101,10 @@ class TestClinicTurn(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(outcome.blocked_reason)
 
     async def test_ungrounded_reply_withheld_and_handed_over(self):
+        # Decision 9.6: the invented price is withheld, but the
+        # patient gets the fixed safe message instead of silence.
+        from app.modules.ai.agents.clinic.handover_reply import SAFE_BLOCKED_MESSAGE
+
         runner = FakeRunner(
             AgentRunResult(
                 content="تنظيف الأسنان بـ 999 ريال",
@@ -119,12 +123,16 @@ class TestClinicTurn(unittest.IsolatedAsyncioTestCase):
             )
         )
         outcome = await run_clinic_turn(self.session, _input(), runner=runner)
-        self.assertIsNone(outcome.reply)
+        self.assertEqual(outcome.reply, SAFE_BLOCKED_MESSAGE["ar"])
         self.assertEqual(outcome.grounding, "failed")
         self.assertTrue(outcome.blocked_reason.startswith("grounding:"))
         self.assertEqual(outcome.handover_reason, "policy")
 
     async def test_unsourced_numeral_with_no_tool_facts_withheld(self):
+        # Decision 9.6: the invented hour is withheld, but the patient
+        # gets the fixed safe message instead of silence.
+        from app.modules.ai.agents.clinic.handover_reply import SAFE_BLOCKED_MESSAGE
+
         runner = FakeRunner(
             AgentRunResult(
                 content="بنقفل الساعة 10 بالليل",
@@ -132,19 +140,20 @@ class TestClinicTurn(unittest.IsolatedAsyncioTestCase):
             )
         )
         outcome = await run_clinic_turn(self.session, _input(), runner=runner)
-        self.assertIsNone(outcome.reply)
+        self.assertEqual(outcome.reply, SAFE_BLOCKED_MESSAGE["ar"])
         self.assertEqual(outcome.grounding, "failed")
 
-    async def test_clinical_photo_hands_over_medical_with_model_written_reply(self):
+    async def test_clinical_photo_hands_over_medical_with_fixed_ack(self):
+        from app.modules.ai.agents.clinic.handover_reply import HANDOVER_ACK_TEXT
         from app.modules.ai.agents.clinic.llm import ModelResponse
 
         class ClinicalClient:
             async def complete(self, messages, tools=None, *, timeout=30.0):
                 return ModelResponse(content="clinical_photo")
 
-        # No canned ack: the gate asks the model to write the reply; the
-        # reply is the model's own words, checked for receipt + team
-        # follow-up and no diagnosis.
+        # Decision 8.4: the clinical-photo gate hands over with the
+        # fixed ack — the model is never asked to write it, and the
+        # image classifier's answer is all the runner is used for.
         runner = FakeRunner(
             AgentRunResult(
                 content="وصلتني الصورة، وحوّلتها لفريق العيادة — حد من الفريق هيكمل معاك."
@@ -161,10 +170,10 @@ class TestClinicTurn(unittest.IsolatedAsyncioTestCase):
             ),
             runner=runner,
         )
-        self.assertEqual(runner.calls, 1)
-        self.assertEqual(
+        self.assertEqual(runner.calls, 0)
+        self.assertTrue(
+            outcome.reply.startswith(HANDOVER_ACK_TEXT["clinical_photo"]["ar"]),
             outcome.reply,
-            "وصلتني الصورة، وحوّلتها لفريق العيادة — حد من الفريق هيكمل معاك.",
         )
         self.assertEqual(outcome.handover_reason, "medical")
         self.assertEqual(outcome.handover_note, "image:clinical_photo")
@@ -186,17 +195,23 @@ class TestClinicTurn(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(outcome.reply)
         self.assertEqual(outcome.blocked_reason, "model_not_configured")
 
-    async def test_model_error_retries_then_hands_over_silently(self):
-        # Standing rule: no canned "temporary problem" reply. A model
-        # failure retries once inside the turn deadline, then hands over
-        # with the failure recorded and NO patient reply — silence plus a
-        # human beats a canned line.
+    async def test_model_error_retries_then_hands_over_with_fixed_ack(self):
+        # Decision 8.4: no canned "temporary problem" reply from the
+        # model — a model failure retries once inside the turn
+        # deadline, then hands over with the failure recorded and the
+        # FIXED technical ack (zero model calls, so it is delivered
+        # even when the provider is throttling).
+        from app.modules.ai.agents.clinic.handover_reply import HANDOVER_ACK_TEXT
+
         runner = ModelErrorRunner()
         outcome = await run_clinic_turn(
             self.session, _input(), runner=runner
         )
         self.assertEqual(outcome.blocked_reason, "model_error")
-        self.assertIsNone(outcome.reply)
+        self.assertTrue(
+            outcome.reply.startswith(HANDOVER_ACK_TEXT["technical"]["ar"]),
+            outcome.reply,
+        )
         self.assertEqual(outcome.handover_reason, "policy")
         self.assertEqual(outcome.handover_note, "model_error")
         self.assertIsNotNone(outcome.handover_packet)

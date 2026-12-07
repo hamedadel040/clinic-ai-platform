@@ -255,7 +255,9 @@ class TestEmptyReplyHandsOver(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.session.close()
 
-    async def test_empty_reply_after_reask_hands_over_without_canned_line(self):
+    async def test_empty_reply_after_reask_hands_over_with_fixed_ack(self):
+        from app.modules.ai.agents.clinic.handover_reply import HANDOVER_ACK_TEXT
+
         class SilentClient:
             async def complete(self, messages, tools=None, *, timeout=45.0):
                 return ModelResponse(content=None, tool_calls=[])
@@ -263,8 +265,12 @@ class TestEmptyReplyHandsOver(unittest.IsolatedAsyncioTestCase):
         runner = SimpleRunner(client=SilentClient())
         outcome = await run_clinic_turn(self.session, _turn_input(), runner=runner)
         self.assertEqual(outcome.blocked_reason, "empty_reply")
-        # No reply at all — never a canned line in place of the model.
-        self.assertIsNone(outcome.reply)
+        # Decision 8.4: the patient gets the fixed technical ack —
+        # never silence, never a model-written line.
+        self.assertTrue(
+            outcome.reply.startswith(HANDOVER_ACK_TEXT["technical"]["ar"]),
+            outcome.reply,
+        )
         # ...and the thread goes to a human instead of staying silent.
         self.assertEqual(outcome.handover_reason, "policy")
         self.assertEqual(outcome.handover_note, "empty_reply")

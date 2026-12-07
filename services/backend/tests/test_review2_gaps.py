@@ -310,17 +310,21 @@ class TestReview2Gaps(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(outcome.handover_reason)
 
     async def test_at_budget_turn_blocked_with_technical_ack_and_recorded(self):
+        from app.modules.ai.agents.clinic.handover_reply import HANDOVER_ACK_TEXT
+
         await self._seed_usage(3.00)
         state = await llm_budget_state(self.session, self.clinic)
         self.assertTrue(state["exceeded"])
         runner = FakeRunner()
         outcome = await run_clinic_turn(self.session, _turn_input(), runner=runner)
-        # P1-1: the block attempts a technical ack (draft + retry = 2
-        # calls); the FakeRunner's canned reply never verifies, so the
-        # patient hears nothing — but the turn is no longer silent by
-        # design, and the block is still recorded.
-        self.assertEqual(runner.calls, 2)
-        self.assertIsNone(outcome.reply)
+        # P1-1 + decision 8.4: the block sends the fixed technical
+        # ack (zero model calls — the ack needs no model), and the
+        # block is still recorded.
+        self.assertEqual(runner.calls, 0)
+        self.assertTrue(
+            outcome.reply.startswith(HANDOVER_ACK_TEXT["technical"]["ar"]),
+            outcome.reply,
+        )
         self.assertEqual(outcome.handover_reason, "llm_daily_budget_exceeded")
         self.assertEqual(outcome.blocked_reason, "llm_daily_budget_exceeded")
         events = (
@@ -336,22 +340,33 @@ class TestReview2Gaps(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[0].payload["budget_usd"], 3.0)
 
     async def test_over_budget_turn_blocked(self):
+        from app.modules.ai.agents.clinic.handover_reply import HANDOVER_ACK_TEXT
+
         await self._seed_usage(5.25)
         runner = FakeRunner()
         outcome = await run_clinic_turn(self.session, _turn_input(), runner=runner)
-        # P1-1 technical ack attempt (see the at-budget test above).
-        self.assertEqual(runner.calls, 2)
-        self.assertIsNone(outcome.reply)
+        # Decision 8.4: the fixed technical ack, zero model calls.
+        self.assertEqual(runner.calls, 0)
+        self.assertTrue(
+            outcome.reply.startswith(HANDOVER_ACK_TEXT["technical"]["ar"]),
+            outcome.reply,
+        )
         self.assertEqual(outcome.handover_reason, "llm_daily_budget_exceeded")
 
     async def test_custom_budget_enforced(self):
+        from app.modules.ai.agents.clinic.handover_reply import HANDOVER_ACK_TEXT
+
         self.clinic.limits = {"llm_daily_budget_usd": 0.5}
         await self.session.flush()
         await self._seed_usage(0.60)
         runner = FakeRunner()
         outcome = await run_clinic_turn(self.session, _turn_input(), runner=runner)
-        # P1-1 technical ack attempt (see the at-budget test above).
-        self.assertEqual(runner.calls, 2)
+        # Decision 8.4: the fixed technical ack, zero model calls.
+        self.assertEqual(runner.calls, 0)
+        self.assertTrue(
+            outcome.reply.startswith(HANDOVER_ACK_TEXT["technical"]["ar"]),
+            outcome.reply,
+        )
         self.assertEqual(outcome.handover_reason, "llm_daily_budget_exceeded")
 
     # -- (c) daily bot-message cap --------------------------------------

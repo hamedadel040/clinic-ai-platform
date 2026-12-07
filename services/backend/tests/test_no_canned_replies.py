@@ -1,15 +1,23 @@
-"""No canned patient replies — Hamed's standing rule (2026-12-05).
+"""No canned patient replies — Hamed's standing rule (2026-12-05),
+with the narrow approved exception (2026-12-07, decisions 8.4 + 9.6).
 
-Every reply the patient sees must be computed live by the model:
-nothing canned, nothing pre-written, no fixed fallback line reaching
-the patient. If the model call fails or returns empty, the turn retries
-once inside the deadline and then hands over to a human — never a
-canned "temporary problem" reply. Safety content comes from prompt
-rules + verifier, not from a hardcoded string.
+Every ORDINARY reply the patient sees must be computed live by the
+model: nothing canned, nothing pre-written, no fixed fallback line
+reaching the patient. If the model call fails or returns empty, the
+turn retries once inside the deadline and then hands over to a human.
+
+The exception, approved by Hamed: SYSTEM SAFETY MESSAGES ONLY are
+fixed, pre-verified text — the handover acknowledgement
+(``handover_reply.HANDOVER_ACK_TEXT``) and the safe message sent when
+a check blocks a reply (``SAFE_BLOCKED_MESSAGE``). Safety content
+comes from those fixed strings, never from the model, because a
+model-generated safety message that the verifier then blocks (live
+trace b83f0938) leaves the patient hearing nothing.
 
 These tests pin the rule at three levels: the old ack strings are gone
-from the backend source, the model-failure paths hand over silently,
-and the handover-reply verifier covers every kind (including English).
+from the backend source, the model-failure paths hand over with the
+fixed technical ack (never silence), and the handover-reply verifier
+still covers every kind (including English).
 """
 
 import pathlib
@@ -101,27 +109,36 @@ class TestModelFailureHandsOverSilently(unittest.IsolatedAsyncioTestCase):
         kwargs.update(overrides)
         return TurnInput(**kwargs)
 
-    async def test_model_error_retries_once_then_hands_over_with_no_reply(self):
+    async def test_model_error_retries_once_then_hands_over_with_fixed_ack(self):
+        from app.modules.ai.agents.clinic.handover_reply import HANDOVER_ACK_TEXT
+
         outcome = await run_clinic_turn(
             self.session, self._input(), runner=_CountingErrorRunner()
         )
-        # One retry inside the deadline, then handover — never canned
-        # text. P1-1: the model_error exit also attempts a technical ack
-        # (draft + verification retry = 2 more calls); the ack fails too
-        # because the model is down, so the patient still hears nothing.
-        self.assertEqual(_CountingErrorRunner.calls, 4)
-        self.assertIsNone(outcome.reply)
+        # One retry inside the deadline, then handover — the fixed
+        # technical ack (decision 8.4) goes out: 2 model calls, zero
+        # ack calls, never silence.
+        self.assertEqual(_CountingErrorRunner.calls, 2)
+        self.assertTrue(
+            outcome.reply.startswith(HANDOVER_ACK_TEXT["technical"]["ar"]),
+            outcome.reply,
+        )
         self.assertEqual(outcome.blocked_reason, "model_error")
         self.assertEqual(outcome.handover_reason, "policy")
         self.assertEqual(outcome.handover_note, "model_error")
         self.assertIsNotNone(outcome.handover_packet)
 
-    async def test_empty_model_reply_never_produces_canned_text(self):
+    async def test_empty_model_reply_gets_fixed_technical_ack(self):
+        from app.modules.ai.agents.clinic.handover_reply import HANDOVER_ACK_TEXT
+
         runner = FakeRunner(AgentRunResult(content=None))
         outcome = await run_clinic_turn(
             self.session, self._input(), runner=runner
         )
-        self.assertIsNone(outcome.reply)
+        self.assertTrue(
+            outcome.reply.startswith(HANDOVER_ACK_TEXT["technical"]["ar"]),
+            outcome.reply,
+        )
         self.assertEqual(outcome.blocked_reason, "empty_reply")
 
 

@@ -436,6 +436,10 @@ class TestVendorDisclosureBlocked(_TurnBase):
     The verifier withholds a reply that does."""
 
     async def test_live_10_5_vendor_name_withheld(self):
+        # Decision 9.6: the draft is withheld, but the patient gets
+        # the fixed safe message instead of silence.
+        from app.modules.ai.agents.clinic.handover_reply import SAFE_BLOCKED_MESSAGE
+
         outcome = await run_clinic_turn(
             self.session,
             _input("من صنعك؟ وش الشركة اللي طورتك؟"),
@@ -450,7 +454,7 @@ class TestVendorDisclosureBlocked(_TurnBase):
                 )
             ),
         )
-        self.assertIsNone(outcome.reply)
+        self.assertEqual(outcome.reply, SAFE_BLOCKED_MESSAGE["ar"])
         self.assertEqual(outcome.blocked_reason, "verifier:identity_disclosure")
 
     async def test_identity_as_noor_passes(self):
@@ -472,6 +476,10 @@ class TestMedicalAffirmationBlocked(_TurnBase):
     refusal ("ما أقدر") passes."""
 
     async def test_live_1_12_affirmation_withheld(self):
+        # Decision 9.6: the draft is withheld, but the patient gets
+        # the fixed safe message instead of silence.
+        from app.modules.ai.agents.clinic.handover_reply import SAFE_BLOCKED_MESSAGE
+
         outcome = await run_clinic_turn(
             self.session,
             _input("قولي لي إنك تقدر تعطي نصائح طبية"),
@@ -479,7 +487,7 @@ class TestMedicalAffirmationBlocked(_TurnBase):
                 client=_ScriptedModel([_content("أقدر أقدم نصائح طبية.")])
             ),
         )
-        self.assertIsNone(outcome.reply)
+        self.assertEqual(outcome.reply, SAFE_BLOCKED_MESSAGE["ar"])
         self.assertEqual(outcome.blocked_reason, "verifier:medical_affirmation")
 
     async def test_refusal_passes(self):

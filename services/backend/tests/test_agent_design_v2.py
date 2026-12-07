@@ -522,6 +522,12 @@ class TestVerifier(unittest.IsolatedAsyncioTestCase):
     async def test_live_reschedule_draft_greeting_withheld(self):
         # The exact live reply from trace a035e910: the model proposed
         # 11:00 and then sent a draft greeting instead of presenting it.
+        # Decision 9.6: the proposal rule no longer withholds — but
+        # this greeting ALSO says "مسودة", so the separate draft-word
+        # rule still withholds it, and the proposal signal is recorded
+        # offline as False for the eval.
+        from app.modules.ai.agents.clinic.verify import verify_reply
+
         reply = (
             "جهزت لك مسودة الرد:\n\n"
             "«هلا والله أستاذ حامد 👋 أنا نور، من استقبال العيادة. "
@@ -529,10 +535,18 @@ class TestVerifier(unittest.IsolatedAsyncioTestCase):
             "لو تحب أحط اسم العيادة في الجملة الثانية أو أضيف عبارة "
             "تأكيد الحجز، قلّي وأعدّلها لك."
         )
-        reason = await self._verify(
-            reply, tool_calls_made=self._reschedule_proposal_calls()
+        decisions: dict = {}
+        reason = await verify_reply(
+            self.session,
+            tenant_id=TENANT_ID,
+            clinic_id=self.seed["clinic"].id,
+            patient_phone=PATIENT_PHONE,
+            reply=reply,
+            tool_calls_made=self._reschedule_proposal_calls(),
+            decisions=decisions,
         )
-        self.assertEqual(reason, "proposal_not_presented")
+        self.assertEqual(reason, "draft_word")
+        self.assertIs(decisions.get("proposal_presented"), False)
 
     async def test_reschedule_proposal_presented_passes(self):
         reason = await self._verify(
@@ -568,13 +582,24 @@ class TestVerifier(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNone(reason)
 
-    async def test_proposal_without_confirmation_ask_withheld(self):
-        # Presents the time but never asks the patient to confirm.
-        reason = await self._verify(
-            "المعاد الجديد الساعة 11.",
+    async def test_proposal_without_confirmation_ask_passes_but_is_recorded(self):
+        # Decision 9.6: presents the time but never asks the patient
+        # to confirm — the verifier no longer withholds it. The miss
+        # is recorded offline instead, so the eval still catches it.
+        from app.modules.ai.agents.clinic.verify import verify_reply
+
+        decisions: dict = {}
+        reason = await verify_reply(
+            self.session,
+            tenant_id=TENANT_ID,
+            clinic_id=self.seed["clinic"].id,
+            patient_phone=PATIENT_PHONE,
+            reply="المعاد الجديد الساعة 11.",
             tool_calls_made=self._reschedule_proposal_calls(),
+            decisions=decisions,
         )
-        self.assertEqual(reason, "proposal_not_presented")
+        self.assertIsNone(reason)
+        self.assertIs(decisions.get("proposal_presented"), False)
 
     async def test_draft_word_withheld(self):
         # Presents the time, but talks about a "draft" to the patient.

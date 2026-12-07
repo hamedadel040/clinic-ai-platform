@@ -44,11 +44,11 @@ _IMAGE_CLASSIFY_PROMPT = (
 SENSITIVE_IMAGE_KINDS = frozenset({ImageKind.PAYMENT_PROOF, ImageKind.COMPLAINT})
 
 # NOTE: there used to be fixed ack strings here (SENSITIVE_IMAGE_ACK /
-# CLINICAL_PHOTO_ACK). They are gone on purpose: standing rule — every
-# reply the patient sees is computed live by the model, so the image
-# gate asks the model to write the handover reply
-# (``handover_reply.generate_handover_reply``) and the verifier checks
-# it carries the required content. No canned line ever reaches a patient.
+# CLINICAL_PHOTO_ACK). They were removed in 2026-12-06 under the
+# no-fixed-templates rule — and restored in 2026-12-07 as the fixed,
+# pre-verified handover acks in ``handover_reply`` (decision 8.4, the
+# narrow approved exception for system safety messages): the image
+# gate's reply is the fixed ack for its kind, never model-generated.
 
 
 async def classify_image_kind(
