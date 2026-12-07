@@ -293,33 +293,80 @@ def is_confirmation(text: str | None) -> bool:
 def is_cancel_confirmation(text: str | None) -> bool:
     """True when the message confirms a draft that IS a cancellation.
 
-    "ألغي" / "إلغاء" confirms the cancellation — unless a negator
-    precedes it: "مش عايز ألغي" refuses the cancellation and must
-    never commit it. Used by the caller only for ``action == "cancel"``
-    drafts; ``is_confirmation`` covers the generic confirm words.
-    Pronoun-suffixed forms ("الغيه" / "الغيها" — "أيوه الغيه") count
-    too: they are the same verb, and without them a plain "أيوه
-    الغيه" would fall through to the generic confirm path and lose
-    its cancel specificity (see ``confirms_cancel``).
+    Only an EXPLICIT confirmation counts (Hamed's decision 2026-12-07:
+    the agent must ask before cancelling, and only "أيوه" / "تمام
+    الغي" / "أكد" — or the like — may commit it). A cancel verb plus a
+    confirm word ("أيوه الغيه"، "تمام الغي"، "أكد الإلغاء") confirms;
+    a bare imperative ("الغي" / "الغيه" alone) answers the agent's
+    "تبي ألغيه؟" directly, so it confirms too. A bare cancel REQUEST
+    ("الغي الحجز"، "إلغاء المعاد"، "عايز ألغي") does NOT confirm — it
+    restates the request (live bug: the request itself committed the
+    cancellation, so the patient never saw the question). A negator
+    before the verb ("مش عايز ألغي") refuses it and never commits.
+    Used by the caller only for ``action == "cancel"`` drafts;
+    ``is_confirmation`` covers the generic confirm words.
     """
     tokens = _tokens(text)
     if not tokens:
         return False
     cancel_at = _first_index(
-        tokens, frozenset({"الغي", "الغيه", "الغيها", "الغاء"})
+        tokens,
+        frozenset({"الغي", "الغيه", "الغيها", "الغاء", "الالغاء", "cancel"}),
     )
     if cancel_at is None:
         return False
     negator_at = _first_index(tokens, _NEGATOR_TOKENS)
     if negator_at is not None and negator_at < cancel_at:
         return False
+    # A bare imperative is the answer to the question. Anything longer
+    # must carry an explicit confirm word — a verb plus an object is
+    # the request restated, not a "yes".
+    if len(tokens) == 1:
+        return True
+    return _first_index(tokens, _CONFIRM_TOKENS) is not None
+
+
+def is_bare_cancel_request(text: str | None) -> bool:
+    """True when the message restates the cancellation request itself.
+
+    "الغي الحجز" / "إلغاء المعاد" / "عايز ألغي" while a cancellation
+    draft awaits: the patient never confirmed — they repeated the
+    request (often because they never saw the question: it was
+    withheld, or the reply never named the date/time). The caller
+    re-asks the confirmation question instead of committing.
+    NOT a request: an explicit confirmation ("أيوه الغيه" — a confirm
+    word is present), a refusal ("مش عايز ألغي" — negator before the
+    verb), or a message that also asks to book ("الغي الحجز واحجز لي
+    واحد جديد" — the booking verb sends it to the model).
+    """
+    tokens = _tokens(text)
+    if not tokens:
+        return False
+    cancel_at = _first_index(
+        tokens,
+        frozenset({"الغي", "الغيه", "الغيها", "الغاء", "الالغاء", "cancel"}),
+    )
+    if cancel_at is None:
+        return False
+    negator_at = _first_index(tokens, _NEGATOR_TOKENS)
+    if negator_at is not None and negator_at < cancel_at:
+        return False
+    if _first_index(tokens, _CONFIRM_TOKENS) is not None:
+        return False
+    from app.modules.ai.agents.clinic.tools._shared import _strip_clitic
+
+    # Glued prefixes ("واحجز") hide the booking verb — strip the
+    # clitic before matching, like is_new_booking_request does.
+    if any(_strip_clitic(token) in _REQUEST_VERB_TOKENS for token in tokens):
+        return False
     return True
 
 
 #: Cancel words (folded tokens): the verb itself, with and without a
-#: pronoun suffix — "الغي" / "الغيه" / "الغيها" / "الغاء" / "cancel".
+#: pronoun suffix — "الغي" / "الغيه" / "الغيها" / "الغاء" / "الالغاء"
+#: (the definite article folds in: "الإلغاء" → "الالغاء") / "cancel".
 _CANCEL_WORDS = frozenset(
-    ("الغي", "الغيه", "الغيها", "الغاء", "cancel")
+    ("الغي", "الغيه", "الغيها", "الغاء", "الالغاء", "cancel")
 )
 
 
@@ -331,11 +378,13 @@ def confirms_cancel(text: str | None) -> bool:
     the patient asked "احجز لي بكره الصبح" — a NEW booking request —
     and the generic confirm token "احجز" committed the pending
     cancellation, cancelling a booking the patient never agreed to
-    cancel). So: a cancel verb ("ألغي" / "أيوه الغيه" / "تمام الغي")
-    confirms it; a bare confirmation ("تمام" / "أيوه" — nothing but
-    confirm/ack words) confirms whatever the agent just asked, which
-    is the cancellation; anything else — a booking request, a
-    question, another action — does NOT.
+    cancel). So: an explicit confirmation ("أيوه الغيه" / "تمام الغي"
+    / a bare imperative "الغيه") confirms it; a bare confirmation
+    ("تمام" / "أيوه" — nothing but confirm/ack words) confirms
+    whatever the agent just asked, which is the cancellation; anything
+    else — a booking request, a question, another action, and a bare
+    restated request ("الغي الحجز" — Hamed's decision 2026-12-07: the
+    request itself is never a confirmation) — does NOT.
     """
     if is_cancel_confirmation(text):
         return True
@@ -747,6 +796,35 @@ def _local_label(
     return format_datetime_label(moment.astimezone(tz), language)
 
 
+def cancel_confirmation_question(
+    *, view: dict, timezone: str | None, language: str = "ar"
+) -> str:
+    """The cancel-confirmation question — deterministic, with date/time.
+
+    Hamed's decision 2026-12-07: before cancelling ANY appointment the
+    agent MUST ask for confirmation AND state the appointment's
+    date/time. The model does not reliably do either (live 4.6 reply
+    asked without the date/time; scenario 6's question was withheld
+    and the repeat "الغي الحجز" was then read as the confirmation).
+    So the question is generated from the verified appointment view —
+    service, doctor, date/time label — like ``confirmation_text``, and
+    the model reply is replaced with it. ``language`` is "ar" (default)
+    or "en"; anything else falls back to Arabic.
+    """
+    service = view.get("service_name") or "الخدمة"
+    doctor = view.get("doctor_name")
+    if language == "en":
+        label = _local_label(view.get("starts_at"), timezone, "en") or ""
+        who = f" with {doctor}" if doctor else ""
+        return (
+            f"Your {service} appointment{who} on {label} — are you sure "
+            "you want to cancel it? Please confirm and I will cancel it."
+        )
+    label = view.get("label") or _local_label(view.get("starts_at"), timezone) or ""
+    who = f" مع {doctor}" if doctor else ""
+    return f"معادك {service}{who} {label} — متأكد إنك عايز تلغيه؟ أكد لي وأنا أنفذه."
+
+
 def confirmation_text(
     *, action: str, view: dict, timezone: str | None, language: str = "ar"
 ) -> str:
@@ -769,6 +847,8 @@ def confirmation_text(
         who = f" with {doctor}" if doctor else ""
         if action == "cancel":
             text = f"Your appointment has been cancelled ✅ {service}{who}"
+            if label:
+                text += f", {label}"
         elif action == "reschedule":
             text = f"Your appointment has been moved ✅ {service}{who} — New time {label}"
         else:
@@ -781,7 +861,12 @@ def confirmation_text(
     label = view.get("label") or _local_label(view.get("starts_at"), timezone) or ""
     who = f" مع {doctor}" if doctor else ""
     if action == "cancel":
+        # The cancelled appointment's date/time, like book/reschedule
+        # (Hamed's decision 2026-12-07): the patient must hear WHICH
+        # appointment was cancelled, not just that one was.
         text = f"تم إلغاء معادك ✅ {service}{who}"
+        if label:
+            text += f"، {label}"
     elif action == "reschedule":
         text = f"تم تغيير معادك ✅ {service}{who} — المعاد الجديد {label}"
     else:

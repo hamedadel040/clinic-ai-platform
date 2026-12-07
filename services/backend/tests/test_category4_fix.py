@@ -142,8 +142,15 @@ class TestConfirmsCancel(unittest.TestCase):
         )
 
     def test_cancel_verb_confirms(self):
-        for text in ("ألغي", "أيوه الغيه", "تمام الغي", "إلغاء المعاد"):
+        for text in ("ألغي", "أيوه الغيه", "تمام الغي"):
             self.assertTrue(booking_flow.confirms_cancel(text), text)
+
+    def test_restated_cancel_request_does_not_confirm(self):
+        # Hamed's decision 2026-12-07: the request restated ("الغي
+        # الحجز" / "إلغاء المعاد") is never a confirmation — the
+        # patient never said "yes".
+        for text in ("الغي الحجز", "إلغاء المعاد", "عايز ألغي"):
+            self.assertFalse(booking_flow.confirms_cancel(text), text)
 
     def test_bare_ack_confirms_what_was_asked(self):
         # "تمام" / "أيوه" alone answer the agent's last question,

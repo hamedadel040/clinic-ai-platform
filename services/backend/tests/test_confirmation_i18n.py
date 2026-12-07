@@ -71,7 +71,7 @@ class TestConfirmationText(unittest.TestCase):
             booking_flow.confirmation_text(
                 action="cancel", view=VIEW, timezone="Asia/Riyadh"
             ),
-            "تم إلغاء معادك ✅ فينير الأسنان مع د. سارة أحمد.",
+            "تم إلغاء معادك ✅ فينير الأسنان مع د. سارة أحمد، الاحد 6 ديسمبر 2026، الساعة 6:00 م.",
         )
 
     def test_english_book_rebuilds_the_label(self):
@@ -98,7 +98,7 @@ class TestConfirmationText(unittest.TestCase):
             booking_flow.confirmation_text(
                 action="cancel", view=VIEW, timezone="Asia/Riyadh", language="en"
             ),
-            "Your appointment has been cancelled ✅ فينير الأسنان with د. سارة أحمد.",
+            "Your appointment has been cancelled ✅ فينير الأسنان with د. سارة أحمد, Sunday, 6 December 2026, 6:00 PM.",
         )
 
     def test_english_reschedule_has_no_price_line(self):
