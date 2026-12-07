@@ -106,6 +106,16 @@ BUDGET_OVER_30S = "over_30s"
 BUDGET_OVER_60S = "over_60s"
 BUDGET_UNKNOWN = "unknown"
 
+#: Grace for the technical handover ack beyond the turn deadline. A
+#: model call that fails slowly (a regen hung for 37 s on a dead
+#: gateway) burns the whole 45 s wall — and the ack is the patient's
+#: only lifeline after a model error. Without a grace the ack's own
+#: deadline check breaks immediately and the patient hears nothing.
+#: 10 s keeps the worst case at 55 s — under the 60 s absolute
+#: maximum above (the turn's own wait_for already spends 5 s past
+#: the 45 s wall, so a 15 s grace would reach exactly 60 s).
+TECHNICAL_ACK_GRACE_SECONDS = 10.0
+
 
 def latency_budget_status(total_latency_ms: int | None) -> str:
     """Budget verdict for one turn's end-to-end latency.
@@ -792,7 +802,10 @@ async def _run_clinic_turn_impl(
 
         Returns (reply, tool_calls, tokens_in, tokens_out, failure).
         On failure the caller still hands over — with no reply — rather
-        than sending a canned line.
+        than sending a canned line. The ack runs on the turn deadline
+        PLUS the grace: after a slow model failure the 45 s wall is
+        already spent, and without the grace the ack would break
+        immediately and the patient would hear nothing.
         """
         return await generate_handover_reply(
             session=session,
@@ -802,7 +815,7 @@ async def _run_clinic_turn_impl(
             kind="technical",
             user_message=user_message or "رسالة المريض",
             started=started,
-            deadline_seconds=deadline_seconds,
+            deadline_seconds=deadline_seconds + TECHNICAL_ACK_GRACE_SECONDS,
         )
 
     _t0 = time.monotonic()
@@ -1671,6 +1684,12 @@ async def _run_clinic_turn_impl(
     grounding = "skipped_no_facts"
     reply: str | None = result.content
     blocked_reason: str | None = None
+    if result.regen_failed:
+        # The regen call died (model error / timeout) and the returned
+        # draft is the un-regenerated round-1 draft. Record it so the
+        # trace shows why a grounding withhold below is a model
+        # failure owed an ack, not a pure grounding failure.
+        _trace_ctx["decisions"]["regen"] = "failed"
 
     if result.guardrail_decision != "allow":
         _trace_ctx["decisions"]["guardrail"] = (
@@ -1842,7 +1861,24 @@ async def _run_clinic_turn_impl(
     # P1-1: an empty reply is a technical failure — the patient gets a
     # model-written ack, not silence. Grounding/verifier failures keep
     # silence (a wrong price must never be "acknowledged" into being).
-    if reply is None and blocked_reason == "empty_reply":
+    # EXCEPTION: a draft withheld for grounding after the regen FAILED
+    # is a model failure, not a pure grounding failure — the draft was
+    # never given a chance to be regenerated, so the patient is owed
+    # the ack. The ack is a technical handover message ("there is a
+    # technical issue, the team will follow up") that never mentions
+    # any price, so it cannot validate the withheld number into being.
+    _needs_ack = reply is None and (
+        blocked_reason == "empty_reply"
+        or (
+            result.regen_failed
+            and blocked_reason is not None
+            and (
+                blocked_reason.startswith("grounding:")
+                or blocked_reason.startswith("verifier:")
+            )
+        )
+    )
+    if _needs_ack:
         _ack, _calls, _tin, _tout, _fail = await _technical_ack(
             turn.text or ""
         )

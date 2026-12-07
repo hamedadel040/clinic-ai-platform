@@ -222,6 +222,12 @@ class AgentRunResult:
     # the handover row — the caller only needs to KNOW, not re-record).
     # None when the model never escalated.
     handover_reason: str | None = None
+    # The one grounded regen failed (model error / timeout) — the
+    # returned draft is the round-1 draft, un-regenerated. The
+    # coordinator must know: a draft withheld for grounding after a
+    # failed regen is a model failure, not a pure grounding failure,
+    # and the patient is owed a handover ack, not silence.
+    regen_failed: bool = False
     # Per-stage timings (seconds, wall clock) — latency instrumentation:
     # ``model_calls`` is one entry per ``client.complete()`` call
     # (round, kind, seconds, attempts, retry_wait_s, tokens), ``tools``
@@ -523,6 +529,7 @@ class SimpleRunner:
         model_call_timings: list[dict] = []
         tool_call_timings: list[dict] = []
         regen_s = 0.0
+        regen_failed = False
         reask_s = 0.0
         prefetch_s = 0.0
         round_no = 0
@@ -957,18 +964,38 @@ class SimpleRunner:
                 messages.append(
                     {"role": "user", "content": correction_instruction(_lang, _dialect)}
                 )
-                regen = await self._complete(
-                    messages,
-                    None,
-                    _remaining_timeout(),
-                    kind="grounding_regen",
-                    round_no=round_no + 1,
-                    timings_list=model_call_timings,
-                )
-                regen_s = model_call_timings[-1]["seconds"]
-                tokens_in += int((regen.usage or {}).get("prompt_tokens") or 0)
-                tokens_out += int((regen.usage or {}).get("completion_tokens") or 0)
-                draft = regen.content or draft
+                # The regen gets the same per-call cap as the tool loop
+                # (P1-12): a slow call cannot eat the whole turn. A
+                # regen handed the full remaining budget hung for 37 s
+                # on a dead gateway and left no time for any reply.
+                # A regen failure must NOT lose the round-1 draft: the
+                # coordinator re-checks it anyway, and a draft withheld
+                # for grounding after a failed regen is a model failure
+                # the patient is owed an ack for — never silence.
+                try:
+                    regen = await self._complete(
+                        messages,
+                        None,
+                        min(_remaining_timeout(), PER_CALL_TIMEOUT_SECONDS),
+                        kind="grounding_regen",
+                        round_no=round_no + 1,
+                        timings_list=model_call_timings,
+                    )
+                except (DomainError, asyncio.TimeoutError, TimeoutError) as exc:
+                    logger.warning(
+                        "clinic.grounding_regen_failed error=%s", exc
+                    )
+                    regen_failed = True
+                    regen_s = model_call_timings[-1]["seconds"]
+                    # Keep the round-1 draft: the coordinator decides
+                    # its fate (grounding re-check, then a handover ack
+                    # when the regen failed). _complete already recorded
+                    # the failed call in model_call_timings.
+                else:
+                    regen_s = model_call_timings[-1]["seconds"]
+                    tokens_in += int((regen.usage or {}).get("prompt_tokens") or 0)
+                    tokens_out += int((regen.usage or {}).get("completion_tokens") or 0)
+                    draft = regen.content or draft
 
         self.last_model_calls = list(model_call_timings)
         return AgentRunResult(
@@ -980,6 +1007,7 @@ class SimpleRunner:
             tokens_out=tokens_out,
             run_id=run_id,
             handover_reason=handover_reason,
+            regen_failed=regen_failed,
             timings=_build_timings(),
             reasoning=self.last_reasoning,
             transcript=list(self.last_transcript),
