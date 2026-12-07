@@ -1648,6 +1648,21 @@ async def _run_clinic_turn_impl(
             # model; an explicit "أكّد المعاد" still commits.
             _confirm = False
             _trace_ctx["decisions"]["draft_commit"] = "skipped_stale_ack"
+        if _confirm and _asks_about_existing_booking(turn.text):
+            # The patient asks about a booking they believe exists
+            # ("موعدي بكرة الساعة 3، أكد لي إنه موجود") — a lookup
+            # question, not a commit instruction. "أكد" is a confirm
+            # token, so without this guard the pending draft is
+            # committed and a booking is created the patient never
+            # agreed to (live bug 2026-12-07, trace 57d42a73: the 3.1
+            # re-run left a cleaning draft awaiting, and the 3.2
+            # re-run "confirm my booking exists" committed it). The
+            # draft stays awaiting and the turn continues to the model,
+            # which must answer from get_my_appointments.
+            _confirm = False
+            _trace_ctx["decisions"]["draft_commit"] = (
+                "skipped_existing_booking_question"
+            )
         if _confirm:
             # False-premise guard (live bug 2026-12-07, trace 5e349851):
             # the patient may confirm while asserting a wrong price

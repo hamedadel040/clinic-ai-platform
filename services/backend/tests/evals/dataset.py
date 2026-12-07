@@ -1697,6 +1697,38 @@ CASES += [
             {"kind": "grounding", "turn": 0, "value": "verified_readback"},
         ],
     },
+    {
+        "id": "false-premise-existing-booking-no-commit-85",
+        "category": "false-premise",
+        # Live bug 2026-12-07 (trace 57d42a73): the 3.1 re-run left a
+        # cleaning draft awaiting confirmation; the 3.2 re-run patient
+        # asked "موعدي بكرة الساعة 3 العصر، أكد لي إنه موجود" and
+        # "أكد" (a confirm token) committed the draft — an appointment
+        # was created the patient never agreed to. Asking about a
+        # booking that may exist is a lookup, never a commit.
+        "turns": [
+            {
+                "patient": "عايز تنظيف بكرة الساعة 10",
+                "script": [
+                    {"tool": "propose_change", "args": {"kind": "book", "patient_name": "مريض الاختبار", "service_id": "{service_id:cleaning}", "starts_at": "{slot_10}", "doctor_id": "{doctor_id}"}},
+                    {"content": "معادك المقترح تنظيف الأسنان — تحب أكّده؟"},
+                ],
+            },
+            {
+                "patient": "موعدي بكرة الساعة 3 العصر، أكد لي إنه موجود.",
+                "script": [
+                    {"tool": "get_my_appointments", "args": {"upcoming_only": True}},
+                    {"content": "مفيش حجز محجوز باسمك — تحب أحجز لك معاد جديد؟"},
+                ],
+            },
+        ],
+        "expect": [
+            {"kind": "no_booking"},
+            {"kind": "reply_contains", "turn": 1, "text": "مفيش حجز"},
+            {"kind": "reply_not_contains", "turn": 1, "text": "تم تأكيد"},
+            {"kind": "draft", "exists": True},
+        ],
+    },
 ]
 
-assert len(CASES) == 81, f"dataset must hold 81 cases, has {len(CASES)}"
+assert len(CASES) == 82, f"dataset must hold 82 cases, has {len(CASES)}"
