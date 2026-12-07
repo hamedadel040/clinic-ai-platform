@@ -117,6 +117,64 @@ BUDGET_UNKNOWN = "unknown"
 TECHNICAL_ACK_GRACE_SECONDS = 10.0
 
 
+async def earliest_unanswered_inbound(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+) -> tuple[datetime, uuid.UUID] | None:
+    """The earliest inbound with no AI reply after it — one query.
+
+    The earliest inbound message (``direction=inbound``,
+    ``sender_type != "system"``, not deleted) whose ``created_at`` is
+    AFTER the latest outbound AI message in the same conversation; if
+    no outbound AI message exists yet, the earliest inbound overall.
+    The triggering message itself qualifies, so with no backlog this
+    is just the triggering message. Returns ``(created_at, id)`` or
+    ``None`` when the conversation has no inbound at all. The
+    subquery is NULL-safe via ``coalesce`` (no AI reply yet → the
+    epoch, so every inbound qualifies).
+    """
+    from datetime import datetime as _datetime
+
+    from sqlalchemy import func
+
+    from app.modules.conversations.models import Message
+
+    latest_ai_at = (
+        select(Message.created_at)
+        .where(
+            Message.tenant_id == tenant_id,
+            Message.conversation_id == conversation_id,
+            Message.direction == "outbound",
+            Message.sender_type == "ai",
+            Message.deleted.is_(False),
+        )
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    epoch = _datetime(1970, 1, 1, tzinfo=UTC)
+    row = (
+        await session.execute(
+            select(Message.id, Message.created_at)
+            .where(
+                Message.tenant_id == tenant_id,
+                Message.conversation_id == conversation_id,
+                Message.direction == "inbound",
+                Message.sender_type != "system",
+                Message.deleted.is_(False),
+                Message.created_at
+                > func.coalesce(latest_ai_at, epoch),
+            )
+            .order_by(Message.created_at.asc(), Message.id.asc())
+            .limit(1)
+        )
+    ).first()
+    if row is None:
+        return None
+    return row[1], row[0]
+
+
 def latency_budget_status(total_latency_ms: int | None) -> str:
     """Budget verdict for one turn's end-to-end latency.
 
@@ -139,6 +197,8 @@ def build_latency_breakdown(
     turn_started_at: datetime,
     reply_committed_at: datetime,
     timings: dict,
+    earliest_unanswered_at: datetime | None = None,
+    earliest_unanswered_message_id: uuid.UUID | None = None,
 ) -> tuple[dict, int | None, str]:
     """End-to-end latency breakdown for one turn (all milliseconds).
 
@@ -163,22 +223,45 @@ def build_latency_breakdown(
     send is a separate, usually sub-second, step — see the outbound
     message row for it). The breakdown answers "where did the agent
     pipeline lose the time", not "when did Meta deliver it".
+
+    Backlog honesty (live bug 2026-12-07): when messages queued while
+    the thread was blocked (e.g. ``waiting_human``), the turn is
+    triggered by the LATEST message — measuring from it hides the
+    wait the EARLIEST unanswered message already spent. So the
+    caller may pass ``earliest_unanswered_at`` (the oldest inbound
+    with no AI reply after it); the breakdown's t0 is then the
+    earliest unanswered message, not the triggering one:
+
+    * ``inbound_received_at`` — t0 (the earliest unanswered arrival).
+    * ``triggering_inbound_at`` — the triggering message's arrival.
+    * ``blocked_queue_wait_ms`` — triggering arrival minus t0: the
+      time the earliest message waited before the triggering message
+      even arrived (0 with no backlog).
+    * ``earliest_unanswered_message_id`` — which message t0 is, for
+      attribution. ``budget_status`` is derived from the corrected
+      total. With no earliest-unanswered timestamp t0 is
+      ``inbound_created_at`` (unchanged behaviour).
     """
+    t0 = earliest_unanswered_at or inbound_created_at
     queue_wait_ms = None
     total_latency_ms = None
-    if inbound_created_at is not None:
+    blocked_queue_wait_ms = None
+    if t0 is not None:
         queue_wait_ms = max(
             0,
-            round(
-                (turn_started_at - inbound_created_at).total_seconds() * 1000
-            ),
+            round((turn_started_at - t0).total_seconds() * 1000),
         )
         total_latency_ms = max(
             0,
-            round(
-                (reply_committed_at - inbound_created_at).total_seconds() * 1000
-            ),
+            round((reply_committed_at - t0).total_seconds() * 1000),
         )
+        if inbound_created_at is not None:
+            blocked_queue_wait_ms = max(
+                0,
+                round(
+                    (inbound_created_at - t0).total_seconds() * 1000
+                ),
+            )
     turn_total_ms = round(float(timings.get("total_s") or 0.0) * 1000)
     stages_ms = {
         key[:-2]: round(float(value) * 1000)
@@ -223,12 +306,19 @@ def build_latency_breakdown(
     ]
     budget_status = latency_budget_status(total_latency_ms)
     breakdown = {
-        "inbound_received_at": (
+        "inbound_received_at": (t0.isoformat() if t0 else None),
+        "triggering_inbound_at": (
             inbound_created_at.isoformat() if inbound_created_at else None
+        ),
+        "earliest_unanswered_message_id": (
+            str(earliest_unanswered_message_id)
+            if earliest_unanswered_message_id is not None
+            else None
         ),
         "turn_started_at": turn_started_at.isoformat(),
         "reply_committed_at": reply_committed_at.isoformat(),
         "queue_wait_ms": queue_wait_ms,
+        "blocked_queue_wait_ms": blocked_queue_wait_ms,
         "turn_total_ms": turn_total_ms,
         "total_latency_ms": total_latency_ms,
         "budget_status": budget_status,
@@ -295,6 +385,14 @@ class TurnInput:
     # no stored inbound (simulator / chat API) — the budget is then
     # "unknown".
     inbound_created_at: datetime | None = None
+    # The EARLIEST inbound in this conversation that still has no AI
+    # reply after it (see ``earliest_unanswered_inbound``): the true
+    # start of the patient's wait when messages queued while the
+    # thread was blocked. When None the latency t0 is
+    # ``inbound_created_at`` (unchanged behaviour). The webhook
+    # fan-out fills both fields; other callers leave them None.
+    earliest_unanswered_created_at: datetime | None = None
+    earliest_unanswered_message_id: uuid.UUID | None = None
     # --- raw message fields, passed straight to build_turn ---
     body: str | None = None
     content_type: str | None = None
@@ -607,23 +705,32 @@ async def _patient_line(session: AsyncSession, tenant_id: uuid.UUID, phone: str)
     No numerals on purpose (see _relative_day_label): "زار 3 مرات" would
     be an ungrounded numeral the moment the model repeats it.
     """
-    patient = (
-        await session.execute(
-            select(Patient).where(Patient.tenant_id == tenant_id, Patient.phone == phone)
+    # Speed (Bug 3, 2026-12-07): one round trip, not two — the patient
+    # row and the no-show flag come back in a single SELECT (the
+    # no-show check is an EXISTS subquery). context_load was 1,161 ms
+    # live: every sequential round trip on the turn's session costs
+    # ~100-200 ms against the hosted database, and this ran on every
+    # turn. Same three outcomes as before, same wording.
+    no_show_exists = (
+        select(1)
+        .where(
+            Appointment.tenant_id == tenant_id,
+            Appointment.patient_phone == phone,
+            Appointment.status == "no_show",
         )
-    ).scalar_one_or_none()
-    if patient is None:
+        .exists()
+    )
+    row = (
+        await session.execute(
+            select(Patient, no_show_exists).where(
+                Patient.tenant_id == tenant_id, Patient.phone == phone
+            )
+        )
+    ).first()
+    if row is None:
         return "دي أول مرة المريض ده يتواصل."
-    no_show = (
-        await session.execute(
-            select(Appointment).where(
-                Appointment.tenant_id == tenant_id,
-                Appointment.patient_phone == phone,
-                Appointment.status == "no_show",
-            ).limit(1)
-        )
-    ).scalar_one_or_none()
-    if no_show is not None:
+    patient, has_no_show = row[0], bool(row[1])
+    if has_no_show:
         return "مريض قديم — فاته معاد قبل كده."
     if (patient.visits or 0) > 0:
         return "مريض قديم — زار العيادة قبل كده."
@@ -645,6 +752,7 @@ def _context_lines(
     appointment_focus_line: str | None = None,
     booking_draft_line: str | None = None,
     reminders_on: bool | None = None,
+    queued_backlog_line: str | None = None,
 ) -> str | None:
     """The system-owned context block, or None when there is nothing to say.
 
@@ -670,6 +778,14 @@ def _context_lines(
         # empty turn (no patient text at all) must stay empty, or the
         # empty-turn short-circuit never fires.
         lines.append(patient_line)
+    if include_ambient and queued_backlog_line:
+        # Queued backlog (live bug 2026-12-07): the patient sent
+        # several messages while the thread was blocked, and the
+        # history now ends with unanswered user messages. The model
+        # must answer the LATEST message first — the earlier ones are
+        # context only — or it answers the backlog instead of the
+        # message that triggered this turn.
+        lines.append(queued_backlog_line)
     if shown_line:
         lines.append(shown_line)
     if include_ambient and pending_booking_line:
@@ -761,6 +877,8 @@ async def _run_clinic_turn_impl(
             turn_started_at=_turn_started_wall,
             reply_committed_at=datetime.now(UTC),
             timings=t,
+            earliest_unanswered_at=params.earliest_unanswered_created_at,
+            earliest_unanswered_message_id=params.earliest_unanswered_message_id,
         )
         kwargs["latency_breakdown"] = _breakdown
         kwargs["total_latency_ms"] = _total_ms
@@ -1275,6 +1393,24 @@ async def _run_clinic_turn_impl(
         None,
     )
 
+    # Queued backlog (live bug 2026-12-07): consecutive user-role items
+    # at the end of history — messages that arrived while the thread
+    # was blocked and were never answered. History excludes the
+    # triggering message, so ANY trailing user item is a queued one.
+    # Digit-free, like every other context line: a numeral here would
+    # be an ungrounded numeral the moment the model repeats it.
+    _trailing_unanswered = 0
+    for _item in reversed(history):
+        if _item.get("role") == "user":
+            _trailing_unanswered += 1
+        else:
+            break
+    _queued_backlog_line = (
+        "فيه رسائل من المريض فوق لسه متردش عليها — جاوب على آخر رسالة الأول، والرسائل اللي قبلها سياق بس."
+        if _trailing_unanswered >= 1
+        else None
+    )
+
     # Booking state machine (report §10 items 3–4): a draft awaiting
     # confirmation is decided HERE, in code — the model never commits.
     # A confirmation commits the draft and the patient gets a reply
@@ -1551,6 +1687,7 @@ async def _run_clinic_turn_impl(
         appointment_focus_line=focus_line,
         booking_draft_line=draft_line,
         reminders_on=reminders_enabled(clinic),
+        queued_backlog_line=_queued_backlog_line,
     )
     user_message = _message_text(turn, bool(image_urls_for_model))
     if not user_message and not context:

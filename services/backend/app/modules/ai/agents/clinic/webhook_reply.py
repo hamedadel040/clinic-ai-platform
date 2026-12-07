@@ -228,7 +228,11 @@ async def _run_turn(
     run). No interim message is sent while the turn runs — the patient
     simply waits for the real reply.
     """
-    from app.modules.ai.agents.clinic.turn import TurnInput, run_clinic_turn
+    from app.modules.ai.agents.clinic.turn import (
+        TurnInput,
+        earliest_unanswered_inbound,
+        run_clinic_turn,
+    )
 
     phone = str(message.customer_ref or "")
     agent_id = uuid.uuid5(uuid.NAMESPACE_DNS, f"clinic-agent:{tenant_id}")
@@ -239,6 +243,8 @@ async def _run_turn(
     # turn is answering (ingest stored it before fanning out).
     inbound_id = None
     inbound_created_at = None
+    earliest_unanswered_created_at = None
+    earliest_unanswered_message_id = None
     if message.channel_message_id:
         from app.modules.conversations.models import Message
 
@@ -257,6 +263,20 @@ async def _run_turn(
             # webhook's stored timestamp), so the trace can report the
             # end-to-end reply latency and the queue/drain wait.
             inbound_created_at = stored.created_at
+            # Backlog honesty (live bug 2026-12-07): when messages
+            # queued while the thread was blocked, the turn is
+            # triggered by the LATEST message — measuring from it hides
+            # the wait the earliest unanswered message already spent.
+            # The latency t0 is the earliest inbound with no AI reply
+            # after it (the triggering message itself qualifies, so
+            # with no backlog this is just the triggering message).
+            _earliest = await earliest_unanswered_inbound(
+                session, tenant_id, conversation.id
+            )
+            if _earliest is not None:
+                earliest_unanswered_created_at, earliest_unanswered_message_id = (
+                    _earliest
+                )
     return await run_clinic_turn(
         session,
         TurnInput(
@@ -265,6 +285,8 @@ async def _run_turn(
             patient_name=message.customer_name,
             inbound_message_id=inbound_id,
             inbound_created_at=inbound_created_at,
+            earliest_unanswered_created_at=earliest_unanswered_created_at,
+            earliest_unanswered_message_id=earliest_unanswered_message_id,
             body=message.body, content_type=message.content_type,
             channel=channel, clinic_timezone=clinic.timezone,
             structured_payload=_button_payload_from_raw(message),
