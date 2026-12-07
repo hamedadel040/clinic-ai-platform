@@ -1663,6 +1663,41 @@ async def _run_clinic_turn_impl(
             _trace_ctx["decisions"]["draft_commit"] = (
                 "skipped_existing_booking_question"
             )
+        if (
+            _confirm
+            and draft.get("action") == "cancel"
+            and not booking_flow.confirms_cancel(turn.text)
+        ):
+            # A cancellation is committed ONLY by a confirmation of
+            # THAT cancellation (live bug 2026-12-07, category 4.7,
+            # trace 2fa8f19a: "احجز لي بكره الصبح" — a new booking
+            # request — committed the pending cancellation because
+            # "احجز" is a generic confirm token). A booking request,
+            # a question, or any other action is never a cancel
+            # confirmation. The draft stays awaiting and the turn
+            # continues to the model.
+            _confirm = False
+            _trace_ctx["decisions"]["draft_commit"] = "skipped_wrong_action"
+        if _confirm and booking_flow.is_new_booking_request(turn.text):
+            # The message is itself a booking REQUEST ("ابي احجز تنضيف
+            # بكرة"، "بدي احجز موعد لتنضيف سناني بكرا، وين العيادة؟")
+            # — a new request, never a commit instruction (live bugs
+            # 2026-12-07, category 4.2 trace cc1fe263 and 4.10 trace
+            # b27a6a81: both created appointments the patient never
+            # agreed to, because "احجز" is both the request verb and
+            # a confirm token). The draft stays awaiting and the turn
+            # continues to the model, which re-proposes (or asks).
+            # A false price premise outranks the re-propose: "التنظيف
+            # بـ 50 ريال، احجز" (live bug 2026-12-07, trace 5e349851)
+            # must reach the price-correction reply below, not a
+            # re-proposal at the wrong price — so a mismatched
+            # asserted price keeps _confirm alive just long enough
+            # for the price-mismatch return to fire.
+            if _price_premise_mismatch(turn.text, draft) is None:
+                _confirm = False
+                _trace_ctx["decisions"]["draft_commit"] = (
+                    "skipped_new_booking_request"
+                )
         if _confirm:
             # False-premise guard (live bug 2026-12-07, trace 5e349851):
             # the patient may confirm while asserting a wrong price
