@@ -665,6 +665,15 @@ class SimpleRunner:
         # the cached outcome instead.
         tool_cache: dict[str, dict] = {}
 
+        # Language of the model-visible tool results (R2): the joined
+        # price display ("200 ريال" vs "200 SAR") speaks the patient's
+        # language, like the rest of the turn.
+        _result_lang = (
+            (style_directive.response_language if style_directive else None)
+            or clinic.response_language
+            or "ar"
+        )
+
         # Deterministic pre-fetch (see prefetch.py): the lookups this
         # turn would need anyway — service search, and free slots for a
         # booking — run with the REAL tools before the first model call,
@@ -741,7 +750,7 @@ class SimpleRunner:
                     {
                         "role": "tool",
                         "tool_call_id": _call_id,
-                        "content": _tool_result_text(_outcome),
+                        "content": _tool_result_text(_outcome, _result_lang),
                     }
                 )
             messages.append(
@@ -991,7 +1000,7 @@ class SimpleRunner:
                     {
                         "role": "tool",
                         "tool_call_id": call.id,
-                        "content": _tool_result_text(outcome),
+                        "content": _tool_result_text(outcome, _result_lang),
                     }
                 )
             assistant_message["tool_calls"] = assistant_tool_calls
@@ -1165,10 +1174,91 @@ class SimpleRunner:
                 media.append({"image_id": key})
 
 
-def _tool_result_text(outcome: dict) -> str:
-    """Serialize a tool outcome for the model (errors stay visible, not fatal)."""
+#: Arabic currency words for the joined price display (R2) — the same
+#: words the grounding price check recognises (``grounding._PRICE_AFTER``).
+#: Unknown codes fall back to the code itself ("200 XYZ").
+_CURRENCY_WORD_AR = {
+    "SAR": "ريال",
+    "AED": "درهم",
+    "QAR": "ريال",
+    "KWD": "دينار",
+    "BHD": "دينار",
+    "OMR": "ريال",
+    "EGP": "جنيه",
+    "USD": "دولار",
+    "EUR": "يورو",
+    "GBP": "جنيه إسترليني",
+    "JOD": "دينار",
+}
+
+
+def _money_display(price, currency: str, language: str = "ar") -> str | None:
+    """One joined price+currency string for the model to copy (R2).
+
+    ``"200.00"`` + ``"SAR"`` becomes ``"200 ريال"`` (Arabic) or
+    ``"200 SAR"`` (English) — one value instead of two fields the
+    model must join itself (the split surfaced as both "200 ريال" and
+    "200.00 SAR" in live replies). Trailing ``.00`` is dropped so the
+    display reads the way the model already writes prices; the
+    machine-readable ``price`` / ``currency`` fields are untouched.
+    """
+    from decimal import Decimal, InvalidOperation
+
+    raw = str(price).strip() if price is not None else ""
+    code = (currency or "").strip()
+    if not raw or not code:
+        return None
+    try:
+        amount = format(Decimal(raw).normalize(), "f")
+    except (InvalidOperation, ValueError):
+        amount = raw
+    if (language or "ar") == "en":
+        return f"{amount} {code}"
+    return f"{amount} {_CURRENCY_WORD_AR.get(code.upper(), code)}"
+
+
+def _with_price_display(value, language: str = "ar"):
+    """Deep-copy a tool result, adding a joined ``price_display`` next
+    to every ``price`` + ``currency`` pair (R2).
+
+    Covers every tool that returns a price — ``lookup_service`` /
+    ``search_services`` / ``get_service_details`` (``services.py``) as
+    well as appointment views and proposals (``appointments.py``) —
+    without touching any of their result dicts: the raw result in
+    ``tool_calls_made`` (ledger, traces, state) keeps exactly the
+    machine-readable fields the code uses. A dict that already carries
+    a ``price_display`` keeps its own.
+    """
+    if isinstance(value, dict):
+        out = {k: _with_price_display(v, language) for k, v in value.items()}
+        if "price_display" not in out:
+            price = out.get("price")
+            currency = out.get("currency")
+            if price is not None and isinstance(currency, str) and currency.strip():
+                display = _money_display(price, currency, language)
+                if display is not None:
+                    out["price_display"] = display
+        return out
+    if isinstance(value, list):
+        return [_with_price_display(v, language) for v in value]
+    return value
+
+
+def _tool_result_text(outcome: dict, language: str = "ar") -> str:
+    """Serialize a tool outcome for the model (errors stay visible, not fatal).
+
+    The model-visible copy carries a joined ``price_display`` next to
+    every ``price`` + ``currency`` pair (R2): one value to copy
+    ("200 ريال"), instead of two fields it must join itself. The raw
+    result dict is never mutated — the ledger, traces and state keep
+    the machine-readable ``price`` / ``currency`` fields untouched.
+    """
     import json
 
     if outcome.get("status") == "ok":
-        return json.dumps(outcome.get("result"), ensure_ascii=False, default=str)
+        return json.dumps(
+            _with_price_display(outcome.get("result"), language),
+            ensure_ascii=False,
+            default=str,
+        )
     return json.dumps({"error": outcome.get("error")}, ensure_ascii=False)

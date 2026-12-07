@@ -9,10 +9,21 @@ ISO dates are EXCLUDED on purpose: a raw ``2026-12-25`` would leave the
 model's "25 ديسمبر" ungrounded. Tools that carry dates (slot labels,
 appointment confirmations) return a ready-phrased label with Western
 digits instead — see ``_slot_label`` in ``tools/appointments.py``.
+
+One exception (R2, 2026-12-07): an ISO *datetime* still contributes
+its time of day as a 24h ``"HH:MM"`` fact, derived by structured
+parsing (``datetime.fromisoformat``) — never the raw string. Tool
+results carry every appointment time twice (ISO 24h ``starts_at``
+beside the Arabic 12h ``label``), and the model must echo the ISO
+value back into booking args, so it WILL quote the 24h hour; the
+label alone only grounded the 12h hour. The date parts of the ISO
+string stay excluded (a date-only string yields no fact at all), and
+metadata timestamps (``updated_at``, ...) yield nothing either.
 """
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
@@ -43,6 +54,36 @@ def _is_iso_date_prefix(s: str) -> bool:
         and s[7] == "-"
         and s[8:10].isdigit()
     )
+
+
+#: Appointment/slot time keys: their ISO values are machine data the
+#: model must echo back into booking args (``parse_starts_at`` is
+#: ISO-only), so the raw string is never a quotable fact — but the
+#: time of day it carries IS one (see ``_iso_time_fact``). Metadata
+#: timestamps (``updated_at``, ``created_at``, ...) are NOT here: their
+#: hour is not an appointment time and must never ground one (live bug
+#: 2026-12-06, trace d083f1f9 — a Saturday ``updated_at`` withheld a
+#: Monday appointment's cancel reply).
+_TIME_KEYS = frozenset({"starts_at", "ends_at", "new_starts_at"})
+
+
+def _iso_time_fact(s: str) -> str | None:
+    """24h ``"HH:MM"`` fact for an ISO datetime string, else None (R2).
+
+    Structured parse only (``datetime.fromisoformat``) — no regex.
+    A date-only string (``"2026-12-08"``) has no time part and yields
+    nothing: its day/month/year numerals keep grounding through the
+    ready-phrased label, never through the raw ISO string. An
+    unparseable string yields nothing too.
+    """
+    text = (s or "").strip()
+    if "T" not in text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return f"{parsed.hour:02d}:{parsed.minute:02d}"
 
 _IGNORE_KEY_SUFFIXES = ("_id", "_at", "_url", "_token", "_hash")
 _IGNORE_KEYS = frozenset(
@@ -109,9 +150,27 @@ def _is_id_or_date_string(s: str) -> bool:
 
 def _walk_scalars(value, out: list[str]) -> None:
     """Collect non-bool scalar leaves representing actual business facts.
-    Excludes UUIDs, ISO dates, URLs, and entity ID columns."""
+    Excludes UUIDs, ISO dates, URLs, and entity ID columns.
+
+    An ISO datetime under a time key (``starts_at`` / ``ends_at`` /
+    ``new_starts_at``) — or under any other non-ignored key — still
+    contributes its 24h time-of-day fact (R2); the raw ISO string
+    itself never becomes a fact, and neither do the date parts.
+    """
     if isinstance(value, dict):
         for key, child in value.items():
+            lk = str(key).lower()
+            if lk in _TIME_KEYS:
+                # Machine time the model echoes into booking args: the
+                # raw ISO string is never a fact, but its 24h
+                # time-of-day is (a model quoting "15:00" copies the
+                # field sitting next to the label; the label alone
+                # only grounded "3").
+                if isinstance(child, str):
+                    fact = _iso_time_fact(child)
+                    if fact is not None:
+                        out.append(fact)
+                continue
             if _should_ignore_key(str(key)):
                 continue
             _walk_scalars(child, out)
@@ -123,7 +182,11 @@ def _walk_scalars(value, out: list[str]) -> None:
     elif isinstance(value, (int, float, Decimal)):
         out.append(str(value))
     elif isinstance(value, str):
-        if not _is_id_or_date_string(value):
+        if _is_id_or_date_string(value):
+            fact = _iso_time_fact(value)
+            if fact is not None:
+                out.append(fact)
+        else:
             out.append(value)
 
 
@@ -137,7 +200,8 @@ def facts_from_tool_calls(
     Failed or denied tool calls contribute nothing — their error text must
     never become quotable "data". Money stays the exact Decimal string the
     tools serialized, which is what makes substring matching reliable
-    for prices.
+    for prices. An ISO datetime contributes its 24h time-of-day fact
+    (``"HH:MM"``) but never its raw string or its date parts (R2).
 
     Policy numbers are NOT pre-approved: a policy number is a fact only when
     a tool actually returned it (clinic info over the tenant's own policy)
