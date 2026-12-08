@@ -33,7 +33,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.core.config import get_settings, validate_auth_secret
 from app.core.errors import (
@@ -534,7 +534,22 @@ async def clinic_chat(
 
 class HandbackRequest(BaseModel):
     tenant_id: str | None = None
-    conversation_id: str = Field(min_length=1)
+    conversation_id: str | None = None
+    # Phone-based handback (nightly smoke eval reset): the eval script
+    # knows test phones, not conversation ids. Resolved through the
+    # same customer/conversation lookup the chat endpoint uses, so the
+    # thread the agent would answer on is the one reopened.
+    patient_phone: str | None = None
+    channel: str = "whatsapp"
+
+    @model_validator(mode="after")
+    def _require_exactly_one_target(self):
+        targets = [self.conversation_id, self.patient_phone]
+        if sum(t is not None for t in targets) != 1:
+            raise ValueError(
+                "pass exactly one of conversation_id or patient_phone"
+            )
+        return self
 
 
 @app.post("/agent/clinic/handback")
@@ -548,18 +563,58 @@ async def clinic_handback(
     Staff use this (or the inbox status change) after taking over: the
     conversation returns to "open" and any open handover rows are
     closed, so the agent answers the next patient message again.
+
+    The thread can be named by ``conversation_id`` or, for server
+    callers that only know the patient (the nightly smoke eval reset),
+    by ``patient_phone`` (+ ``channel``): the latest non-closed thread
+    for that patient is reopened. A phone with no thread is a no-op
+    success (``status: "none"``) so the reset is idempotent.
     """
     from sqlalchemy import select
 
     from app.modules.ai.handover import Handover
+    from app.modules.conversations.models import Conversation
     from app.modules.conversations.service import ConversationService
+    from app.modules.customers.service import CustomerService
 
     tenant_id = _agent_tenant_id(caller, body.tenant_id, x_tenant_id)
-    conversation_id = uuid.UUID(body.conversation_id)
     async with SessionLocal() as session:
-        conversation = await ConversationService.get(session, tenant_id, conversation_id)
-        if conversation is None:
-            raise HTTPException(status_code=404, detail="conversation not found")
+        if body.conversation_id is not None:
+            conversation_id = uuid.UUID(body.conversation_id)
+            conversation = await ConversationService.get(session, tenant_id, conversation_id)
+            if conversation is None:
+                raise HTTPException(status_code=404, detail="conversation not found")
+        else:
+            customer = await CustomerService.find_by_identity(
+                session, tenant_id, body.channel, body.patient_phone
+            )
+            if customer is None:
+                # No thread exists for this phone yet: nothing to reopen.
+                return {
+                    "conversation_id": None,
+                    "status": "none",
+                    "handovers_closed": 0,
+                }
+            conversation = (
+                await session.execute(
+                    select(Conversation)
+                    .where(
+                        Conversation.tenant_id == tenant_id,
+                        Conversation.customer_id == customer.id,
+                        Conversation.channel == body.channel,
+                        Conversation.status != "closed",
+                    )
+                    .order_by(Conversation.last_message_at.desc().nullslast())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if conversation is None:
+                return {
+                    "conversation_id": None,
+                    "status": "none",
+                    "handovers_closed": 0,
+                }
+            conversation_id = conversation.id
         if conversation.status == "waiting_human":
             await ConversationService.set_status(
                 session, tenant_id, conversation.id, "open"

@@ -28,6 +28,13 @@ Isolation notes (from ``services/backend/app/main.py``):
   own test phone — otherwise history would bleed across scenarios and
   a handover in one scenario would park the thread in
   ``waiting_human`` for the rest.
+* The handover scenario parks its own thread every night (and a
+  429/model-error handover can park any other scenario's thread), so
+  the run starts with a reset step: handback-by-phone for each test
+  phone reopens any parked thread before the scenarios run. Without
+  it the parked scenarios fail with `blocked: awaiting_human` and
+  the model is never called — 4/4 nightly runs failed exactly that
+  way (Dec 6–8) before the reset was added.
 * The booking scenario stops at the draft: the model calls
   ``get_free_slots`` then ``propose_change`` (kind=book), which only
   creates a draft. There is deliberately NO confirmation turn here —
@@ -179,6 +186,41 @@ def check_preconditions(client):
     return ["health ok", f"tools ok ({len(tools)} tools)"]
 
 
+def reset_test_phones(client):
+    """Reopen any parked eval conversations before the scenarios run.
+
+    The handover scenario parks its own thread every night, and a
+    429/model-error handover can park any other scenario's thread. The
+    chat endpoint stays quiet on a ``waiting_human`` thread (empty
+    reply, ``blocked: awaiting_human``, 0 tokens), so a parked thread
+    fails its scenario without the model ever being called. Handback
+    by phone reopens the thread and closes its open handovers.
+    Idempotent: a phone with no parked thread (or no thread at all)
+    reports ``handovers_closed=0`` and is fine.
+    """
+    lines = []
+    for i in range(1, len(SCENARIOS) + 1):
+        phone = f"{TEST_PHONE_BASE}{i}"
+        status, payload = client._request(
+            "POST",
+            "/agent/clinic/handback",
+            {
+                "tenant_id": DEV_TENANT_ID,
+                "patient_phone": phone,
+                "channel": "whatsapp",
+            },
+        )
+        if status != 200:
+            raise EvalError(
+                f"reset handback for {phone} -> HTTP {status}: {payload}"
+            )
+        lines.append(
+            f"{phone}: status={payload.get('status')} "
+            f"handovers_closed={payload.get('handovers_closed', 0)}"
+        )
+    return lines
+
+
 def next_working_day():
     """Next Sat–Thu day in Riyadh time (Friday is the clinic's day off)."""
     day = datetime.now(RIYADH).date() + timedelta(days=1)
@@ -312,6 +354,8 @@ def main():
         return 2
     for line in pre:
         print(f"  pre-check PASS: {line}")
+    for line in reset_test_phones(client):
+        print(f"  reset PASS: {line}")
 
     failures = 0
     for i, (name, desc, fn) in enumerate(SCENARIOS, start=1):

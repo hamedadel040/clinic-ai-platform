@@ -845,3 +845,108 @@ class TestHandbackEndpoint(unittest.TestCase):
             },
         )
         self.assertEqual(response.status_code, 503)
+
+    def test_handback_by_phone_reopens_waiting_human(self):
+        # Nightly smoke eval reset: the eval knows test phones, not
+        # conversation ids — handback by phone reopens the parked
+        # thread and closes its open handovers.
+        import asyncio
+
+        from sqlalchemy import select
+
+        from app.core.db import SessionLocal
+        from app.modules.ai.handover import Handover
+        from app.modules.conversations.models import Conversation
+        from app.modules.conversations.service import ConversationService
+        from app.modules.customers.service import CustomerService
+
+        async def _setup():
+            async with SessionLocal() as session:
+                customer = await CustomerService.get_or_create_by_identity(
+                    session,
+                    self.tenant_id,
+                    channel="whatsapp",
+                    external_id="+966500000078",
+                    name="مريض الهاتف",
+                )
+                conversation = await ConversationService.get_or_create(
+                    session, self.tenant_id, customer_id=customer.id, channel="whatsapp"
+                )
+                await ConversationService.set_status(
+                    session, self.tenant_id, conversation.id, "waiting_human"
+                )
+                session.add(
+                    Handover(
+                        tenant_id=self.tenant_id,
+                        conversation_id=conversation.id,
+                        reason="wants_human",
+                        status="open",
+                    )
+                )
+                await session.commit()
+                return str(conversation.id)
+
+        conversation_id = asyncio.run(_setup())
+        response = self.client.post(
+            "/agent/clinic/handback",
+            headers=self._svc,
+            json={
+                "tenant_id": str(self.tenant_id),
+                "patient_phone": "+966500000078",
+                "channel": "whatsapp",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["conversation_id"], conversation_id)
+        self.assertEqual(response.json()["status"], "open")
+        self.assertEqual(response.json()["handovers_closed"], 1)
+
+        async def _check():
+            async with SessionLocal() as session:
+                conv = (
+                    await session.execute(
+                        select(Conversation).where(
+                            Conversation.id == uuid.UUID(conversation_id)
+                        )
+                    )
+                ).scalar_one()
+                return conv.status
+
+        self.assertEqual(asyncio.run(_check()), "open")
+
+    def test_handback_by_phone_unknown_phone_is_noop(self):
+        # A phone with no thread yet: idempotent no-op, not a 404 —
+        # the eval reset must not fail the run when nothing is parked.
+        response = self.client.post(
+            "/agent/clinic/handback",
+            headers=self._svc,
+            json={
+                "tenant_id": str(self.tenant_id),
+                "patient_phone": "+966500000079",
+                "channel": "whatsapp",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.json()["conversation_id"])
+        self.assertEqual(response.json()["status"], "none")
+        self.assertEqual(response.json()["handovers_closed"], 0)
+
+    def test_handback_requires_exactly_one_target(self):
+        # Neither target -> 422.
+        response = self.client.post(
+            "/agent/clinic/handback",
+            headers=self._svc,
+            json={"tenant_id": str(self.tenant_id)},
+        )
+        self.assertEqual(response.status_code, 422)
+        # Both targets -> 422.
+        response = self.client.post(
+            "/agent/clinic/handback",
+            headers=self._svc,
+            json={
+                "tenant_id": str(self.tenant_id),
+                "conversation_id": str(uuid.uuid4()),
+                "patient_phone": "+966500000078",
+            },
+        )
+        self.assertEqual(response.status_code, 422)
