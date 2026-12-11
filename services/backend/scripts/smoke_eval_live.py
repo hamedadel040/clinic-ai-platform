@@ -39,6 +39,17 @@ Isolation notes (from ``services/backend/app/main.py``):
   ``get_free_slots`` then ``propose_change`` (kind=book), which only
   creates a draft. There is deliberately NO confirmation turn here —
   confirming would commit a real appointment on the dev clinic.
+* A scenario that fails ONLY because the model call itself errored
+  (``blocked: model_error`` — the provider failed after the
+  backend's own retries, so no tool was called and the reply is the
+  fixed technical ack) is retried ONCE, after the other scenarios
+  have run. Before the retry the phone's thread is reopened with a
+  handback (the failed turn parked it) and the run pauses 30 s so a
+  throttling provider can recover. A transient provider blip must
+  not fail the nightly run; if the retry fails too, the scenario
+  fails with both attempts in the log. Anything else (wrong price,
+  invented slot, grounding failure) fails immediately with no retry
+  — those are product regressions, not provider blips.
 * The turn runs on channel ``chat`` server-side, so no WhatsApp jobs
   are enqueued. The only side effects are inbox rows + a booking draft
   on the dev tenant.
@@ -52,6 +63,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
@@ -186,6 +198,30 @@ def check_preconditions(client):
     return ["health ok", f"tools ok ({len(tools)} tools)"]
 
 
+def _handback(client, phone):
+    """Reopen a parked eval conversation for one test phone.
+
+    A model_error turn hands the thread over (technical handover), so
+    a retry on the same phone would hit the parked thread and fail
+    without the model being called. Idempotent: a phone with no
+    parked thread reports ``handovers_closed=0`` and is fine.
+    """
+    status, payload = client._request(
+        "POST",
+        "/agent/clinic/handback",
+        {
+            "tenant_id": DEV_TENANT_ID,
+            "patient_phone": phone,
+            "channel": "whatsapp",
+        },
+    )
+    if status != 200:
+        raise EvalError(
+            f"reset handback for {phone} -> HTTP {status}: {payload}"
+        )
+    return payload
+
+
 def reset_test_phones(client):
     """Reopen any parked eval conversations before the scenarios run.
 
@@ -201,19 +237,7 @@ def reset_test_phones(client):
     lines = []
     for i in range(1, len(SCENARIOS) + 1):
         phone = f"{TEST_PHONE_BASE}{i}"
-        status, payload = client._request(
-            "POST",
-            "/agent/clinic/handback",
-            {
-                "tenant_id": DEV_TENANT_ID,
-                "patient_phone": phone,
-                "channel": "whatsapp",
-            },
-        )
-        if status != 200:
-            raise EvalError(
-                f"reset handback for {phone} -> HTTP {status}: {payload}"
-            )
+        payload = _handback(client, phone)
         lines.append(
             f"{phone}: status={payload.get('status')} "
             f"handovers_closed={payload.get('handovers_closed', 0)}"
@@ -326,6 +350,128 @@ SCENARIOS = [
 ]
 
 
+def _attempt(client, name, desc, fn, phone):
+    """One run of a scenario. Returns (problems, payload).
+
+    Raises EvalError for infra/auth problems (exit 2) — those abort
+    the whole run, same as before.
+    """
+    try:
+        problems, payload = fn(client, phone)
+    except EvalError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — one scenario must not kill the run
+        problems, payload = [f"request error: {exc}"], {}
+    return problems, payload
+
+
+def _is_transient_model_error(payload):
+    """True when the scenario failed only because the model call itself
+    errored (provider failure after the backend's retries). The reply
+    is then the fixed technical ack and no tool was called, so none of
+    the scenario's product assertions were actually tested.
+    """
+    return (payload or {}).get("blocked_reason") == "model_error"
+
+
+def _tokens(payload):
+    return (
+        f"tokens_in={payload.get('tokens_in')} "
+        f"tokens_out={payload.get('tokens_out')}"
+        if payload
+        else ""
+    )
+
+
+def _report(name, desc, problems, payload, suffix=""):
+    """Print one scenario's result line. Returns True when it passed."""
+    if problems:
+        print(f"FAIL {name} ({desc}): {'; '.join(problems)} {_tokens(payload)}{suffix}")
+        reply = (payload or {}).get("reply")
+        if reply:
+            print(f"     reply was: {reply!r}")
+        return False
+    print(f"PASS {name} ({desc}) {_tokens(payload)}{suffix}")
+    return True
+
+
+def run_eval(client):
+    """Pre-checks, reset, scenarios, and one retry for transient
+    model_error failures. Returns the process exit code."""
+    try:
+        pre = check_preconditions(client)
+    except EvalError as exc:
+        print(f"BLOCKED: {exc}", file=sys.stderr)
+        return 2
+    for line in pre:
+        print(f"  pre-check PASS: {line}")
+    try:
+        resets = reset_test_phones(client)
+    except EvalError as exc:
+        print(f"BLOCKED: {exc}", file=sys.stderr)
+        return 2
+    for line in resets:
+        print(f"  reset PASS: {line}")
+
+    failures = 0
+    deferred = []
+    for i, (name, desc, fn) in enumerate(SCENARIOS, start=1):
+        phone = f"{TEST_PHONE_BASE}{i}"
+        try:
+            problems, payload = _attempt(client, name, desc, fn, phone)
+        except EvalError as exc:
+            print(f"BLOCKED: {exc}", file=sys.stderr)
+            return 2
+        if problems and _is_transient_model_error(payload):
+            # Transient provider failure, not a product regression:
+            # park it and retry once after the other scenarios, when
+            # the provider has had a moment to recover.
+            deferred.append((name, desc, fn, phone, problems))
+            print(
+                f"RETRY-LATER {name} ({desc}): blocked model_error — "
+                "will retry once after the other scenarios"
+            )
+            continue
+        if not _report(name, desc, problems, payload):
+            failures += 1
+
+    for name, desc, fn, phone, first_problems in deferred:
+        # The failed turn handed the thread over; reopen it first or
+        # the retry hits the parked thread and fails uncalled. A short
+        # pause gives a throttling provider time to recover.
+        print(f"  retry pause: sleeping 30s before retrying {name} ...")
+        time.sleep(30)
+        try:
+            _handback(client, phone)
+            problems, payload = _attempt(client, name, desc, fn, phone)
+        except EvalError as exc:
+            print(f"BLOCKED: {exc}", file=sys.stderr)
+            return 2
+        if problems:
+            failures += 1
+            _report(
+                name,
+                desc,
+                problems,
+                payload,
+                suffix=(
+                    " (retry after model_error also failed; "
+                    f"first attempt: {'; '.join(first_problems)})"
+                ),
+            )
+        else:
+            _report(
+                name,
+                desc,
+                problems,
+                payload,
+                suffix=" (passed on retry after transient model_error)",
+            )
+
+    print(f"\n{len(SCENARIOS) - failures}/{len(SCENARIOS)} scenarios passed")
+    return 1 if failures else 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -347,43 +493,7 @@ def main():
         return 2
 
     client = Client(args.backend_url, token)
-    try:
-        pre = check_preconditions(client)
-    except EvalError as exc:
-        print(f"BLOCKED: {exc}", file=sys.stderr)
-        return 2
-    for line in pre:
-        print(f"  pre-check PASS: {line}")
-    for line in reset_test_phones(client):
-        print(f"  reset PASS: {line}")
-
-    failures = 0
-    for i, (name, desc, fn) in enumerate(SCENARIOS, start=1):
-        phone = f"{TEST_PHONE_BASE}{i}"
-        try:
-            problems, payload = fn(client, phone)
-        except EvalError as exc:
-            print(f"BLOCKED: {exc}", file=sys.stderr)
-            return 2
-        except Exception as exc:  # noqa: BLE001 — one scenario must not kill the run
-            problems, payload = [f"request error: {exc}"], {}
-        tokens = (
-            f"tokens_in={payload.get('tokens_in')} "
-            f"tokens_out={payload.get('tokens_out')}"
-            if payload
-            else ""
-        )
-        if problems:
-            failures += 1
-            print(f"FAIL {name} ({desc}): {'; '.join(problems)} {tokens}")
-            reply = (payload or {}).get("reply")
-            if reply:
-                print(f"     reply was: {reply!r}")
-        else:
-            print(f"PASS {name} ({desc}) {tokens}")
-
-    print(f"\n{len(SCENARIOS) - failures}/{len(SCENARIOS)} scenarios passed")
-    return 1 if failures else 0
+    return run_eval(client)
 
 
 if __name__ == "__main__":
