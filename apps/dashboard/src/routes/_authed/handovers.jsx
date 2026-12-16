@@ -115,7 +115,7 @@ function HandoversPage() {
             type="button"
             onClick={refresh}
             disabled={handoversQuery.isFetching}
-            className="inline-flex items-center gap-2 rounded-full border border-border bg-card px-4 py-2 text-[15px] text-foreground/80 disabled:opacity-50"
+            className="btn-secondary"
           >
             <RefreshCw className={`h-4 w-4 ${handoversQuery.isFetching ? "animate-spin" : ""}`} />
             {t("handovers.refresh")}
@@ -124,16 +124,16 @@ function HandoversPage() {
       />
 
       {handoversQuery.isPending ? (
-        <p className="flex items-center gap-2 text-[15px] text-muted-foreground">
+        <p className="flex items-center gap-2 text-[14px] text-muted-foreground">
           <Loader2 className="h-4 w-4 animate-spin" /> {t("handovers.loading")}
         </p>
       ) : handoversQuery.isError ? (
         <p className="text-[15px] text-red-600 dark:text-red-400">{t("handovers.load_error")}</p>
       ) : handovers.length === 0 ? (
-        <p className="text-[15px] text-muted-foreground">{t("handovers.empty")}</p>
+        <p className="text-[14px] text-muted-foreground">{t("handovers.empty")}</p>
       ) : (
         <>
-          <p className="mb-3 text-[15px] text-muted-foreground">
+          <p className="mb-3 text-[14px] text-muted-foreground">
             {t("handovers.summary", { total: handovers.length, overdue: overdueCount })}
             {` · ${t("handovers.sla", { n: slaMinutes })}`}
           </p>
@@ -158,7 +158,7 @@ function HandoversPage() {
           </div>
 
           {filtered.length === 0 ? (
-            <p className="text-[15px] text-muted-foreground">{t("handovers.empty_overdue")}</p>
+            <p className="text-[14px] text-muted-foreground">{t("handovers.empty_overdue")}</p>
           ) : (
             <div className="grid gap-4 lg:grid-cols-[340px_1fr]">
               <div className="space-y-2">
@@ -240,7 +240,7 @@ function HandoverDetail({ handover, conv, slaMinutes, tz }) {
   const name = conv?.patient_name || conv?.patient_phone || "—";
   return (
     <div className="space-y-4">
-      <div className="rounded-2xl border border-border bg-card p-4">
+      <div className="surface p-5 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-[17px] font-semibold">{name}</h2>
           {handover.overdue ? (
@@ -310,7 +310,7 @@ function HandoverDetail({ handover, conv, slaMinutes, tz }) {
           <Link
             to="/inbox"
             search={{ conversation: handover.conversation_id }}
-            className="inline-flex items-center gap-2 rounded-full bg-brand px-4 py-2 text-[15px] text-primary-foreground"
+            className="btn-primary"
           >
             {t("handovers.open_inbox")}
           </Link>

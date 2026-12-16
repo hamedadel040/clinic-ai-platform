@@ -25,7 +25,7 @@ export default function ListEditor({ items = [], onChange, fields, addLabel, emp
 
   return (
     <div className="space-y-2">
-      {rows.length === 0 && <div className="rounded-xl bg-muted/60 px-3 py-4 text-center text-[13px] text-muted-foreground">{emptyLabel || t("common.empty_list")}</div>}
+      {rows.length === 0 && <div className="empty-state !py-6 text-[13px] text-muted-foreground">{emptyLabel || t("common.empty_list")}</div>}
       {rows.map((row, index) => (
         <div key={row.id || index} className="flex flex-wrap items-center gap-2">
           {fields.map((field) => (

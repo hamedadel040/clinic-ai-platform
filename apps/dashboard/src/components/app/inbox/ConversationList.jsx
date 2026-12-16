@@ -16,32 +16,32 @@ export default function ConversationList({ conversations, activeId, onSelect, qu
   const { t } = useLang();
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-[var(--wa-bg-panel)]">
-      <div className="flex items-center gap-1.5 border-b border-[var(--wa-divider)] px-2 py-1.5">
+      <div className="flex items-center gap-2 px-3 pb-2 pt-3">
         <div className="relative flex-1">
-          <Search className="absolute start-2 top-[7px] h-3.5 w-3.5 text-[var(--wa-text-icon)]" />
+          <Search className="absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--wa-text-icon)]" />
           <input
             value={query}
             onChange={(e) => onQuery(e.target.value)}
             placeholder={t("inbox.search_placeholder")}
-            className="w-full rounded-full border border-transparent bg-[var(--wa-bg-input)] py-1 pe-2 ps-7 text-[13px] text-[var(--wa-text)] outline-none placeholder:text-[var(--wa-text-faint)] focus:border-[var(--wa-green)]/40"
+            className="h-10 w-full rounded-full border border-transparent bg-[var(--wa-bg-input)] pe-3 ps-9 text-[13.5px] text-[var(--wa-text)] outline-none transition-all placeholder:text-[var(--wa-text-faint)] focus:border-[var(--wa-green)]/50 focus:bg-[var(--wa-bg-panel)]"
           />
         </div>
         <button
           onClick={onCollapse}
           title={t("inbox.collapse_list")}
-          className="hidden h-7 w-7 shrink-0 place-items-center rounded-lg text-[var(--wa-text-icon)] hover:bg-[var(--wa-bg-hover)] lg:grid"
+          className="hidden h-9 w-9 shrink-0 place-items-center rounded-full text-[var(--wa-text-icon)] transition-colors hover:bg-[var(--wa-bg-hover)] lg:grid"
         >
           <PanelLeftClose className="h-4 w-4" />
         </button>
       </div>
 
-      <div className="flex flex-wrap gap-1 border-b border-[var(--wa-divider)] px-2 py-1.5">
+      <div className="flex flex-wrap gap-1.5 border-b border-[var(--wa-divider)] px-3 pb-3">
         {FILTERS.map((f) => (
           <button
             key={f.id}
             onClick={() => onFilter(f.id)}
             data-pill={filter === f.id ? "active" : "idle"}
-            className="rounded-full px-3 py-1 text-[13px] transition-colors"
+            className="h-7 rounded-full px-3 text-[12.5px] font-medium transition-colors"
           >
             {f.key ? t(f.key) : f.label}
           </button>
@@ -50,8 +50,11 @@ export default function ConversationList({ conversations, activeId, onSelect, qu
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         {conversations.length === 0 && (
-          <div className="flex h-full items-center justify-center px-4 py-16 text-center text-[13px] text-[var(--wa-text-secondary)]">
-            {t("inbox.no_matches")}
+          <div className="flex h-full flex-col items-center justify-center gap-2 px-6 py-16 text-center">
+            <span className="grid h-12 w-12 place-items-center rounded-full bg-[var(--wa-bg-chip)] text-[var(--wa-text-icon)]">
+              <Search className="h-5 w-5" />
+            </span>
+            <span className="text-[13.5px] text-[var(--wa-text-secondary)]">{t("inbox.no_matches")}</span>
           </div>
         )}
         {conversations.map((c) => {
@@ -60,23 +63,23 @@ export default function ConversationList({ conversations, activeId, onSelect, qu
             <button
               key={c.id}
               onClick={() => onSelect(c.id)}
-              className={`flex w-full items-center gap-2.5 border-b border-[var(--wa-divider)] px-3 py-2 text-start transition-colors ${
+              className={`relative flex w-full items-center gap-3 px-3.5 py-3 text-start transition-colors ${
                 activeId === c.id ? "bg-[var(--wa-bg-active)]" : "hover:bg-[var(--wa-bg-hover)]"
               }`}
             >
-              <span className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-[var(--wa-avatar-bg)] text-[15px] font-medium text-[var(--wa-avatar-fg)]">
+              <span className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[var(--wa-avatar-bg)] text-[15px] font-semibold text-[var(--wa-avatar-fg)]">
                 {name.trim().slice(0, 1)}
               </span>
               <span className="min-w-0 flex-1">
                 <span className="flex items-center justify-between gap-2">
-                  <span className="truncate text-[14px] font-medium text-[var(--wa-text)]">{name}</span>
+                  <span className="truncate text-[14.5px] font-semibold text-[var(--wa-text)]">{name}</span>
                   {c.bot_paused && (
-                    <span className="shrink-0 rounded-full bg-gold-soft px-1.5 py-0.5 text-[12px] text-gold-ink">
+                    <span className="shrink-0 rounded-full bg-gold-soft px-2 py-0.5 text-[11px] font-medium text-gold-ink">
                       {t("inbox.paused_badge")}
                     </span>
                   )}
                 </span>
-                <span className="block truncate text-[13px] text-[var(--wa-text-secondary)]">
+                <span className="mt-0.5 block truncate text-[13px] text-[var(--wa-text-secondary)]">
                   {c.last_preview || "—"}
                 </span>
                 <span className="block font-mono text-[12px] text-[var(--wa-text-faint)]">{c.channel}</span>

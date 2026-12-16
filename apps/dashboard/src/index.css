@@ -4,50 +4,57 @@
 
 @layer base {
   :root {
-    /* GitHub Primer neutrals (light, verified) + teal brand accent (kept
-       as the product's one accent colour, used sparingly). */
-    --background: 0 0% 100%;
-    --foreground: 210 12% 15%;
+    /* Design system (2026-12-16 redesign): soft green-grey canvas, white
+       surfaces, deep emerald brand, light sidebar. One accent,
+       used sparingly; depth comes from layered soft shadows. */
+    --background: 160 18% 96.5%;
+    --foreground: 176 32% 11%;
     --card: 0 0% 100%;
-    --card-foreground: 210 12% 15%;
+    --card-foreground: 176 32% 11%;
     --popover: 0 0% 100%;
-    --popover-foreground: 210 12% 15%;
-    --primary: 172 55% 21%;
-    --primary-foreground: 40 40% 98%;
-    --secondary: 210 17% 97%;
-    --secondary-foreground: 210 12% 15%;
-    --muted: 210 17% 97%;
-    --muted-foreground: 211 11% 39%;
-    --accent: 210 16% 95%;
-    --accent-foreground: 210 12% 15%;
+    --popover-foreground: 176 32% 11%;
+    --primary: 168 72% 20%;
+    --primary-foreground: 150 40% 97%;
+    --secondary: 160 16% 93%;
+    --secondary-foreground: 176 32% 14%;
+    --muted: 160 16% 93.5%;
+    --muted-foreground: 175 13% 40%;
+    --accent: 158 30% 92%;
+    --accent-foreground: 176 32% 13%;
     --destructive: 357 70% 47%;
     --destructive-foreground: 0 0% 98%;
-    --border: 212 18% 85%;
-    --input: 212 18% 85%;
-    --ring: 172 55% 30%;
-    --chart-1: 172 55% 30%;
-    --chart-2: 36 62% 52%;
-    --chart-3: 197 40% 40%;
-    --chart-4: 160 35% 55%;
-    --chart-5: 12 70% 60%;
-    --radius: 1rem;
+    --border: 162 16% 87%;
+    --input: 162 16% 84%;
+    --ring: 168 60% 32%;
+    --chart-1: 168 72% 24%;
+    --chart-2: 38 72% 48%;
+    --chart-3: 196 55% 42%;
+    --chart-4: 152 45% 45%;
+    --chart-5: 12 68% 56%;
+    --radius: 0.875rem;
     --font-heading: "Alexandria", ui-sans-serif, system-ui, sans-serif;
     --font-body: "IBM Plex Sans Arabic", ui-sans-serif, system-ui, sans-serif;
     --font-display: "Alexandria", ui-sans-serif, system-ui, sans-serif;
     --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
-    --brand: 172 55% 21%;
-    --brand-soft: 168 28% 94%;
-    --gold-soft: 40 70% 94%;
-    --gold-ink: 30 60% 32%;
-    --sidebar-background: 210 17% 97%;
-    --sidebar-foreground: 210 12% 15%;
-    --sidebar-primary: 172 55% 21%;
-    --sidebar-primary-foreground: 40 40% 98%;
-    --sidebar-accent: 214 13% 92%;
-    --sidebar-accent-foreground: 210 12% 15%;
-    --sidebar-active: 214 13% 92%;
-    --sidebar-border: 212 18% 85%;
-    --sidebar-ring: 172 55% 30%;
+    --brand: 168 72% 20%;
+    --brand-soft: 156 42% 91%;
+    --gold-soft: 42 72% 92%;
+    --gold-ink: 32 62% 30%;
+    /* Light sidebar is the default (Hamed picked light 2026-12-16);
+       dark mode keeps the deep-green sidebar via the .dark block. */
+    --sidebar-background: 0 0% 100%;
+    --sidebar-foreground: 176 32% 14%;
+    --sidebar-primary: 168 72% 20%;
+    --sidebar-primary-foreground: 150 40% 97%;
+    --sidebar-accent: 158 30% 92%;
+    --sidebar-accent-foreground: 176 32% 13%;
+    --sidebar-active: 156 42% 91%;
+    --sidebar-border: 162 16% 87%;
+    --sidebar-ring: 168 60% 32%;
+    --sidebar-strong: 176 32% 11%;
+    --sidebar-card: 160 16% 95%;
+    --sidebar-card-hover: 158 30% 92%;
+    --sidebar-card-border: 162 16% 87%;
     /* WhatsApp's own palette (WhatsApp Web values, from the inbox source
        Hamed sent: frontend/src/components/inbox/whatsapp/whatsapp-theme.css).
        Only the colours are taken — the dashboard keeps its Arabic type.
@@ -90,45 +97,48 @@
   }
 
   .dark {
-    /* Primer dark neutrals: near-black #0D1117 page, #151B23 surfaces,
-       #212830 raised, #3D444D borders — never pure black. */
-    --background: 216 28% 7%;
-    --foreground: 212 55% 97%;
-    --card: 216 25% 11%;
-    --card-foreground: 212 55% 97%;
-    --popover: 216 25% 11%;
-    --popover-foreground: 212 55% 97%;
-    --primary: 168 45% 60%;
-    --primary-foreground: 197 34% 10%;
-    --secondary: 216 22% 15%;
-    --secondary-foreground: 212 55% 97%;
-    --muted: 216 25% 11%;
-    --muted-foreground: 210 7% 60%;
-    --accent: 216 22% 15%;
-    --accent-foreground: 212 55% 97%;
+    /* Dark: deep green-charcoal, never pure black; same emerald accent. */
+    --background: 176 34% 5.5%;
+    --foreground: 152 28% 94%;
+    --card: 176 28% 8.5%;
+    --card-foreground: 152 28% 94%;
+    --popover: 176 26% 10%;
+    --popover-foreground: 152 28% 94%;
+    --primary: 154 52% 62%;
+    --primary-foreground: 176 40% 8%;
+    --secondary: 176 22% 13%;
+    --secondary-foreground: 152 28% 94%;
+    --muted: 176 24% 11%;
+    --muted-foreground: 160 14% 64%;
+    --accent: 176 22% 14%;
+    --accent-foreground: 152 28% 94%;
     --destructive: 2 90% 66%;
     --destructive-foreground: 0 0% 98%;
-    --border: 210 10% 27%;
-    --input: 210 10% 27%;
-    --ring: 168 45% 55%;
-    --chart-1: 168 45% 60%;
-    --chart-2: 36 65% 60%;
-    --chart-3: 197 45% 60%;
-    --chart-4: 160 40% 55%;
-    --chart-5: 12 70% 65%;
-    --brand: 168 45% 60%;
-    --brand-soft: 168 35% 16%;
-    --gold-soft: 40 55% 16%;
-    --gold-ink: 42 85% 70%;
-    --sidebar-background: 216 28% 7%;
-    --sidebar-foreground: 212 55% 97%;
-    --sidebar-primary: 168 45% 60%;
-    --sidebar-primary-foreground: 197 34% 10%;
-    --sidebar-accent: 216 22% 15%;
-    --sidebar-accent-foreground: 212 55% 97%;
-    --sidebar-active: 216 22% 15%;
-    --sidebar-border: 210 10% 27%;
-    --sidebar-ring: 168 45% 55%;
+    --border: 174 20% 16%;
+    --input: 174 20% 20%;
+    --ring: 154 52% 55%;
+    --chart-1: 154 52% 62%;
+    --chart-2: 40 78% 62%;
+    --chart-3: 196 60% 62%;
+    --chart-4: 152 45% 55%;
+    --chart-5: 12 72% 66%;
+    --brand: 154 52% 62%;
+    --brand-soft: 168 40% 15%;
+    --gold-soft: 40 45% 15%;
+    --gold-ink: 42 85% 72%;
+    --sidebar-background: 178 42% 4.5%;
+    --sidebar-foreground: 152 28% 92%;
+    --sidebar-primary: 154 52% 68%;
+    --sidebar-primary-foreground: 176 40% 8%;
+    --sidebar-accent: 176 28% 11%;
+    --sidebar-accent-foreground: 0 0% 100%;
+    --sidebar-active: 170 38% 15%;
+    --sidebar-border: 174 22% 12%;
+    --sidebar-ring: 154 52% 68%;
+    --sidebar-strong: 0 0% 100%;
+    --sidebar-card: 0 0% 100% / 0.06;
+    --sidebar-card-hover: 0 0% 100% / 0.1;
+    --sidebar-card-border: 0 0% 100% / 0.1;
     /* WhatsApp dark palette (same source as the light values above). */
     --wa-bg-chat: #0b141a;
     --wa-bg-panel: #111b21;
@@ -181,8 +191,8 @@
   body {
     @apply bg-background text-foreground font-body antialiased;
     /* Arabic-first type: 16px / 1.7 body (dense surfaces), 14px Latin. */
-    font-size: 16px;
-    line-height: 1.7;
+    font-size: 15px;
+    line-height: 1.65;
     letter-spacing: 0;
     font-variant-numeric: tabular-nums;
   }
@@ -205,7 +215,7 @@
   }
 
   ::selection {
-    background: hsl(172 55% 21% / 0.14);
+    background: hsl(168 72% 20% / 0.16);
   }
 }
 
@@ -222,11 +232,11 @@
   }
 
   .shadow-soft {
-    box-shadow: 0 1px 2px hsl(197 30% 20% / 0.04), 0 18px 48px -20px hsl(197 30% 20% / 0.18);
+    box-shadow: 0 1px 2px hsl(174 45% 12% / 0.05), 0 24px 48px -24px hsl(174 45% 12% / 0.22);
   }
 
   .shadow-lift {
-    box-shadow: 0 1px 1px hsl(197 30% 20% / 0.03), 0 8px 24px -10px hsl(197 30% 20% / 0.14);
+    box-shadow: 0 1px 2px hsl(174 45% 12% / 0.05), 0 12px 28px -14px hsl(174 45% 12% / 0.18);
   }
 
   .dark .shadow-soft {
@@ -294,3 +304,95 @@
 .wa-scope [data-pill="active"] { background-color: var(--wa-pill-active); border-color: var(--wa-pill-active-rule); color: var(--wa-green-text); }
 .wa-scope [data-pill="idle"] { background-color: var(--wa-pill-bg); border-color: var(--wa-pill-rule); color: var(--wa-pill-text); }
 .wa-scope [data-pill="idle"]:hover { background-color: var(--wa-bg-hover); }
+
+@layer components {
+  /* The one card surface for the whole dashboard. */
+  .surface {
+    @apply rounded-[20px] border border-border bg-card;
+    box-shadow: 0 1px 2px hsl(174 45% 12% / 0.04), 0 16px 36px -24px hsl(174 45% 12% / 0.16);
+  }
+  .dark .surface {
+    box-shadow: 0 1px 2px hsl(0 0% 0% / 0.35), 0 16px 36px -24px hsl(0 0% 0% / 0.65);
+  }
+  .btn-primary {
+    @apply inline-flex h-10 items-center justify-center gap-2 rounded-xl bg-brand px-4 text-[14px] font-medium text-primary-foreground transition-all hover:brightness-110 active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50;
+    box-shadow: 0 8px 20px -10px hsl(168 72% 20% / 0.55);
+  }
+  .dark .btn-primary { box-shadow: none; }
+  .btn-secondary {
+    @apply inline-flex h-10 items-center justify-center gap-2 rounded-xl border border-border bg-card px-4 text-[14px] font-medium text-foreground/80 transition-all hover:border-brand/35 hover:text-foreground active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50;
+  }
+  .chip {
+    @apply inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[12px] font-medium leading-5;
+  }
+  .icon-tile {
+    @apply grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-brand-soft text-brand;
+  }
+  /* Deep-green sidebar surface (both themes; darker in dark mode).
+     Light variant (Hamed's dark-vs-light choice, 2026-12-16): opt-in via
+     data-sidebar="light" on <html>; the dark sidebar stays the default
+     until he picks. Light applies in light mode only — dark mode keeps
+     the deep-green sidebar either way. */
+  .sidebar-surface {
+    background: linear-gradient(180deg, hsl(0 0% 100%) 0%, hsl(160 18% 97%) 100%);
+  }
+  .dark .sidebar-surface {
+    background: linear-gradient(180deg, hsl(178 42% 6%) 0%, hsl(178 46% 4%) 100%);
+  }
+  :root[data-sidebar="light"]:not(.dark) {
+    --sidebar-background: 0 0% 100%;
+    --sidebar-foreground: 176 32% 14%;
+    --sidebar-primary: 168 72% 20%;
+    --sidebar-primary-foreground: 150 40% 97%;
+    --sidebar-accent: 158 30% 92%;
+    --sidebar-accent-foreground: 176 32% 13%;
+    --sidebar-active: 156 42% 91%;
+    --sidebar-border: 162 16% 87%;
+    --sidebar-ring: 168 60% 32%;
+    --sidebar-strong: 176 32% 11%;
+    --sidebar-card: 160 16% 95%;
+    --sidebar-card-hover: 158 30% 92%;
+    --sidebar-card-border: 162 16% 87%;
+  }
+  :root[data-sidebar="light"]:not(.dark) .sidebar-surface {
+    background: linear-gradient(180deg, hsl(0 0% 100%) 0%, hsl(160 18% 97%) 100%);
+  }
+  .sidebar-strong { color: hsl(var(--sidebar-strong)); }
+  .sidebar-card {
+    border: 1px solid hsl(var(--sidebar-card-border));
+    background: hsl(var(--sidebar-card));
+  }
+  .sidebar-card-hover:hover { background: hsl(var(--sidebar-card-hover)); }
+  .sidebar-hover-strong:hover { color: hsl(var(--sidebar-strong)); }
+  .skeleton {
+    @apply relative overflow-hidden rounded-xl bg-muted;
+  }
+  .skeleton::after {
+    content: "";
+    position: absolute; inset: 0;
+    background: linear-gradient(90deg, transparent, hsl(0 0% 100% / 0.45), transparent);
+    animation: shimmer 1.6s infinite;
+  }
+  .dark .skeleton::after { background: linear-gradient(90deg, transparent, hsl(0 0% 100% / 0.07), transparent); }
+  .empty-state {
+    @apply flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-border bg-muted/40 px-4 py-10 text-center;
+  }
+}
+
+@keyframes shimmer {
+  from { transform: translateX(100%); }
+  to { transform: translateX(-100%); }
+}
+
+@layer base {
+  :focus-visible {
+    outline: 2px solid hsl(var(--ring) / 0.55);
+    outline-offset: 2px;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+  }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-thumb { background: hsl(var(--border)); border-radius: 8px; border: 2px solid hsl(var(--background)); }
+  ::-webkit-scrollbar-track { background: transparent; }
+}

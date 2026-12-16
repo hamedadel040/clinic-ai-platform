@@ -13,9 +13,9 @@ export const STATUS_LABELS = {
   no_show: "لم يحضر",
 };
 
-export const APPOINTMENT_SOURCES = { bot: "الوكيل الذكي", staff: "موظف", form: "نموذج" };
+export const APPOINTMENT_SOURCES = { bot: "الايجنت الذكي", staff: "موظف", form: "نموذج" };
 
-export const APPOINTMENT_SOURCES_EN = { bot: "Bot", staff: "Staff", form: "Form" };
+export const APPOINTMENT_SOURCES_EN = { bot: "AI agent", staff: "Staff", form: "Form" };
 
 export const STATUS_LABELS_EN = {
   requested: "Requested",

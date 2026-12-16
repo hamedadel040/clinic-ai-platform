@@ -19,14 +19,14 @@ function SettingsLayout() {
     <div dir="ltr" className="fixed inset-0 z-50 flex flex-col bg-background lg:flex-row">
       <aside
         dir="rtl"
-        className="flex w-full shrink-0 flex-col border-b border-border bg-card lg:h-full lg:w-64 lg:overflow-y-auto lg:border-b-0 lg:border-r"
+        className="sidebar-surface flex w-full shrink-0 flex-col text-sidebar-foreground lg:h-full lg:w-[264px] lg:overflow-y-auto"
       >
         <SettingsNav clinicName={clinic?.name} />
       </aside>
       <div dir="rtl" className="min-h-0 flex-1 overflow-y-auto">
         {/* Wide content column (1120px): the old 720px cap left the page
             half-empty on desktop — cards now stretch to fill the row. */}
-        <div className="mx-auto w-full max-w-[1120px] px-4 py-3 sm:px-6 lg:py-4">
+        <div className="mx-auto w-full max-w-[1120px] px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
           <Outlet />
         </div>
       </div>
