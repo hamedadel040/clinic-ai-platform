@@ -16,6 +16,21 @@ export const Route = createFileRoute("/_authed/dashboard")({
   component: DashboardPage,
 });
 
+// Plain-language timezone for the overview (the raw IANA name stays in
+// Settings, where it is edited). Unknown zones fall back to the city part.
+const TZ_LABELS = {
+  "Asia/Riyadh": { ar: "توقيت السعودية (الرياض)", en: "Saudi Arabia (Riyadh)" },
+  "Asia/Dubai": { ar: "توقيت الإمارات (دبي)", en: "UAE (Dubai)" },
+  "Asia/Qatar": { ar: "توقيت قطر (الدوحة)", en: "Qatar (Doha)" },
+  "Asia/Kuwait": { ar: "توقيت الكويت", en: "Kuwait" },
+  "Asia/Bahrain": { ar: "توقيت البحرين (المنامة)", en: "Bahrain (Manama)" },
+  "Asia/Muscat": { ar: "توقيت عُمان (مسقط)", en: "Oman (Muscat)" },
+};
+function tzLabel(zone, lang) {
+  if (!zone) return "—";
+  return TZ_LABELS[zone]?.[lang === "en" ? "en" : "ar"] || zone.split("/").pop().replace(/_/g, " ");
+}
+
 function DashboardPage() {
   const { clinic, canManage } = useClinic();
   const { lang, t } = useLang();
@@ -99,7 +114,7 @@ function DashboardPage() {
         <StatCard
           label={t("dash.stat_spend")}
           value={`$${spend.toFixed(2)}`}
-          hint={t("dash.stat_of_budget", { budget: `$${budget}` })}
+          hint={t("dash.stat_of_budget", { budget: `\u2066$${budget}\u2069` })}
           tone="gold"
           icon={Wallet}
         />
@@ -175,7 +190,7 @@ function DashboardPage() {
               <div>
                 <div className="mb-1 flex justify-between text-muted-foreground">
                   <span>{t("dash.llm_spend")}</span>
-                  <span className="font-mono">${spend.toFixed(3)} / ${budget}</span>
+                  <span className="font-mono">${spend.toFixed(2)} / ${budget}</span>
                 </div>
                 <div className="h-2 overflow-hidden rounded-full bg-muted">
                   <div className="h-full rounded-full bg-brand transition-all" style={{ width: `${spendPct}%` }} />
@@ -187,7 +202,7 @@ function DashboardPage() {
               </div>
               <div className="flex justify-between">
                 <span className="text-muted-foreground">{t("dash.timezone")}</span>
-                <span className="font-mono">{clinic?.timezone}</span>
+                <span>{tzLabel(clinic?.timezone, lang)}</span>
               </div>
               <div className="flex justify-between">
                 <span className="text-muted-foreground">{t("dash.retention")}</span>

@@ -93,7 +93,7 @@ export default function ProfileMenu({ user, collapsed, onLogout, onToggleLang })
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        className={`flex w-full items-center gap-2.5 rounded-2xl border border-white/10 bg-white/[0.06] p-2 text-start transition-colors hover:bg-white/[0.1] ${
+        className={`flex w-full items-center gap-2.5 rounded-2xl sidebar-card sidebar-card-hover p-2 text-start transition-colors ${
           collapsed ? "justify-center" : ""
         }`}
       >
@@ -102,7 +102,7 @@ export default function ProfileMenu({ user, collapsed, onLogout, onToggleLang })
         </span>
         {!collapsed && (
           <span className="min-w-0 flex-1">
-            <span className="block truncate text-[14px] font-semibold text-white">{user?.full_name || user?.email}</span>
+            <span className="block truncate text-[14px] font-semibold sidebar-strong">{user?.full_name || user?.email}</span>
             <span className="block truncate text-[12.5px] text-sidebar-foreground/55">{user?.email}</span>
           </span>
         )}

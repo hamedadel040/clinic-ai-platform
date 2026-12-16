@@ -59,7 +59,19 @@ export default function ChatThread({ active, messages, loading, text, onText, on
               </div>
             )}
             {messages.map((m) => {
-              const out = m.direction !== "in";
+              const out = m.direction !== "in" && m.direction !== "inbound";
+              // Sender label: trust the API's `sender` (patient|staff|bot|
+              // system); when it is absent, derive from direction so a
+              // patient's own message is never labeled as the AI agent.
+              const sender = m.sender || (out ? "bot" : "patient");
+              const senderLabel =
+                sender === "patient"
+                  ? active.patient_name || t("inbox.sender_patient")
+                  : sender === "staff"
+                    ? t("inbox.sender_staff")
+                    : sender === "system"
+                      ? t("inbox.sender_system")
+                      : t("inbox.sender_bot");
               return (
                 <div key={m.id} className={`flex ${out ? "justify-end" : "justify-start"}`}>
                   <div
@@ -75,12 +87,8 @@ export default function ChatThread({ active, messages, loading, text, onText, on
                       }}
                     />
                     <div className="flex items-center gap-1 text-[12px] text-[var(--wa-text-secondary)]">
-                      {m.sender === "staff" ? <UserRound className="h-2.5 w-2.5" /> : <Bot className="h-2.5 w-2.5" />}
-                      {m.sender === "patient"
-                        ? t("inbox.sender_patient")
-                        : m.sender === "staff"
-                          ? t("inbox.sender_staff")
-                          : t("inbox.sender_bot")}
+                      {sender === "bot" ? <Bot className="h-2.5 w-2.5" /> : <UserRound className="h-2.5 w-2.5" />}
+                      {senderLabel}
                       {m.status && m.status !== "received" && ` · ${m.status}`}
                     </div>
                     <div dir="auto" className="whitespace-pre-wrap break-words">

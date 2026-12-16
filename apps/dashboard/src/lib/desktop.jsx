@@ -67,7 +67,7 @@ const STR = {
   conflictsTitle: { ar: "تعارضات تحتاج انتباهك", en: "Conflicts need your attention" },
   ack: { ar: "تمت المعالجة", en: "Acknowledged" },
   agentOffline: {
-    ar: "أنت غير متصل بالإنترنت — الوكيل الذكي يجيب عند عودة الاتصال، ولا يرسل أي رد الآن.",
+    ar: "أنت غير متصل بالإنترنت — الايجنت الذكي يجيب عند عودة الاتصال، ولا يرسل أي رد الآن.",
     en: "You're offline — the AI agent answers when you're back online, and sends no reply now.",
   },
   assistantOffline: {

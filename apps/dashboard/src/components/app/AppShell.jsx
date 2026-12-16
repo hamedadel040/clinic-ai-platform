@@ -62,12 +62,12 @@ function NavItem({ to, label, icon: Icon, badge, collapsed }) {
     <Link
       to={to}
       title={label}
-      className={`relative flex h-10 items-center rounded-xl text-[14.5px] text-sidebar-foreground/70 transition-all hover:bg-sidebar-accent hover:text-white ${
+      className={`relative flex h-10 items-center rounded-xl text-[14.5px] text-sidebar-foreground/70 transition-all hover:bg-sidebar-accent sidebar-hover-strong ${
         collapsed ? "justify-center px-0" : "gap-2.5 px-3"
       }`}
-      activeProps={{ className: "nav-active bg-sidebar-active font-semibold text-white shadow-[inset_0_1px_0_hsl(0_0%_100%/0.08)] hover:bg-sidebar-active" }}
+      activeProps={{ className: "nav-active bg-sidebar-active font-semibold sidebar-strong hover:bg-sidebar-active" }}
     >
-      <span className="absolute inset-y-2 right-0 w-[3px] rounded-full bg-[hsl(152_60%_65%)] opacity-0 transition-opacity [.nav-active_&]:opacity-100" />
+      <span className="absolute inset-y-2 right-0 w-[3px] rounded-full bg-[hsl(var(--sidebar-primary))] opacity-0 transition-opacity [.nav-active_&]:opacity-100" />
       <Icon className="h-[18px] w-[18px] shrink-0 opacity-90" />
       {!collapsed && <span className="flex-1 truncate">{label}</span>}
       {!collapsed && badge > 0 && (
@@ -247,13 +247,13 @@ export default function AppShell({ children }) {
             <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-gradient-to-bl from-[hsl(156_55%_38%)] to-[hsl(168_72%_24%)] text-white shadow-[0_10px_24px_-10px_hsl(156_60%_40%/0.8)]">
               <span className="font-heading text-[15px] font-semibold">ا</span>
             </span>
-            {!collapsed && <span className="font-heading text-[18px] font-semibold text-white">{t("brand")}</span>}
+            {!collapsed && <span className="font-heading text-[18px] font-semibold sidebar-strong">{t("brand")}</span>}
           </Link>
           {!collapsed && (
             <button
               onClick={() => setCollapsed(true)}
               title={t("collapse")}
-              className="rounded-lg p-1.5 text-sidebar-foreground/60 transition-colors hover:bg-sidebar-accent hover:text-white"
+              className="rounded-lg p-1.5 text-sidebar-foreground/60 transition-colors hover:bg-sidebar-accent sidebar-hover-strong"
             >
               <PanelLeftClose className="h-[18px] w-[18px]" />
             </button>
@@ -265,7 +265,7 @@ export default function AppShell({ children }) {
             <button
               onClick={() => setCollapsed(false)}
               title={t("expand")}
-              className="rounded-lg p-1.5 text-sidebar-foreground/60 transition-colors hover:bg-sidebar-accent hover:text-white"
+              className="rounded-lg p-1.5 text-sidebar-foreground/60 transition-colors hover:bg-sidebar-accent sidebar-hover-strong"
             >
               <PanelLeftOpen className="h-[18px] w-[18px]" />
             </button>
@@ -273,12 +273,12 @@ export default function AppShell({ children }) {
         )}
 
         {!collapsed && (
-          <div className="mt-5 rounded-2xl border border-white/10 bg-white/[0.06] p-3.5 shadow-[inset_0_1px_0_hsl(0_0%_100%/0.06)]">
+          <div className="mt-5 rounded-2xl sidebar-card p-3.5">
             <div className="flex items-center gap-2">
               <span
                 className={`h-2 w-2 shrink-0 rounded-full ${clinic.status === "paused" ? "bg-gold" : "bg-[hsl(152_60%_60%)] shadow-[0_0_0_3px_hsl(152_60%_60%/0.18)]"}`}
               />
-              <div className="min-w-0 truncate text-[14.5px] font-semibold text-white">{clinic.name}</div>
+              <div className="min-w-0 truncate text-[14.5px] font-semibold sidebar-strong">{clinic.name}</div>
             </div>
             <div className="mt-0.5 ps-4 text-[13px] text-sidebar-foreground/60">
               {specialty ? specialty[lang] || specialty.ar : clinic.specialty || "—"}
@@ -296,7 +296,7 @@ export default function AppShell({ children }) {
             Settings lives ONLY inside the profile dropdown (ProfileMenu)
             — no standalone Settings item here. The dark-mode toggle lives
             in that dropdown too, not in the sidebar header. */}
-        <div className="border-t border-white/10 pt-3">
+        <div className="border-t border-sidebar-border pt-3">
           <DesktopStatusPill collapsed={collapsed} />
           <ProfileMenu user={user} collapsed={collapsed} onLogout={() => logout()} onToggleLang={toggleLang} />
         </div>
@@ -306,7 +306,7 @@ export default function AppShell({ children }) {
             onMouseDown={startResize}
             onDoubleClick={() => setWidth(256)}
             title={t("common.drag_resize")}
-            className="absolute inset-y-0 right-0 w-1.5 cursor-col-resize transition-colors hover:bg-white/20"
+            className="absolute inset-y-0 right-0 w-1.5 cursor-col-resize transition-colors hover:bg-sidebar-accent"
           />
         )}
       </aside>
