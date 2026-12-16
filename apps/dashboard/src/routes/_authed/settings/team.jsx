@@ -177,7 +177,7 @@ function TeamSettings() {
             <button
               onClick={() => staff.email.trim() && linkMutation.mutate()}
               disabled={linkMutation.isPending || !staff.email.trim()}
-              className="inline-flex items-center gap-2 rounded-full bg-brand px-4 py-2 text-[15px] text-primary-foreground disabled:opacity-50"
+              className="btn-primary disabled:opacity-50"
             >
               {linkMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <UserPlus className="h-3.5 w-3.5" />}
               {t("set.team_link_btn")}
@@ -270,7 +270,7 @@ function TeamSettings() {
             <button
               onClick={() => invite.email.trim() && inviteMutation.mutate()}
               disabled={inviteMutation.isPending || !invite.email.trim()}
-              className="inline-flex items-center gap-2 rounded-full bg-brand px-4 py-2 text-[15px] text-primary-foreground disabled:opacity-50"
+              className="btn-primary disabled:opacity-50"
             >
               {inviteMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <MailPlus className="h-3.5 w-3.5" />}
               {t("set.invite_btn")}

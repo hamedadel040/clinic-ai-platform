@@ -62,21 +62,21 @@ function NavItem({ to, label, icon: Icon, badge, collapsed }) {
     <Link
       to={to}
       title={label}
-      className={`relative flex h-9 items-center rounded-lg text-base text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground ${
-        collapsed ? "justify-center px-0" : "gap-2 px-3"
+      className={`relative flex h-10 items-center rounded-xl text-[14.5px] text-sidebar-foreground/70 transition-all hover:bg-sidebar-accent hover:text-white ${
+        collapsed ? "justify-center px-0" : "gap-2.5 px-3"
       }`}
-      activeProps={{ className: "nav-active bg-sidebar-active font-semibold text-foreground hover:bg-sidebar-active" }}
+      activeProps={{ className: "nav-active bg-sidebar-active font-semibold text-white shadow-[inset_0_1px_0_hsl(0_0%_100%/0.08)] hover:bg-sidebar-active" }}
     >
-      <span className="absolute inset-y-1.5 right-0 w-[3px] rounded-full bg-brand opacity-0 transition-opacity [.nav-active_&]:opacity-100" />
-      <Icon className="h-[18px] w-[18px] shrink-0" />
+      <span className="absolute inset-y-2 right-0 w-[3px] rounded-full bg-[hsl(152_60%_65%)] opacity-0 transition-opacity [.nav-active_&]:opacity-100" />
+      <Icon className="h-[18px] w-[18px] shrink-0 opacity-90" />
       {!collapsed && <span className="flex-1 truncate">{label}</span>}
       {!collapsed && badge > 0 && (
-        <span className="grid h-5 min-w-5 shrink-0 place-items-center rounded-full bg-brand px-1.5 text-[13px] font-semibold text-primary-foreground">
+        <span className="grid h-[18px] min-w-[18px] shrink-0 place-items-center rounded-full bg-[hsl(152_55%_72%)] px-1 text-[11px] font-bold leading-none text-[hsl(174_58%_11%)]">
           {badge > 99 ? "99+" : badge}
         </span>
       )}
       {collapsed && badge > 0 && (
-        <span className="absolute right-1 top-1 grid h-4 min-w-4 place-items-center rounded-full bg-brand px-1 text-[12px] font-semibold text-primary-foreground">
+        <span className="absolute right-0.5 top-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-[hsl(152_55%_72%)] px-1 text-[10px] font-bold leading-none text-[hsl(174_58%_11%)]">
           {badge > 99 ? "99+" : badge}
         </span>
       )}
@@ -88,9 +88,9 @@ function NavGroup({ label, items, badges, collapsed }) {
   return (
     <div>
       {!collapsed && label && (
-        <div className="mb-1 mt-4 px-3 text-[15px] font-medium text-muted-foreground first:mt-0">{label}</div>
+        <div className="mb-1.5 mt-5 px-3 text-[12px] font-semibold text-sidebar-foreground/45 first:mt-1">{label}</div>
       )}
-      <div className="flex flex-col gap-0.5">
+      <div className="flex flex-col gap-1">
         {items.map((item) => (
           <NavItem
             key={item.to}
@@ -202,7 +202,7 @@ export default function AppShell({ children }) {
   if (isLoading) {
     return (
       <div className="grid min-h-screen place-items-center bg-background">
-        <Loader2 className="h-6 w-6 animate-spin text-brand" />
+        <div className="flex flex-col items-center gap-3"><span className="grid h-12 w-12 place-items-center rounded-2xl bg-brand font-heading text-lg font-semibold text-primary-foreground">ا</span><Loader2 className="h-5 w-5 animate-spin text-brand" /></div>
       </div>
     );
   }
@@ -210,7 +210,7 @@ export default function AppShell({ children }) {
   if (!clinic) {
     return (
       <div className="grid min-h-screen place-items-center bg-background px-6">
-        <div className="max-w-md rounded-2xl border border-border bg-card p-6 text-center">
+        <div className="surface max-w-md p-8 text-center">
           <Building2 className="mx-auto h-7 w-7 text-brand" />
           <h1 className="mt-4 font-heading text-lg font-semibold">{t("no_clinic_title")}</h1>
           <p className="mt-2 text-[15px] text-muted-foreground">
@@ -220,13 +220,13 @@ export default function AppShell({ children }) {
           <div className="mt-6 flex justify-center gap-2">
             <button
               onClick={() => logout()}
-              className="rounded-full border border-border px-5 py-2 text-[15px] text-foreground/70"
+              className="btn-secondary px-5"
             >
               {t("logout")}
             </button>
             <button
               onClick={toggleLang}
-              className="rounded-full border border-border px-5 py-2 text-[15px] text-foreground/70"
+              className="btn-secondary px-5"
             >
               {t("lang_switch")}
             </button>
@@ -240,20 +240,20 @@ export default function AppShell({ children }) {
     <div className="min-h-screen bg-background">
       <aside
         style={{ width: collapsed ? COLLAPSED_W : width }}
-        className="fixed inset-y-0 left-0 z-40 hidden flex-col border-r border-sidebar-border bg-sidebar px-2 py-3 text-sidebar-foreground lg:flex"
+        className="sidebar-surface fixed inset-y-0 left-0 z-40 hidden flex-col border-r border-sidebar-border px-3 py-4 text-sidebar-foreground lg:flex"
       >
         <div className={`flex items-center ${collapsed ? "justify-center" : "justify-between"} gap-1`}>
           <Link to="/" className="flex items-center gap-2">
-            <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-brand text-primary-foreground">
+            <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-gradient-to-bl from-[hsl(156_55%_38%)] to-[hsl(168_72%_24%)] text-white shadow-[0_10px_24px_-10px_hsl(156_60%_40%/0.8)]">
               <span className="font-heading text-[15px] font-semibold">ا</span>
             </span>
-            {!collapsed && <span className="font-heading text-[17px] font-semibold">{t("brand")}</span>}
+            {!collapsed && <span className="font-heading text-[18px] font-semibold text-white">{t("brand")}</span>}
           </Link>
           {!collapsed && (
             <button
               onClick={() => setCollapsed(true)}
               title={t("collapse")}
-              className="rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+              className="rounded-lg p-1.5 text-sidebar-foreground/60 transition-colors hover:bg-sidebar-accent hover:text-white"
             >
               <PanelLeftClose className="h-[18px] w-[18px]" />
             </button>
@@ -265,7 +265,7 @@ export default function AppShell({ children }) {
             <button
               onClick={() => setCollapsed(false)}
               title={t("expand")}
-              className="rounded-lg p-1.5 text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
+              className="rounded-lg p-1.5 text-sidebar-foreground/60 transition-colors hover:bg-sidebar-accent hover:text-white"
             >
               <PanelLeftOpen className="h-[18px] w-[18px]" />
             </button>
@@ -273,21 +273,21 @@ export default function AppShell({ children }) {
         )}
 
         {!collapsed && (
-          <div className="mt-4 rounded-lg border border-border bg-card p-3">
+          <div className="mt-5 rounded-2xl border border-white/10 bg-white/[0.06] p-3.5 shadow-[inset_0_1px_0_hsl(0_0%_100%/0.06)]">
             <div className="flex items-center gap-2">
               <span
-                className={`h-2 w-2 shrink-0 rounded-full ${clinic.status === "paused" ? "bg-gold" : "bg-brand"}`}
+                className={`h-2 w-2 shrink-0 rounded-full ${clinic.status === "paused" ? "bg-gold" : "bg-[hsl(152_60%_60%)] shadow-[0_0_0_3px_hsl(152_60%_60%/0.18)]"}`}
               />
-              <div className="min-w-0 truncate text-base font-medium">{clinic.name}</div>
+              <div className="min-w-0 truncate text-[14.5px] font-semibold text-white">{clinic.name}</div>
             </div>
-            <div className="mt-0.5 ps-4 text-[15px] text-muted-foreground">
+            <div className="mt-0.5 ps-4 text-[13px] text-sidebar-foreground/60">
               {specialty ? specialty[lang] || specialty.ar : clinic.specialty || "—"}
               {clinic.status === "paused" ? pausedText : ""}
             </div>
           </div>
         )}
 
-        <nav className="mt-2 flex flex-1 flex-col gap-1 overflow-y-auto">
+        <nav className="mt-3 flex flex-1 flex-col gap-1 overflow-y-auto">
           <NavGroup label={groupMain} items={navMain} badges={badges} collapsed={collapsed} />
           <NavGroup label={groupTools} items={navTools} badges={badges} collapsed={collapsed} />
         </nav>
@@ -296,7 +296,7 @@ export default function AppShell({ children }) {
             Settings lives ONLY inside the profile dropdown (ProfileMenu)
             — no standalone Settings item here. The dark-mode toggle lives
             in that dropdown too, not in the sidebar header. */}
-        <div className="border-t border-sidebar-border pt-2">
+        <div className="border-t border-white/10 pt-3">
           <DesktopStatusPill collapsed={collapsed} />
           <ProfileMenu user={user} collapsed={collapsed} onLogout={() => logout()} onToggleLang={toggleLang} />
         </div>
@@ -306,13 +306,13 @@ export default function AppShell({ children }) {
             onMouseDown={startResize}
             onDoubleClick={() => setWidth(256)}
             title={t("common.drag_resize")}
-            className="absolute inset-y-0 right-0 w-1.5 cursor-col-resize transition-colors hover:bg-brand/25"
+            className="absolute inset-y-0 right-0 w-1.5 cursor-col-resize transition-colors hover:bg-white/20"
           />
         )}
       </aside>
 
       <div className="lg:pl-[var(--sb-w)]" style={{ "--sb-w": `${collapsed ? COLLAPSED_W : width}px` }}>
-        <header className="sticky top-0 z-30 border-b border-border bg-background/85 px-4 py-2 backdrop-blur lg:hidden">
+        <header className="sticky top-0 z-30 border-b border-border bg-background/85 px-4 py-3 backdrop-blur-xl lg:hidden">
           <div className="flex items-center justify-between gap-3">
             <Link to="/" className="font-heading text-base font-semibold">
               {t("brand")}
@@ -340,8 +340,8 @@ export default function AppShell({ children }) {
               <Link
                 key={item.to}
                 to={item.to}
-                className="whitespace-nowrap rounded-full px-3 py-1.5 text-[15px] text-muted-foreground"
-                activeProps={{ className: "bg-sidebar-active font-medium text-foreground" }}
+                className="whitespace-nowrap rounded-full px-3.5 py-1.5 text-[13.5px] font-medium text-muted-foreground transition-colors"
+                activeProps={{ className: "bg-brand font-semibold text-primary-foreground" }}
               >
                 {item.label}
               </Link>
@@ -349,7 +349,7 @@ export default function AppShell({ children }) {
           </nav>
         </header>
 
-        <main className="w-full px-4 py-4 sm:px-6">{children}</main>
+        <main className="mx-auto w-full max-w-[1440px] px-4 py-5 sm:px-6 lg:px-8 lg:py-7">{children}</main>
       </div>
     </div>
   );

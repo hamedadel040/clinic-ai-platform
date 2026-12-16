@@ -74,7 +74,7 @@ function LongText({ text, lines = 6 }) {
 
 function Section({ title, children }) {
   return (
-    <section className="rounded-2xl border border-border bg-card p-4">
+    <section className="surface p-5 sm:p-6">
       <h3 className="mb-3 text-[15px] font-semibold">{title}</h3>
       <div className="space-y-3">{children}</div>
     </section>
@@ -117,7 +117,7 @@ function TraceDetail({ trace }) {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-x-5 gap-y-1 rounded-2xl border border-border bg-card px-4 py-3 text-[14px]">
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-1 surface px-5 py-4 text-[14px]">
         <span>
           <span className="text-muted-foreground">{t("traces.patient")}: </span>
           <span className="font-medium">{trace.patient_name || trace.patient_phone || "—"}</span>
@@ -345,13 +345,13 @@ function TracesPage() {
       </div>
 
       {listQuery.isPending ? (
-        <p className="flex items-center gap-2 text-[15px] text-muted-foreground">
+        <p className="flex items-center gap-2 text-[14px] text-muted-foreground">
           <Loader2 className="h-4 w-4 animate-spin" /> {t("traces.loading")}
         </p>
       ) : listQuery.isError ? (
         <p className="text-[15px] text-red-600 dark:text-red-400">{t("traces.load_error")}</p>
       ) : traces.length === 0 ? (
-        <p className="text-[15px] text-muted-foreground">{t("traces.empty")}</p>
+        <p className="text-[14px] text-muted-foreground">{t("traces.empty")}</p>
       ) : (
         <div className="grid gap-4 lg:grid-cols-[340px_1fr]">
           <div className="space-y-2">
@@ -389,7 +389,7 @@ function TracesPage() {
 
           <div>
             {detailQuery.isPending ? (
-              <p className="flex items-center gap-2 text-[15px] text-muted-foreground">
+              <p className="flex items-center gap-2 text-[14px] text-muted-foreground">
                 <Loader2 className="h-4 w-4 animate-spin" /> {t("traces.loading")}
               </p>
             ) : detailQuery.isError ? (

@@ -122,7 +122,7 @@ function BookingSettings() {
 
         <SectionCard title={t("set.doctor_schedule_title")} description={t("set.doctor_schedule_hint")} className="lg:col-span-2">
           {doctorsEditor.length === 0 && (
-            <div className="rounded-xl bg-muted/60 px-3 py-4 text-center text-[13px] text-muted-foreground">
+            <div className="empty-state !py-6 text-[13px] text-muted-foreground">
               {t("set.doctor_schedule_empty")}
             </div>
           )}

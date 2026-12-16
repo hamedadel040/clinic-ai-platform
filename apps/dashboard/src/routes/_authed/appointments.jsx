@@ -121,7 +121,7 @@ function RescheduleForm({ appointment, clinic, onMoved }) {
   };
 
   return (
-    <div className="mt-3 rounded-xl bg-muted/60 p-3">
+    <div className="mt-3 rounded-2xl bg-muted/60 p-4">
       <div className="text-[13px] font-medium">{t("appt.reschedule")}</div>
       <div className="mt-2 flex flex-wrap items-end gap-2">
         <label className="block">
@@ -222,14 +222,14 @@ function NewAppointmentForm({ clinic, selected, onClose, onBooked }) {
   };
 
   return (
-    <section className="mb-3 rounded-2xl border border-border bg-card p-4">
+    <section className="mb-3 surface p-5 sm:p-6">
       <div className="flex items-center justify-between gap-2">
         <h2 className="font-heading text-base font-semibold">{t("appt.new_booking_title")}</h2>
         <button
           onClick={onClose}
           title={t("common.go_back")}
           aria-label={t("common.go_back")}
-          className="grid h-8 w-8 place-items-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground"
+          className="grid h-8 w-8 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
         >
           <X className="h-4 w-4" />
         </button>
@@ -307,7 +307,7 @@ function NewAppointmentForm({ clinic, selected, onClose, onBooked }) {
         <button
           onClick={submit}
           disabled={mutation.isPending || !phone.trim() || !date || !time}
-          className="inline-flex items-center gap-1.5 rounded-full bg-brand px-4 py-2 text-[15px] font-medium text-primary-foreground disabled:opacity-50"
+          className="btn-primary disabled:opacity-50"
         >
           {mutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
           {mutation.isPending ? t("appt.booking") : t("appt.book_btn")}
@@ -456,29 +456,29 @@ function AppointmentsPage() {
   const appointmentRow = (a) => {
     const expanded = expandedId === a.id;
     return (
-      <li key={a.id} className="overflow-hidden rounded-xl border border-border">
+      <li key={a.id} className="overflow-hidden rounded-2xl border border-border bg-card transition-colors hover:border-brand/30">
         <button
           type="button"
           onClick={() => setExpandedId(expanded ? null : a.id)}
-          className="flex w-full flex-wrap items-center justify-between gap-2 p-3 text-start"
+          className="flex w-full flex-wrap items-center justify-between gap-2 p-3.5 text-start"
         >
           <span className="flex min-w-0 items-center gap-3">
-            <span className="shrink-0 rounded-lg bg-brand-soft px-2 py-1 font-mono text-[13px] text-brand">
+            <span className="shrink-0 rounded-lg bg-brand-soft px-2.5 py-1.5 font-mono text-[12.5px] font-semibold text-brand">
               {timeLabel(a.starts_at, tz)}
             </span>
             <span className="min-w-0">
-              <span className="block truncate text-[15px] font-medium">{a.patient_name || a.patient_phone}</span>
+              <span className="block truncate text-[14.5px] font-semibold">{a.patient_name || a.patient_phone}</span>
               <span className="block truncate text-[13px] text-muted-foreground">
                 {a.service_name || t("appt.fallback_service")}
               </span>
             </span>
           </span>
-          <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[13px] text-muted-foreground">
+          <span className={`chip ${STATUS_CHIP[a.status] || "bg-muted text-muted-foreground"}`}>
             {statusLabels[a.status] || a.status}
           </span>
         </button>
         {expanded && (
-          <div className="border-t border-border px-3 py-2">
+          <div className="border-t border-border bg-muted/30 px-3.5 py-3">
             <div className="text-[13px] text-muted-foreground">
               {a.service_name || t("appt.fallback_service")} · {a.doctor_name || t("appt.fallback_doctor")} ·{" "}
               {a.price ? `${a.price} ${clinic?.currency || "SAR"}` : "—"}
@@ -489,7 +489,7 @@ function AppointmentsPage() {
                   key={action.status}
                   onClick={() => mutation.mutate({ id: a.id, status: action.status })}
                   disabled={mutation.isPending}
-                  className={`inline-flex items-center gap-1 rounded-full px-2 py-1 text-[13px] disabled:opacity-50 ${action.tone}`}
+                  className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium transition-all hover:brightness-105 disabled:opacity-50 ${action.tone}`}
                 >
                   {mutation.isPending ? <Loader2 className="h-3 w-3 animate-spin" /> : <action.icon className="h-3 w-3" />}
                   {action.labelKey ? t(action.labelKey) : statusLabels[action.status]}
@@ -506,28 +506,28 @@ function AppointmentsPage() {
   };
 
   const dayPanel = (
-    <section className="rounded-2xl border border-border bg-card p-4">
-      <h2 className="font-heading text-base font-semibold">{t("appt.schedule_for", { date: selected })}</h2>
+    <section className="surface p-5 sm:p-6">
+      <h2 className="font-heading text-[16px] font-semibold">{t("appt.schedule_for", { date: selected })}</h2>
       {selectedLoading ? (
-        <div className="py-6 text-center text-[13px] text-muted-foreground">{t("dash.loading")}</div>
+        <div className="mt-4 space-y-2.5" aria-busy="true"><div className="skeleton h-16" /><div className="skeleton h-16 opacity-70" /><div className="skeleton h-16 opacity-40" /></div>
       ) : items.length === 0 ? (
-        <div className="mt-3 rounded-xl bg-muted/60 px-4 py-6 text-center text-[15px] text-muted-foreground">
+        <div className="mt-3 empty-state text-[15px] text-muted-foreground">
           {t("appt.empty_day")}
         </div>
       ) : (
-        <ul className="mt-3 space-y-2">{items.map(appointmentRow)}</ul>
+        <ul className="mt-4 space-y-2.5">{items.map(appointmentRow)}</ul>
       )}
 
-      <h3 className="mb-1 mt-5 font-heading text-base font-semibold">{t("appt.requests_title")}</h3>
-      <p className="mb-3 text-[15px] leading-6 text-muted-foreground">{t("appt.requests_subtitle")}</p>
+      <h3 className="mb-1 mt-6 font-heading text-[16px] font-semibold">{t("appt.requests_title")}</h3>
+      <p className="mb-3 text-[13px] leading-6 text-muted-foreground">{t("appt.requests_subtitle")}</p>
       {requests.length === 0 ? (
-        <div className="rounded-xl bg-muted/60 px-4 py-6 text-center text-[13px] text-muted-foreground">
+        <div className="empty-state text-[13px] text-muted-foreground">
           {t("appt.no_requests")}
         </div>
       ) : (
         <ul className="space-y-2">
           {requests.map((r) => (
-            <li key={r.id} className="rounded-xl border border-border p-3">
+            <li key={r.id} className="rounded-2xl border border-gold/30 bg-gold-soft/40 p-3.5">
               <div className="text-[15px] font-medium">{r.patient_name || r.patient_phone}</div>
               <div className="mt-0.5 text-[13px] text-muted-foreground">
                 {r.service_name || t("appt.fallback_service")} · {r.preferred_time || t("appt.no_time")}
@@ -535,13 +535,13 @@ function AppointmentsPage() {
               <div className="mt-2 flex gap-1.5">
                 <button
                   onClick={() => mutation.mutate({ id: r.id, status: "confirmed" })}
-                  className="rounded-full bg-brand px-2 py-1 text-[13px] text-primary-foreground"
+                  className="btn-primary h-8 px-3 text-[13px]"
                 >
                   {t("appt.confirm_request")}
                 </button>
                 <button
                   onClick={() => mutation.mutate({ id: r.id, status: "cancelled" })}
-                  className="rounded-full border border-border px-2 py-1 text-[13px] text-foreground/70"
+                  className="btn-secondary h-8 px-3 text-[13px]"
                 >
                   {t("appt.reject_request")}
                 </button>
@@ -566,17 +566,17 @@ function AppointmentsPage() {
   }, [cursor]);
 
   const monthGrid = (
-    <div className="overflow-hidden rounded-2xl border border-border bg-card">
-      <div className="grid grid-cols-7 border-b border-border bg-muted/40">
+    <div className="surface overflow-hidden">
+      <div className="grid grid-cols-7 border-b border-border bg-muted/50">
         {dayNames.map((d) => (
-          <div key={d} className="truncate px-1 py-2 text-center text-[13px] font-medium text-muted-foreground">
+          <div key={d} className="truncate px-1 py-2.5 text-center text-[12.5px] font-semibold text-muted-foreground">
             {d}
           </div>
         ))}
       </div>
       <div className="grid grid-cols-7 gap-px bg-border">
         {monthCells.map((day, i) => {
-          if (!day) return <div key={`blank-${i}`} className="min-h-[92px] bg-card opacity-40" />;
+          if (!day) return <div key={`blank-${i}`} className="min-h-[104px] bg-muted/30" />;
           const list = byDay[day] || [];
           const isToday = day === today;
           const isSelected = day === selected;
@@ -586,12 +586,12 @@ function AppointmentsPage() {
               key={day}
               type="button"
               onClick={() => pickDay(day)}
-              className={`min-h-[92px] bg-card p-1.5 text-start align-top transition-colors hover:bg-accent/50 ${
-                isSelected ? "bg-brand-soft/50 ring-2 ring-inset ring-brand" : ""
+              className={`min-h-[104px] bg-card p-2 text-start align-top transition-colors hover:bg-brand-soft/40 ${
+                isSelected ? "bg-brand-soft/60 shadow-[inset_0_0_0_2px_hsl(var(--brand))]" : ""
               }`}
             >
               <span
-                className={`grid h-6 w-6 place-items-center rounded-full text-[13px] font-medium ${
+                className={`grid h-7 w-7 place-items-center rounded-full text-[13px] font-semibold ${
                   isToday ? "bg-brand text-primary-foreground" : "text-foreground/80"
                 }`}
               >
@@ -601,7 +601,7 @@ function AppointmentsPage() {
                 {shown.map((a) => (
                   <span
                     key={a.id}
-                    className={`block truncate rounded px-1 py-px text-[12px] leading-5 ${STATUS_CHIP[a.status] || "bg-muted text-muted-foreground"}`}
+                    className={`block truncate rounded-md px-1.5 py-0.5 text-[11.5px] font-medium leading-5 ${STATUS_CHIP[a.status] || "bg-muted text-muted-foreground"}`}
                   >
                     {timeLabel(a.starts_at, tz)} {a.patient_name || a.patient_phone}
                   </span>
@@ -621,7 +621,7 @@ function AppointmentsPage() {
 
   const weekDays = view === "week" ? weekDaysOf(selected) : [];
   const weekGrid = (
-    <div className="grid grid-cols-1 gap-2 sm:grid-cols-7">
+    <div className="grid grid-cols-1 gap-3 sm:grid-cols-7">
       {weekDays.map((day) => {
         const list = byDay[day] || [];
         const isToday = day === today;
@@ -631,14 +631,14 @@ function AppointmentsPage() {
             key={day}
             type="button"
             onClick={() => pickDay(day)}
-            className={`min-h-[120px] rounded-2xl border border-border bg-card p-2 text-start transition-colors hover:bg-accent/50 ${
+            className={`min-h-[132px] surface p-3 text-start transition-all hover:-translate-y-0.5 hover:border-brand/30 ${
               isSelected ? "bg-brand-soft/50 ring-2 ring-inset ring-brand" : ""
             }`}
           >
             <span className="flex items-center justify-between gap-1">
               <span className="truncate text-[13px] font-medium text-muted-foreground">{dayNames[weekdayOf(day)]}</span>
               <span
-                className={`grid h-6 w-6 shrink-0 place-items-center rounded-full text-[13px] font-medium ${
+                className={`grid h-7 w-7 shrink-0 place-items-center rounded-full text-[13px] font-semibold ${
                   isToday ? "bg-brand text-primary-foreground" : "text-foreground/80"
                 }`}
               >
@@ -650,7 +650,7 @@ function AppointmentsPage() {
               {list.map((a) => (
                 <span
                   key={a.id}
-                  className={`block truncate rounded px-1 py-px text-[12px] leading-5 ${STATUS_CHIP[a.status] || "bg-muted text-muted-foreground"}`}
+                  className={`block truncate rounded-md px-1.5 py-0.5 text-[11.5px] font-medium leading-5 ${STATUS_CHIP[a.status] || "bg-muted text-muted-foreground"}`}
                 >
                   {timeLabel(a.starts_at, tz)} {a.patient_name || a.patient_phone}
                 </span>
@@ -671,36 +671,36 @@ function AppointmentsPage() {
           <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={() => setBookingOpen((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded-full bg-brand px-4 py-2 text-[15px] font-medium text-primary-foreground"
+              className="btn-primary"
             >
               <Plus className="h-4 w-4" />
               {t("appt.new_booking")}
             </button>
-            <div className="flex rounded-full border border-border bg-card p-0.5">
+            <div className="flex h-10 items-center rounded-xl border border-border bg-card p-1">
               {VIEWS.map((v) => (
                 <button
                   key={v}
                   onClick={() => setView(v)}
-                  className={`rounded-full px-3 py-1.5 text-[15px] transition-colors ${
-                    view === v ? "bg-brand font-medium text-primary-foreground" : "text-muted-foreground hover:text-foreground"
+                  className={`h-8 rounded-lg px-3.5 text-[13.5px] font-medium transition-all ${
+                    view === v ? "bg-brand text-primary-foreground shadow-sm" : "text-muted-foreground hover:bg-accent hover:text-foreground"
                   }`}
                 >
                   {t(`cal.view_${v}`)}
                 </button>
               ))}
             </div>
-            <div className="flex items-center gap-1 rounded-full border border-border bg-card p-0.5">
+            <div className="flex h-10 items-center gap-1 rounded-xl border border-border bg-card p-1">
               <button
                 onClick={() => step(-1)}
                 title={t("cal.prev")}
                 aria-label={t("cal.prev")}
-                className="grid h-8 w-8 place-items-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground"
+                className="grid h-8 w-8 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
               >
                 <ChevronLeft className="h-4 w-4 rtl:rotate-180" />
               </button>
               <button
                 onClick={goToday}
-                className="rounded-full px-3 py-1.5 text-[15px] font-medium text-foreground/80 hover:bg-accent"
+                className="h-8 rounded-lg px-3 text-[13.5px] font-medium text-foreground/80 transition-colors hover:bg-accent"
               >
                 {t("cal.today")}
               </button>
@@ -708,7 +708,7 @@ function AppointmentsPage() {
                 onClick={() => step(1)}
                 title={t("cal.next")}
                 aria-label={t("cal.next")}
-                className="grid h-8 w-8 place-items-center rounded-full text-muted-foreground hover:bg-accent hover:text-foreground"
+                className="grid h-8 w-8 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
               >
                 <ChevronRight className="h-4 w-4 rtl:rotate-180" />
               </button>
@@ -732,12 +732,12 @@ function AppointmentsPage() {
         />
       )}
 
-      <div className="mb-3 flex items-center justify-between gap-3">
-        <h2 className="font-heading text-lg font-semibold">{title}</h2>
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <h2 className="font-heading text-[19px] font-semibold">{title}</h2>
         <span className="flex flex-wrap items-center gap-2 text-[13px] text-muted-foreground">
           {["confirmed", "requested", "completed", "no_show", "cancelled"].map((s) => (
             <span key={s} className="inline-flex items-center gap-1">
-              <span className={`inline-block h-2.5 w-2.5 rounded-full ${STATUS_DOT[s]}`} />
+              <span className={`inline-block h-2 w-2 rounded-full ${STATUS_DOT[s]}`} />
               {statusLabels[s] || s}
             </span>
           ))}
@@ -747,7 +747,7 @@ function AppointmentsPage() {
       {view === "day" ? (
         dayPanel
       ) : (
-        <div className="grid gap-3 lg:grid-cols-[1fr_340px]">
+        <div className="grid items-start gap-4 lg:grid-cols-[1fr_360px]">
           {view === "month" ? monthGrid : weekGrid}
           {dayPanel}
         </div>

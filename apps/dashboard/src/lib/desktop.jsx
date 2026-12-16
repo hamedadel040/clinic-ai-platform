@@ -187,7 +187,7 @@ export function DesktopStatusPill({ collapsed }) {
   };
 
   return (
-    <div className="mt-2 rounded-lg border border-border bg-card p-2.5">
+    <div className="mb-2 rounded-2xl border border-white/10 bg-white/[0.06] p-3">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -204,7 +204,7 @@ export function DesktopStatusPill({ collapsed }) {
               {pending > 0 ? ` · ${pending} ${pending === 1 ? s("pending") : s("pendingPlural")}` : ""}
             </span>
             {conflicts.length > 0 && (
-              <span className="grid h-5 min-w-5 shrink-0 place-items-center rounded-full bg-gold px-1.5 text-[12px] font-semibold text-gold-ink">
+              <span className="grid h-[18px] min-w-[18px] shrink-0 place-items-center rounded-full bg-gold px-1 text-[11px] font-bold text-[hsl(32_62%_20%)]">
                 {conflicts.length}
               </span>
             )}

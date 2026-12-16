@@ -146,7 +146,7 @@ function InboxPage() {
     // RTL), the thread fills the rest. `wa-scope` scopes the WhatsApp
     // palette + filter pills (see index.css).
     <div
-      className="wa-scope flex flex-col overflow-hidden rounded-2xl border border-[var(--wa-divider)] bg-[var(--wa-bg-panel)] lg:h-[calc(100vh-2rem)]"
+      className="wa-scope flex flex-col overflow-hidden rounded-[20px] border border-[var(--wa-divider)] bg-[var(--wa-bg-panel)] shadow-[0_24px_48px_-28px_hsl(174_45%_12%/0.35)] lg:h-[calc(100vh-3.5rem)]"
       style={{ "--lw": `${listWidth}px` }}
     >
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row lg:rtl:flex-row-reverse">
