@@ -262,7 +262,7 @@ class TestAnthropicClient(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(post["headers"]["anthropic-version"], "2023-06-01")
         payload = post["json"]
         self.assertEqual(payload["model"], "anthropic/claude-sonnet-5.5")
-        self.assertEqual(payload["max_tokens"], 4096)
+        self.assertEqual(payload["max_tokens"], 2048)
         # Prompt caching (P2-3): the system prompt is sent as a
         # cached text block, not a bare string.
         self.assertEqual(
@@ -306,6 +306,31 @@ class TestAnthropicClient(unittest.IsolatedAsyncioTestCase):
         client = AnthropicModelClient(api_key="", model="")
         with self.assertRaises(ModelNotConfigured):
             await client.complete([{"role": "user", "content": "hi"}])
+
+
+class TestEnvClientMaxTokens(unittest.IsolatedAsyncioTestCase):
+    """The gateway (OpenAI-compatible) path must cap max_tokens too:
+    without it a runaway generation is unbounded latency tail."""
+
+    async def test_payload_carries_max_tokens(self):
+        stub = _ScriptedAsyncClient([httpx.Response(200, json={
+            "choices": [{"message": {"content": "هلا فيك"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 3},
+        })])
+        with patch(
+            "app.modules.ai.agents.clinic.llm.httpx.AsyncClient",
+            lambda *a, **k: stub,
+        ):
+            client = EnvModelClient(
+                base_url="https://gateway.example/v1",
+                api_key=DUMMY_GATEWAY_KEY,
+                model="anthropic/claude-haiku-5.5",
+            )
+            result = await client.complete(
+                [{"role": "user", "content": "بكام التنظيف؟"}]
+            )
+        self.assertEqual(result.content, "هلا فيك")
+        self.assertEqual(stub.posts[0]["json"]["max_tokens"], 2048)
 
 
 class TestProviderSelection(unittest.TestCase):

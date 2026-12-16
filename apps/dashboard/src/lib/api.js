@@ -384,6 +384,18 @@ export const assistantChat = ({ data }) =>
     body: { text: data.text, history: data.history, clinic_id: data.clinicId },
   });
 
+// POST /api/agent/simulate {phone, name, text, clinic_id} -> {paused,
+// conversationId, reply, handoff, handoff_reason, grounding,
+// toolCalls: [{name, status}], tokens_in, tokens_out, messages}. Runs a
+// real patient-agent turn on the simulator channel (persisted: bookings
+// land in Appointments, the thread in the Inbox) without any WhatsApp
+// number. No LLM configured -> 503, never a fake reply.
+export const simulateMessage = ({ data }) =>
+  apiFetch("/api/agent/simulate", {
+    method: "POST",
+    body: { phone: data.phone, name: data.name, text: data.text, clinic_id: data.clinicId },
+  });
+
 // --- Agent traces (thinking viewer) -----------------------------------------
 // GET /api/agent/traces?clinic_id=&limit=&offset=&conversation_id=&outcome=
 // -> {traces, total, limit, offset}. Staff-only; the list masks the

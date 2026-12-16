@@ -492,11 +492,12 @@ def _anthropic_response_to_model(data: dict) -> ModelResponse:
 class EnvModelClient(_PooledHttpClient, ModelClient):
     """OpenAI-compatible chat-completions client from environment settings."""
 
-    def __init__(self, *, base_url: str | None = None, api_key: str | None = None, model: str | None = None):
+    def __init__(self, *, base_url: str | None = None, api_key: str | None = None, model: str | None = None, max_tokens: int | None = None):
         settings = get_settings()
         self.base_url = (base_url if base_url is not None else settings.llm_base_url).rstrip("/")
         self.api_key = api_key if api_key is not None else settings.llm_api_key
         self.model = model if model is not None else settings.llm_model
+        self.max_tokens = max_tokens if max_tokens is not None else settings.llm_max_tokens
 
     @property
     def configured(self) -> bool:
@@ -567,6 +568,9 @@ class EnvModelClient(_PooledHttpClient, ModelClient):
             "model": self.model,
             "messages": messages,
             "temperature": 0.2,
+            # Cap the generation (see config.llm_max_tokens): without it a
+            # runaway reply is unbounded latency tail on every round.
+            "max_tokens": self.max_tokens,
         }
         if "claude" in (self.model or "").lower():
             # Thinking: Wavespeed's OpenAI-compatible endpoint lists

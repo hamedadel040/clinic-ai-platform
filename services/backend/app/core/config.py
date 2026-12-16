@@ -104,8 +104,13 @@ class Settings(BaseSettings):
     # serves them under their anthropic/ ids.
     anthropic_api_key: str = ""
     anthropic_base_url: str = "https://api.anthropic.com"
-    # Max output tokens per model call (Anthropic requires max_tokens).
-    llm_max_tokens: int = 4096
+    # Max output tokens per model call. Sent on BOTH paths: Anthropic
+    # requires max_tokens, and the OpenAI-compatible gateway path used to
+    # send none — an unbounded generation is pure latency tail (measured
+    # replies: median ~374 output tokens, legit max ~800; 2048 leaves
+    # ample headroom for reasoning + a long reply while capping runaway
+    # generations that only make the patient wait).
+    llm_max_tokens: int = 2048
 
     # --- staff-invitation / password-reset mailer (SMTP) ----------------
     # Plain SMTP, stdlib only — see app/core/mailer.py. Empty SMTP_HOST

@@ -7,6 +7,7 @@ import {
   Handshake,
   CalendarDays,
   Sparkles,
+  MessageCircle,
   BarChart3,
   Brain,
   Building2,
@@ -43,6 +44,7 @@ const NAV_MAIN = [
   { to: "/appointments", key: "nav.appointments", icon: CalendarDays, badge: "appointments" },
 ];
 const NAV_TOOLS = [
+  { to: "/simulator", key: "nav.simulator", icon: MessageCircle },
   { to: "/assistant", key: "nav.assistant", icon: Sparkles },
   { to: "/traces", key: "nav.traces", icon: Brain },
   { to: "/reports", key: "nav.reports", icon: BarChart3 },
@@ -143,7 +145,12 @@ export default function AppShell({ children }) {
     staleTime: 30000,
   });
   const badges = {
-    inbox: (convs.data?.conversations || []).filter((c) => c.state !== "closed").length,
+    // Actionable only: unread messages + threads waiting for a human,
+    // on real channels. Counting every non-closed thread pinned the
+    // badge at the list limit (60) forever, simulator residue included.
+    inbox: (convs.data?.conversations || [])
+      .filter((c) => c.channel !== "simulator" && c.state !== "closed")
+      .reduce((n, c) => n + (c.unread_count || 0) + (c.state === "handoff" ? 1 : 0), 0),
     handovers: (handovers.data?.handovers || []).length,
     appointments: (appts.data?.appointments || []).length,
   };
