@@ -835,11 +835,20 @@ mod tests {
     #[test]
     fn conflict_server_wins_and_user_is_told() {
         let conn = open_memory().unwrap();
+        // Timestamps relative to now: the local patch below stamps
+        // updated_at with the wall clock (now_iso), so fixed dates make
+        // this a time bomb — once real time passed the server's fixed
+        // updated_at (2026-12-06T10:30Z) the local edit looked newer,
+        // no conflict was recorded, and desktop-build CI went red.
+        let fmt =
+            |t: chrono::DateTime<chrono::Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let server_before = fmt(chrono::Utc::now() - chrono::Duration::hours(2));
+        let server_after = fmt(chrono::Utc::now() + chrono::Duration::hours(1));
         // Server already has this appointment at 10:00.
         let server_row = json!({
             "id": "appt-1", "clinic_id": "clinic-1", "patient_phone": "+966500000001",
             "starts_at": "2026-12-06T10:00:00+03:00", "status": "confirmed",
-            "updated_at": "2026-12-06T09:00:00Z"
+            "updated_at": server_before
         });
         upsert_appointment(&conn, &server_row).unwrap();
         // Offline, staff moves it to 11:00 locally (pending).
@@ -854,7 +863,7 @@ mod tests {
         server.appointments.borrow_mut().push(json!({
             "id": "appt-1", "clinic_id": "clinic-1", "patient_phone": "+966500000001",
             "starts_at": "2026-12-06T12:00:00+03:00", "status": "confirmed",
-            "updated_at": "2026-12-06T10:30:00Z"
+            "updated_at": server_after
         }));
         let report = sync_now(&conn, &server).unwrap();
         assert_eq!(report.conflicts, 1);

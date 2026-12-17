@@ -203,10 +203,19 @@ fn replay_after_crash_does_not_double_create() {
 #[test]
 fn server_wins_conflict_is_recorded_for_the_user() {
     let (_dir, conn) = on_disk_db();
+    // Timestamps relative to now: the local patch stamps updated_at with
+    // the wall clock (now_iso), so fixed dates make this a time bomb —
+    // once real time passed the server's fixed updated_at
+    // (2026-12-06T10:30Z) the local edit looked newer and no conflict
+    // was recorded, breaking desktop-build CI.
+    let fmt =
+        |t: chrono::DateTime<chrono::Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let server_before = fmt(chrono::Utc::now() - chrono::Duration::hours(2));
+    let server_after = fmt(chrono::Utc::now() + chrono::Duration::hours(1));
     upsert_appointment(
         &conn,
         &json!({ "id": "appt-1", "clinic_id": "clinic-1", "status": "confirmed",
-                 "starts_at": "2026-12-06T10:00:00+03:00", "updated_at": "2026-12-06T09:00:00Z" }),
+                 "starts_at": "2026-12-06T10:00:00+03:00", "updated_at": server_before }),
     )
     .unwrap();
     apply_local_appointment_patch(
@@ -218,7 +227,7 @@ fn server_wins_conflict_is_recorded_for_the_user() {
     let server = FakeServer::new();
     server.appointments.borrow_mut().push(json!({
         "id": "appt-1", "clinic_id": "clinic-1", "status": "confirmed",
-        "starts_at": "2026-12-06T12:00:00+03:00", "updated_at": "2026-12-06T10:30:00Z"
+        "starts_at": "2026-12-06T12:00:00+03:00", "updated_at": server_after
     }));
     let report = sync_now(&conn, &server).unwrap();
     assert_eq!(report.conflicts, 1);
